@@ -3,7 +3,8 @@
  * stat-polls every graph row's client bundle (polling by design: network mounts
  * deliver no inotify events), reports changes through
  * `clientModules.rebuilt(id)`, and serves the `/plugins/events` SSE channel
- * broadcasting graph/rebuilt frames to the browser half (src/client/).
+ * broadcasting graph/rebuilt frames to the browser half (src/client/) while
+ * SSE comment heartbeats keep idle channels active.
  * The Web composition mounts this transport for live graph updates;
  * a development rebuild watcher also supplies bundle changes.
  */
@@ -30,10 +31,13 @@ export const inject = ['clientModules', 'webServer']
 export interface Config {
   /** Bundle stat-poll interval in milliseconds (default 500, the build-side watcher's polling default). */
   pollIntervalMs?: number
+  /** SSE comment heartbeat interval in milliseconds (default 25,000). */
+  heartbeatIntervalMs?: number
 }
 
 export const Config: z<Config> = z.object({
   pollIntervalMs: z.number().step(1).min(1).default(500),
+  heartbeatIntervalMs: z.number().step(1).min(1).default(25_000),
 })
 
 /** Serialize one frame as an SSE data line. */
@@ -68,6 +72,7 @@ function sameBundleStat(left: WatchedBundleStat, right: WatchedBundleStat): bool
 export function apply(ctx: Context, config: Config): void {
   // schemastery's .default() guarantees the field is set after validation.
   const pollIntervalMs = config.pollIntervalMs as number
+  const heartbeatIntervalMs = config.heartbeatIntervalMs as number
 
   // --- bundle watch: one HMR-owned stat poll ------------------------------
   const watched = new Map<string, WatchedBundle>()
@@ -158,9 +163,20 @@ export function apply(ctx: Context, config: Config): void {
   // --- /plugins/events SSE channel ----------------------------------------
   const connections = new Set<ServerResponse>()
 
+  const writeSse = (res: ServerResponse, line: string): void => {
+    if (res.closed || res.destroyed || res.writableEnded) {
+      connections.delete(res)
+      return
+    }
+    res.write(line)
+  }
+
+  const broadcast = (line: string): void => {
+    for (const res of connections) writeSse(res, line)
+  }
+
   const publishGraph = (): void => {
-    const line = sseData({ type: 'graph', graph: ctx.clientModules.graph() })
-    for (const res of connections) res.write(line)
+    broadcast(sseData({ type: 'graph', graph: ctx.clientModules.graph() }))
   }
 
   const connect = (res: ServerResponse): void => {
@@ -169,12 +185,12 @@ export function apply(ctx: Context, config: Config): void {
       'cache-control': 'no-cache',
       'connection': 'keep-alive',
     })
+    connections.add(res)
+    res.on('close', () => { connections.delete(res) })
     // Comment line on open so clients/proxies see a live channel even when
     // no rebuild ever happens; EventSource frame parsing skips it naturally.
-    res.write(': connected\n\n')
-    connections.add(res)
-    res.write(sseData({ type: 'graph', graph: ctx.clientModules.graph() }))
-    res.on('close', () => { connections.delete(res) })
+    writeSse(res, ': connected\n\n')
+    writeSse(res, sseData({ type: 'graph', graph: ctx.clientModules.graph() }))
   }
 
   ctx.effect(() => {
@@ -194,10 +210,12 @@ export function apply(ctx: Context, config: Config): void {
     })
     const unsubscribeGraph = ctx.clientModules.onGraphChanged(publishGraph)
     const unsubscribe = ctx.clientModules.onRebuilt((id, rev) => {
-      const line = sseData({ type: 'rebuilt', id, rev })
-      for (const res of connections) res.write(line)
+      broadcast(sseData({ type: 'rebuilt', id, rev }))
     })
+    const heartbeatTimer = setInterval(() => { broadcast(': heartbeat\n\n') }, heartbeatIntervalMs)
+    heartbeatTimer.unref()
     return () => {
+      clearInterval(heartbeatTimer)
       unsubscribeGraph()
       unsubscribe()
       disposeRoute()

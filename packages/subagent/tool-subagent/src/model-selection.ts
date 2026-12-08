@@ -69,27 +69,29 @@ export interface DelegationModelRequest {
 }
 
 /**
- * Whether a call explicitly selects any child LLM value.
+ * Whether a call explicitly selects any child LLM value. Blank strings count
+ * as absent so models filling optional fields with `""` do not fail delegation.
  * @param request - Model-facing route fields from the tool call.
  * @returns Whether at least one route or effort field is present.
  */
 export function hasDelegationModelRequest(request: DelegationModelRequest): boolean {
-  return request.provider !== undefined
-    || request.model !== undefined
-    || request.reasoning_effort !== undefined
+  return optionalRequestText(request.provider) !== undefined
+    || optionalRequestText(request.model) !== undefined
+    || optionalRequestText(request.reasoning_effort) !== undefined
 }
 
-/** Reject an empty model-facing route value at the tool JSON boundary. */
-function assertNonEmpty(value: string | undefined, field: keyof DelegationModelRequest): void {
-  if (value !== undefined && value.length === 0) {
-    throw new Error(`child LLM \`${field}\` must be non-empty`)
-  }
+/** Normalize an optional model-facing string: blank means "not supplied". */
+function optionalRequestText(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined
+  const trimmed = value.trim()
+  return trimmed.length === 0 ? undefined : trimmed
 }
 
 /**
  * Validate explicit selection against the Session policy and merge it over child defaults.
  * Explicit selection requires both provider and model; an omitted effort then
  * uses the selected model's default, even when the route is unchanged.
+ * Blank fields are treated as omitted before any pairing check.
  * @param configured - Tool-instance child defaults.
  * @param request - Model-facing route override.
  * @param enabled - Whether this tool instance permits model-facing selection.
@@ -104,26 +106,26 @@ export function requestedAgentOptions(
   policy: ModelSelectionPolicy | undefined,
   parentOptions: AgentOptions,
 ): AgentOptions | undefined {
-  if (!hasDelegationModelRequest(request)) return configured
+  const provider = optionalRequestText(request.provider)
+  const model = optionalRequestText(request.model)
+  const reasoningEffort = optionalRequestText(request.reasoning_effort)
+  if (provider === undefined && model === undefined && reasoningEffort === undefined) return configured
   if (!enabled) {
     throw new Error('child model selection is disabled for this tool instance')
   }
-  assertNonEmpty(request.provider, 'provider')
-  assertNonEmpty(request.model, 'model')
-  assertNonEmpty(request.reasoning_effort, 'reasoning_effort')
-  if (request.provider === undefined || request.model === undefined) {
-    throw new Error(request.reasoning_effort === undefined
+  if (provider === undefined || model === undefined) {
+    throw new Error(reasoningEffort === undefined
       ? 'child LLM `provider` and `model` must be supplied together'
       : 'child LLM `reasoning_effort` requires both `provider` and `model`; supply both or omit all three fields')
   }
 
-  assertAllowedModelSelection(policy, parentOptions, { provider: request.provider, model: request.model })
+  assertAllowedModelSelection(policy, parentOptions, { provider, model })
   return {
     ...configured,
-    provider: request.provider,
-    model: request.model,
+    provider,
+    model,
     // Explicit undefined also clears compatible parent effort during child-option merging.
-    reasoningEffort: request.reasoning_effort === undefined ? undefined : ReasoningEffortId(request.reasoning_effort),
+    reasoningEffort: reasoningEffort === undefined ? undefined : ReasoningEffortId(reasoningEffort),
   }
 }
 

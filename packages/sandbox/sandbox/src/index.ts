@@ -16,6 +16,8 @@ export {
   WIDER_MODES,
   approveEscalation,
   escalationHintMarker,
+  isMaximumSandboxMode,
+  optionalSandboxText,
   sandboxDenialMarker,
   sandboxPermissionsDescription,
   validateEscalationArgs,

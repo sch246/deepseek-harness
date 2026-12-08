@@ -77,23 +77,55 @@ export const WIDER_MODES: Record<string, readonly SandboxMode[]> = {
 export const ESCALATION_TARGETS: readonly SandboxMode[] = ['workspace-write', 'danger-full-access']
 
 /**
+ * Whether `mode` is the widest rung of the ladder: nothing is strictly wider,
+ * so an escalation request against it can only restate the permission the call
+ * already holds. Models frequently fill an optional enum with a value instead
+ * of omitting it, so a widest-mode call must treat the request as a no-op
+ * rather than as an error that fails an already fully permitted command.
+ * @param mode - the call's effective sandbox mode.
+ */
+export function isMaximumSandboxMode(mode: SandboxMode): boolean {
+  return mode === 'danger-full-access'
+}
+
+/**
+ * Normalize an optional model-facing string: blank input means "not supplied".
+ * One place keeps the tool families from each inventing their own emptiness rule.
+ * @param value - the raw optional string.
+ * @returns the trimmed value, or undefined when blank.
+ */
+export function optionalSandboxText(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined
+  const trimmed = value.trim()
+  return trimmed.length === 0 ? undefined : trimmed
+}
+
+/**
  * Validate the escalation argument pairing a tool schema cannot express:
  * `sandbox_permissions` and `justification` travel together — an approval
  * prompt without a reason, or a reason driving nothing, is a malformed ask —
  * and the justification must be a non-empty sentence.
+ *
+ * Blank fields mean "not supplied", and a call already at the widest mode has
+ * nothing to escalate to, so its optional pair is ignored instead of rejected.
  * A violation throws {@link SandboxEscalationError} `SANDBOX_ESCALATION_INVALID_ARGUMENT`.
  * @param sandboxPermissions - the raw `sandbox_permissions` argument, if given.
  * @param justification - the raw `justification` argument, if given.
+ * @param effectiveMode - the call's effective mode, when the caller knows it.
  */
-export function validateEscalationArgs(sandboxPermissions: string | undefined, justification: string | undefined): void {
-  if (sandboxPermissions !== undefined && justification === undefined) {
+export function validateEscalationArgs(
+  sandboxPermissions: string | undefined,
+  justification: string | undefined,
+  effectiveMode?: SandboxMode,
+): void {
+  const permissions = optionalSandboxText(sandboxPermissions)
+  const reason = optionalSandboxText(justification)
+  if (effectiveMode !== undefined && isMaximumSandboxMode(effectiveMode)) return
+  if (permissions !== undefined && reason === undefined) {
     throw new SandboxEscalationError('invalid escalation: sandbox_permissions requires a justification', 'SANDBOX_ESCALATION_INVALID_ARGUMENT')
   }
-  if (justification !== undefined && sandboxPermissions === undefined) {
+  if (reason !== undefined && permissions === undefined) {
     throw new SandboxEscalationError('invalid escalation: justification is only valid together with sandbox_permissions', 'SANDBOX_ESCALATION_INVALID_ARGUMENT')
-  }
-  if (justification !== undefined && justification.trim().length === 0) {
-    throw new SandboxEscalationError('invalid justification: expected a non-empty sentence', 'SANDBOX_ESCALATION_INVALID_ARGUMENT')
   }
 }
 
@@ -130,7 +162,7 @@ export function escalationHintMarker(subject: string): string {
  * @returns the parameter description, exactly as the model sees it.
  */
 export function sandboxPermissionsDescription(subject: string): string {
-  return `The narrowest wider sandbox mode for a one-shot retry of the exact ${subject} the sandbox just denied; the retry asks the user for approval.`
+  return `The narrowest wider sandbox mode for a one-shot retry of the exact ${subject} the sandbox just denied; the retry asks the user for approval. Omit it on every first attempt, and omit it when the call already runs at full access (a request that cannot widen is ignored, not applied).`
 }
 
 /**
@@ -209,6 +241,11 @@ export interface EscalationRequest {
 export async function approveEscalation<A, C>(request: EscalationRequest, approval: EscalationApproval<A, C>): Promise<SandboxMode> {
   const { requestedMode: mode, effectiveMode, justification, subject } = request
   if (mode === effectiveMode) return effectiveMode
+  // Already at the widest rung: no target is strictly wider, so an escalation
+  // request cannot change anything. Treat it as a no-op instead of failing the
+  // call, because the model cannot see the effective mode and an optional enum
+  // invites it to fill a value that is then pointless.
+  if (isMaximumSandboxMode(effectiveMode)) return effectiveMode
   // Strict widening is an EXECUTION check against the call's effective mode —
   // deliberately not a schema constraint (the enum is the closed target
   // vocabulary; the effective mode is per-call truth).

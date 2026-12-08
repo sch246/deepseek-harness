@@ -87,7 +87,7 @@ export class HostConnectionService extends Service implements HostConnectionHand
   constructor(
     ctx: Context,
     private readonly trustedHosts: readonly string[],
-    private readonly browserAuth: BrowserAuth,
+    private readonly browserAuth: BrowserAuth | undefined,
   ) {
     super(ctx, 'connection')
     this.owner = ctx
@@ -129,6 +129,7 @@ export class HostConnectionService extends Service implements HostConnectionHand
   admit(request: ConnectionTrustRequest): PeerAdmission {
     if (!this.isTrusted(request)) return { rejection: 403 }
     if (this.disposed) return { rejection: 401 }
+    if (this.browserAuth === undefined) return { peer: this.browserPeer }
     const secure = this.owner.get('webServer')?.protocol === 'https:'
     if (this.browserAuth.isAuthenticated(request, secure)) return { peer: this.browserPeer }
     const id = this.browserAuth.authenticateApi(request, secure)
@@ -183,20 +184,30 @@ export class HostConnectionService extends Service implements HostConnectionHand
       response.end(this.disposed ? 'unauthorized' : 'forbidden')
       return
     }
+    if (this.browserAuth === undefined) {
+      response.writeHead(404)
+      response.end('not found')
+      return
+    }
     this.browserAuth.authorizeConnect(request, response,
       this.owner.get('webServer')?.protocol === 'https:', interactions => this.publishPeer(interactions))
   }
 
   /**
-   * Authenticate an index request; native TLS listeners mint Secure cookies.
+   * Apply request trust before the configured browser credential policy.
    */
   authorizeIndex(request: ConnectionIndexRequest, response: ConnectionIndexResponse): boolean {
-    return this.browserAuth.authorizeIndex(request, response, this.ctx.get('webServer')?.protocol === 'https:')
+    if (!this.isTrusted(request)) {
+      response.writeHead(403)
+      response.end('forbidden')
+      return false
+    }
+    return this.browserAuth?.authorizeIndex(request, response, this.ctx.get('webServer')?.protocol === 'https:') ?? true
   }
 
-  /** Add this process's launch token to the clean application URL. */
+  /** Add this process's launch token when browser credentials are required. */
   authenticatedUrl(baseUrl: string): string {
-    return this.browserAuth.authenticatedUrl(baseUrl)
+    return this.browserAuth?.authenticatedUrl(baseUrl) ?? baseUrl
   }
 
   /**
