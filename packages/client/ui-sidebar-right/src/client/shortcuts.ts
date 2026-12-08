@@ -14,7 +14,7 @@ import type {} from './locales.ts'
  * @param closeWindow - private native close operation using the current configuration revision.
  * @returns release callback for the commands.
  */
-export function registerSidebarShortcuts(shortcuts: Pick<Shortcuts, 'register' | 'runtime'>, sidebar: SidebarRightController,
+export function registerSidebarShortcuts(shortcuts: Pick<Shortcuts, 'register' | 'runtime'> & Partial<Pick<Shortcuts, 'registerFixed'>>, sidebar: SidebarRightController,
   t: TranslateNS<'sidebarRight'>, closeWindow: () => void): () => void {
   const reason = (kind: 'split' | 'fullscreen', target: SidebarRightTarget): string | null => {
     if (kind === 'split') {
@@ -40,6 +40,14 @@ export function registerSidebarShortcuts(shortcuts: Pick<Shortcuts, 'register' |
       return { status: 'handled', run: () => { if (sidebar.isTargetCurrent(target)) sidebar.toggleExpanded() } }
     },
   })]
+  for (const direction of ['back', 'forward'] as const) {
+    const release = shortcuts.registerFixed?.({
+      id: `sidebar.right.${direction}` as ShortcutCommandId, label: () => t(`command.${direction}`),
+      keys: ['Alt', direction === 'back' ? '←' : '→'],
+      bindings: [{ code: direction === 'back' ? 'ArrowLeft' : 'ArrowRight', modifiers: ['alt'] }], group: 'application',
+    })
+    if (release !== undefined) disposers.push(release)
+  }
   for (const kind of ['split', 'fullscreen'] as const) {
     const binding: ShortcutBinding = kind === 'split' ? { code: 'Backslash', modifiers: ['primary'] }
       : { code: 'Enter', modifiers: ['primary', 'alt'] }
@@ -86,7 +94,10 @@ export function registerSidebarShortcuts(shortcuts: Pick<Shortcuts, 'register' |
           } }
         }
         if (target !== undefined && sidebar.canCloseTarget(target)) {
-          return { status: 'handled', run: () => { sidebar.closeTarget(target) } }
+          return { status: 'handled', run: () => {
+            const result = sidebar.closeTarget(target)
+            if (result instanceof Promise) void result.catch((error: unknown) => { console.error('Sidebar tab close failed:', error) })
+          } }
         }
         if (shortcuts.runtime !== 'desktop') return { status: 'blocked', reason: t('command.noFocus') }
         return { status: 'handled', run: () => {

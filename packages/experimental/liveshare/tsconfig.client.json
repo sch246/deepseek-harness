@@ -91,7 +91,7 @@
       "path": "../../client/ui-sidebar/tsconfig.json"
     },
     {
-      "path": "../../client/ui-sidebar-right/tsconfig.json"
+      "path": "../../client/ui-sidebar-right/tsconfig.client.json"
     },
     {
       "path": "../../client/ui-slots/tsconfig.json"

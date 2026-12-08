@@ -24,6 +24,7 @@ import type * as Md from 'mdast'
 import type {} from 'mdast-util-math'
 import { normalizeUri } from 'micromark-util-sanitize-uri'
 import type { CodeToolbarLabels } from '../CodeToolbar.tsx'
+import { LinkedText } from './LinkedText.tsx'
 import { FenceCodeBlock, FenceMathBlock } from './FenceBlocks.tsx'
 import { isExplicitFilePath, parseFileLink } from './file-link.ts'
 import { renderTexToReact } from './katex.tsx'
@@ -315,7 +316,7 @@ function renderChildren(
 function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderContext): ReactNode {
   switch (node.type) {
     case 'text':
-      return node.value
+      return context.streaming || context.inLink === true ? node.value : <LinkedText key={key} text={node.value} mode="text" />
     case 'paragraph':
       return <p key={key}>{renderChildren(node.children, context)}</p>
     case 'heading':
@@ -343,6 +344,7 @@ function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderConte
     case 'inlineCode': {
       // Parity with mdast-util-to-hast: inline code renders line endings as spaces.
       const value = node.value.replace(/\r?\n|\r/g, ' ')
+      if (context.inLink === true) return <code key={key}>{value}</code>
       // An inline-code token that is entirely an absolute HTTP(S) URL keeps
       // its code chrome and gains the same safe external anchor as a link;
       // commands, partial URLs, and other schemes stay inert. The value is
@@ -353,7 +355,7 @@ function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderConte
       // A token the owner's file-mention vocabulary recognizes opens that
       // file; the resolver, not this renderer, decides what names a file.
       // Inside an anchor the token stays inert — a button cannot nest there.
-      const mention = context.inLink === true ? undefined : context.fileMentions?.resolve(value)
+      const mention = context.fileMentions?.resolve(value)
       if (mention !== undefined) {
         return (
           <code key={key}>
@@ -371,7 +373,7 @@ function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderConte
           </code>
         )
       }
-      return <code key={key}>{value}</code>
+      return <code key={key}>{context.streaming ? value : <LinkedText text={value} mode="inline-code" />}</code>
     }
     case 'html':
       // No HTML parser enters the pipeline: raw HTML is literal text, or nothing where the owner omits it.
@@ -626,6 +628,7 @@ function MarkdownAnchor({ href, glyph, children }: {
 
 /** Local destinations use the scoped file delegate after settlement. */
 function renderAnchor(url: string, children: ReactNode[], key: Key, glyph = true, streaming = false): ReactNode {
+  if (!streaming && url.startsWith('dsh-session:')) return <LinkedText key={key} text={url} mode="target">{children}</LinkedText>
   const file = parseFileLink(url)
   if (file !== undefined) {
     if (streaming) return <Fragment key={key}>{children}</Fragment>

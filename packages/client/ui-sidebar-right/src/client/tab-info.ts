@@ -1,4 +1,6 @@
 /** Slot-owned tab information derived from framework-bound store and navigation hooks. */
+import type { SidebarRightLayoutGroupId } from './layout-group.ts'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
 import { useMemo } from 'react'
 import { findTabPane } from '@deepseek-ai/dsh-client-ui-dockkit'
@@ -8,7 +10,8 @@ import type { SidebarRightTabActions, SidebarRightTabNavigation, UseSidebarRight
 import type { createSidebarRightStore } from './stores.ts'
 
 /** Stable dispatch identity and framework hooks; never passed as tab component props. */
-export interface TabHookContext {
+export interface NativeTabHookContext {
+  readonly groupId: SidebarRightLayoutGroupId
   readonly shortcuts: readonly ShortcutCatalogEntry[]
   readonly tabId: TabId
   readonly title: boolean
@@ -20,17 +23,30 @@ export interface TabHookContext {
   readonly useTabNavigation: KeyedSnapshotSelectorHook<SidebarRightTabNavigation>
 }
 
+/** Provider-owned tab reader; it does not require a docking store. */
+export interface TabHookContext {
+  readonly useTabInfo: UseSidebarRightTabInfo
+}
+
 /**
- * Bind a tab occurrence without subscribing or creating records during factory evaluation.
- * @param standard - framework session identity.
- * @param context - stable record lifetime and framework-bound readers.
+ * Forward the active layout provider's tab reader to a contributed body or title.
+ * @param _standard - framework Session identity supplied to the renderer.
+ * @param context - reader derived from the provider's authoritative instances.
+ * @returns the provider-owned reader.
+ */
+export const tabInfoFactory: SlotHookFactory<'sidebar.right.pane.tab', UseSidebarRightTabInfo> =
+  (_standard, context) => context.useTabInfo
+
+/**
+ * Bind native docking state and navigation to one Session occurrence.
+ * @param sessionId - originating Session selected by the native seat.
+ * @param context - native committed-record readers and lifetime.
  * @returns the tab information hook.
  */
-export const tabInfoFactory: SlotHookFactory<'sidebar.right.pane.tab', UseSidebarRightTabInfo> = (standard, context) => {
-  const { sessionId } = standard
-  const { tabId, title, fullscreen, active, signal, actions, useStore, useTabNavigation, shortcuts } = context
+export function createNativeTabInfoHook(sessionId: SessionId, context: NativeTabHookContext): UseSidebarRightTabInfo {
+  const { groupId, tabId, title, fullscreen, active, signal, actions, useStore, useTabNavigation, shortcuts } = context
   return function useTabInfo() {
-    const layout = useStore(state => state.bySession[sessionId]?.layout)
+    const layout = useStore(state => state.byGroup[groupId]?.layout)
     const navigation = useTabNavigation(tabId)
     return useMemo(() => {
       const tab = layout?.tabs[tabId]
@@ -43,6 +59,7 @@ export const tabInfoFactory: SlotHookFactory<'sidebar.right.pane.tab', UseSideba
         panel: { id: pane.id, isFloating: pane.host === 'float' },
         tab: {
           ...tab,
+          sourceSessionId: sessionId,
           visible: active && (pane.host === 'float' || (layout.expanded && (title || pane.activeTabId === tabId))),
           navigation,
           signal,

@@ -3,6 +3,7 @@ import { createContext, useContext, useMemo } from 'react'
 import type { HTMLAttributes, ReactNode } from 'react'
 import type { FileDragActions } from '../file-drag-actions.ts'
 import type { ImageLightboxLabels } from '../ImageLightbox.tsx'
+import type { TextLinks } from './text-links.ts'
 
 /**
  * Handle one sanitized absolute HTTP(S) URL selected from Markdown.
@@ -33,6 +34,8 @@ export interface MarkdownDelegateFenceInfo {
 
 /** Navigation capabilities supplied by the nearest Markdown owner. */
 export interface MarkdownDelegate {
+  /** Confirmed asynchronous display links; only parsed nodes invoke discovery. */
+  readonly textLinks?: TextLinks | undefined
   /** Open an object menu without executing its normal activation. */
   readonly getTriggerProps?: ((target: MarkdownMenuTarget) => Pick<HTMLAttributes<HTMLElement>, 'onContextMenu' | 'onKeyDown' | 'tabIndex'>) | undefined
   /**
@@ -83,9 +86,10 @@ export function MarkdownDelegateProvider({
   fileImages,
   getTriggerProps,
   renderCode,
+  textLinks,
 }: MarkdownDelegateProviderProps): ReactNode {
-  const delegate = useMemo(() => ({ openExternalLink, openFile, fileImages, getTriggerProps, renderCode }),
-    [openExternalLink, openFile, fileImages, getTriggerProps, renderCode])
+  const delegate = useMemo(() => ({ openExternalLink, openFile, fileImages, getTriggerProps, renderCode, textLinks }),
+    [openExternalLink, openFile, fileImages, getTriggerProps, renderCode, textLinks])
   return (
     <MarkdownDelegateContext.Provider value={delegate}>
       {children}

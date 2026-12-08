@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type {
   ComposerAttachment, ComposerAttachmentsProps, ComposerImageAttachment,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -7,11 +7,10 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { AttachmentRail } from '../AttachmentRail.tsx'
 import type { AttachmentRailItem } from '../AttachmentRail.tsx'
-import { DropOverlay } from '../DropOverlay.tsx'
 import { FileCard } from '../FileCard.tsx'
 import { ImageLightbox } from '@deepseek-ai/dsh-client-ui-primitives'
-import { attachmentRailLabels, dropOverlayLabels, fileCardLabels, lightboxLabels } from './labels.ts'
-import { installDocumentDropEvents } from './drop-events.ts'
+import { attachmentRailLabels, fileCardLabels, lightboxLabels } from './labels.ts'
+import { installInAppImageDropEvents } from './drop-events.ts'
 import type { InjectFace } from '@deepseek-ai/dsh-client-ui-slots'
 import css from './ComposerAttachments.module.css'
 
@@ -28,22 +27,20 @@ export interface ComposerAttachmentsInjected {
 /** The owner share and locale seat the attachment rail reads from its slot props. */
 type ComposerAttachmentsInput = Pick<ComposerAttachmentsProps,
   | 'attachments' | 'canAcceptDrop' | 'onAddFiles' | 'onRemoveAttachment' | 'uploads' | 'onRetryFile'
-  | 'uploadFailureText' | 'dropLimits' | 't'>
+  | 'uploadFailureText' | 't'>
 
-/** Draft image previews, pending-file cards, drop target, and original-image preview. */
+/** Draft image previews, pending-file cards, in-app drag target, and original-image preview. */
 export function ComposerAttachments({
-  attachments, canAcceptDrop, onAddFiles, onRemoveAttachment, uploads, onRetryFile, uploadFailureText, dropLimits, t, readFileDrag,
+  attachments, canAcceptDrop, onAddFiles, onRemoveAttachment, uploads, onRetryFile, uploadFailureText, t, readFileDrag,
 }: ComposerAttachmentsInput & InjectFace<ComposerAttachmentsInjected>) {
   const [preview, setPreview] = useState<ComposerImageAttachment | null>(null)
-  const [dragActive, setDragActive] = useState(false)
-  const dragDepth = useRef(0)
   const closePreview = useCallback(() => { setPreview(null) }, [])
   useEffect(() => {
     if (preview !== null && !attachments.some(attachment => attachment.id === preview.id)) setPreview(null)
   }, [attachments, preview])
 
   useEffect(() => {
-    return installDocumentDropEvents(canAcceptDrop, onAddFiles, dragDepth, setDragActive, readFileDrag)
+    return installInAppImageDropEvents(canAcceptDrop, onAddFiles, readFileDrag)
   }, [canAcceptDrop, onAddFiles, readFileDrag])
 
   const railItems = useMemo<ComposerRailItem[]>(() => attachments.map(attachment => ({
@@ -53,12 +50,6 @@ export function ComposerAttachments({
 
   return (
     <>
-      {dragActive && (
-        <DropOverlay
-          disabled={!canAcceptDrop}
-          labels={dropOverlayLabels(t, canAcceptDrop, dropLimits)}
-        />
-      )}
       {railItems.length > 0 && (
         <div className={css.rail}>
           <AttachmentRail

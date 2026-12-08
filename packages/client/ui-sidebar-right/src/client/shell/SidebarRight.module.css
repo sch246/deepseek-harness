@@ -188,6 +188,20 @@
   display: contents;
 }
 
+.tabTitle[data-sidebar-right-preview] {
+  font-style: italic;
+}
+
+.tabTitle[data-sidebar-right-pinned] {
+  font-weight: 600;
+}
+
+.pin {
+  display: inline-flex;
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+}
+
 .tabBody {
   display: flex;
   flex-direction: column;

@@ -3,21 +3,24 @@ import type { HTMLAttributes } from 'react'
 import type { ReactNode } from 'react'
 import clsx from 'clsx'
 import { ReferenceIconRegular, type ReferenceIconKind } from './ReferenceIcon.tsx'
+import { LinkedText } from './markdown/LinkedText.tsx'
 import css from './user-text.module.css'
 import markdownCss from './markdown/MarkdownText.module.css'
 
 /** Plain text follows the wrapping and typography of its host. */
 export interface UserTextRunProps {
   readonly text: string
+  /** Allow owner-confirmed resource links; omitted or false keeps plain text. */
+  readonly interactive?: boolean
 }
 
 /**
- * Render an uninterpreted inline text run.
+ * Render an inline text run with optional owner-confirmed resource actions.
  * @param props - text retained verbatim from the caller's document.
- * @returns one inline run without Markdown or reference recognition.
+ * @returns one inline run; presentation discovery never parses Markdown or reference syntax.
  */
-export function UserTextRun({ text }: UserTextRunProps): ReactNode {
-  return <span className={css.plainRun}>{text}</span>
+export function UserTextRun({ text, interactive = false }: UserTextRunProps): ReactNode {
+  return <span className={css.plainRun}>{interactive ? <LinkedText text={text} mode="text" /> : text}</span>
 }
 
 /** Presentation selected by a reference renderer, independent of its matching grammar. */

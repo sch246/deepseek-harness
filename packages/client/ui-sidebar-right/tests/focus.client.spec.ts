@@ -42,7 +42,7 @@ function harness() {
     return () => { if (controller.mounted.getSnapshot() === sessionId) showSession(undefined) }
   }
   releases.push(show())
-  const layout = () => store.getSnapshot().bySession[SESSION]!.layout
+  const layout = () => store.getSnapshot().byGroup[SESSION]!.layout
   const owner = document.createElement('section')
   owner.dataset.sidebarRightSession = SESSION
   document.body.append(owner)
@@ -249,8 +249,8 @@ describe('sidebar focus targets', () => {
     expect(empty.tabId).toBeUndefined()
     expect(h.controller.isTargetCurrent(empty)).toBe(true)
     expect(h.controller.closeTarget(empty)).toBe('unavailable')
-    const surface = h.store.getSnapshot().bySession[SESSION]!
-    h.store.store.set({ bySession: { [SESSION]: { ...surface, layout: { ...surface.layout, expanded: true } } } })
+    const surface = h.store.getSnapshot().byGroup[SESSION]!
+    h.store.store.set({ byGroup: { [SESSION]: { ...surface, layout: { ...surface.layout, expanded: true } } } })
     expect(sidebarTargetFromElement(pane, SESSION, h.layout(), vi.fn())?.tabId).toBeUndefined()
     expect(h.controller.splitBlock(empty)).toBe('empty')
     h.controller.openTabFromTarget('files', empty)
@@ -418,8 +418,8 @@ describe('sidebar keyboard commands', () => {
     } }, h.controller, makeTranslate(en), closeWindow))
     h.controller.openTabFromTarget('files', h.controller.commandTarget(null)!)
     h.controller.close(h.controller.active()!.id)
-    const surface = h.store.getSnapshot().bySession[SESSION]!
-    h.store.store.set({ bySession: { [SESSION]: { ...surface, layout: { ...surface.layout, expanded: true } } } })
+    const surface = h.store.getSnapshot().byGroup[SESSION]!
+    h.store.store.set({ byGroup: { [SESSION]: { ...surface, layout: { ...surface.layout, expanded: true } } } })
     const target = h.paneElement()
     const context = { target, region: 'page', modal: null } as const
     const pending = commands.get('page.close')!.resolve(context)

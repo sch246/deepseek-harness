@@ -102,6 +102,28 @@ export interface ComposerAttachmentsOwnerProps {
   dropLimits?: { readonly count: number; readonly size: string } | undefined
 }
 
+/** Invitation and limits resolved by the Conversation locale owner. */
+export interface ComposerFileDropLabels {
+  readonly title: string
+  readonly desc?: string | undefined
+}
+
+/** Input state for the replaceable file-drop adapter; intake remains Composer-owned. */
+export interface ComposerFileDropOwnerProps {
+  /** Mounted Conversation content element; absent for standalone composers. */
+  dropRegionId?: string | undefined
+  /** Whether the current Composer accepts file intake. */
+  canAcceptDrop: boolean
+  /**
+   * Add files through the same validation and upload path as the picker.
+   * @param files - browser files in source order.
+   * @param directories - members identified as directories by the drop source.
+   */
+  onAddFiles: (files: readonly File[], directories?: ReadonlySet<File>) => void
+  /** Invitation and limits resolved by the Conversation locale owner. */
+  labels: ComposerFileDropLabels
+}
+
 /**
  * One image inside a message record: a durable admitted reference, or the
  * local preview of a submission echo whose admission is still in flight.
@@ -343,6 +365,8 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
       scope: 'session-maybe'
       owner: ComposerAttachmentsOwnerProps
     }
+    /** Replaceable file-drop routing and hover presentation. */
+    'conversation.input.fileDrop': { kind: 'single'; scope: 'session-maybe'; owner: ComposerFileDropOwnerProps }
     /**
      * Plan control inside the composer tool row; fixed overlays must portal to the document body
      * because the docked composer contains them.
@@ -556,6 +580,8 @@ export interface ComposerBarOwnerProps {
   /** Open the Workspace picker from the inert composer surface. */
   onRequestWorkspace?: () => void
   placeholder?: string
+  /** Mounted Conversation content element for region-based drop adapters. */
+  dropRegionId?: string | undefined
   /** Optional content rendered above the composer surface. */
   accessory?: ReactNode
 }
@@ -639,7 +665,7 @@ export interface InputActivityOwnerProps extends InputControlOwnerProps {
 export type ComposerBarProps =
   PropsRuntime<'conversation.composer.bar'>
   & PropsRenderSlots<
-    | 'conversation.input.attachments' | 'conversation.input.overlay'
+    | 'conversation.input.attachments' | 'conversation.input.fileDrop' | 'conversation.input.overlay'
     | 'conversation.input.permission'
     | 'conversation.input.left' | 'conversation.input.plan'
     | 'conversation.input.right' | 'conversation.input.model' | 'conversation.input.activity'
@@ -683,6 +709,8 @@ export interface ConversationContentInputProps {
   variant: 'main' | 'embedded'
   phase: 'settling' | 'hero' | 'active'
   hero: boolean
+  /** Mounted Conversation frame element for region-based drop adapters. */
+  readonly dropRegionId?: string | undefined
 }
 
 /** Values passed from shared content to its occurrence-selected width controls. */
@@ -736,6 +764,9 @@ export type ConversationSessionHeaderSlotProps =
 /** Full props of the draft-attachment renderer. */
 export type ComposerAttachmentsProps =
   PropsRuntime<'conversation.input.attachments'> & PropsLocale<'conversation'>
+
+/** Full props of the replaceable file-drop adapter. */
+export type ComposerFileDropProps = PropsRuntime<'conversation.input.fileDrop'>
 
 /** Owner share common to blank-session Workspace pickers. */
 export interface EmptyWorkspaceOwnerProps {

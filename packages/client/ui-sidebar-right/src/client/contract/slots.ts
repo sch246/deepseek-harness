@@ -26,8 +26,11 @@ import type { RightbarOwnerProps } from '@deepseek-ai/dsh-client-ui-layout/clien
 // The locale plugin's own merge carries the shared `common` vocabulary that the
 // lookup chain consults after this namespace misses.
 import type {} from '@deepseek-ai/dsh-client-locale/client'
-import type { PaneId, TabId, TabRecord } from '@deepseek-ai/dsh-client-ui-dockkit'
+import type { DockZone, PaneId, TabRecord } from '@deepseek-ai/dsh-client-ui-dockkit'
 import type { SlotHookFactory } from '@deepseek-ai/dsh-client-ui-slots'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { SidebarRightLayoutGroupId } from '../layout-group.ts'
+import type { SidebarRightTabRecord } from '../stores.ts'
 import type { TabHookContext } from '../tab-info.ts'
 import type { SidebarRightKey } from '../locales.ts'
 import type { SidebarRightNavigationParams, SidebarRightResourceParams, SidebarRightTabParamsFor } from './params.ts'
@@ -40,14 +43,10 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 
   interface SlotMap {
     /** Session content selected by the root-scoped right Sidebar controller. */
-    'rightbar.session': {
+    'rightbar.group': {
       kind: 'single'
-      scope: 'session'
-      owner: RightbarOwnerProps & {
-        readonly active: boolean
-        /** @param tabId - retained body. @param signal - tab occurrence lifetime. @returns releases the View-owned hold. */
-        readonly retainTab: (tabId: TabId, signal: AbortSignal) => () => void
-      }
+      scope: 'root'
+      owner: RightbarOwnerProps & { readonly groupId: SidebarRightLayoutGroupId; readonly sessionId: SessionId; readonly active: boolean }
     }
     /**
      * One tab's body, dispatched with the `id` of the type in force for
@@ -133,6 +132,8 @@ export interface SidebarRightTabPlacement {
   readonly paneId?: PaneId
   /** Prefer a new pane for new content; use the target pane when splitting is unavailable. */
   readonly preferNewPane?: boolean
+  /** Edge for `preferNewPane`; defaults to the target pane's right. Replacement and reveal take precedence. */
+  readonly splitDirection?: Exclude<DockZone, 'center'>
   /** Resource tabs reveal existing content by default; `false` permits duplicates. Pages always deduplicate within the target pane. */
   readonly revealIfOpened?: boolean
   /**
@@ -193,7 +194,7 @@ export interface SidebarRightTabInfo {
     /** Whether this pane is hosted in a floating panel rather than the docked sidebar. */
     readonly isFloating: boolean
   }
-  readonly tab: TabRecord & {
+  readonly tab: SidebarRightTabRecord & {
     /** Effective refresh binding for this page's controls. */
     readonly refreshShortcut?: ShortcutCatalogEntry | undefined
     /**

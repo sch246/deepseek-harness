@@ -45,7 +45,7 @@
       "path": "../ui-chat/tsconfig.client.json"
     },
     {
-      "path": "../ui-sidebar-right"
+      "path": "../ui-sidebar-right/tsconfig.client.json"
     },
     {
       "path": "../ui-user-questions"

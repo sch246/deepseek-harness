@@ -2,14 +2,20 @@
   "extends": "../../../tsconfig.base.client.json",
   "compilerOptions": {
     "rootDir": "src",
-    "outDir": "lib/types"
+    "outDir": "lib/types",
+    "tsBuildInfoFile": "lib/tsconfig.client.tsbuildinfo"
   },
   "include": [
-    "src"
+    "src/client",
+    "src/config.ts",
+    "src/css-modules.d.ts"
   ],
   "references": [
     {
       "path": "../../../vendor/cordis"
+    },
+    {
+      "path": "../../../vendor/schemastery"
     },
     {
       "path": "../../api/session-controller/tsconfig.client.json"
@@ -52,6 +58,12 @@
     },
     {
       "path": "../ui-context-menu"
+    },
+    {
+      "path": "../../workspace/workspace"
+    },
+    {
+      "path": "../../util/values"
     }
   ]
 }

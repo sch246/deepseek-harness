@@ -17,7 +17,7 @@ import type {
 } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { ConnectionStateSource } from '@deepseek-ai/dsh-client-connection/client'
-import type { FileDragActions, MarkdownDelegateFenceInfo, MarkdownFileMentions, MarkdownLabels } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { FileDragActions, MarkdownDelegateFenceInfo, MarkdownFileMentions, MarkdownLabels, TextLink, TextLinks } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ContextMenuTriggerProps } from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type { ChatKey } from '../locale.ts'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
@@ -54,6 +54,8 @@ export type UsePresentation = SnapshotSelectorHook<ChatPresentationPolicy>
 export interface OpenFileOptions {
   /** 1-based line to reveal; absent = the file's beginning. */
   readonly line?: number
+  /** Caller cancellation; absent requests last until completion or view disposal. */
+  readonly signal?: AbortSignal
 }
 
 /** Owner currency of the completed-Turn extension chain. */
@@ -152,10 +154,75 @@ export interface ChatFileMentions {
   ): MarkdownFileMentions | undefined
 }
 
+/** Relative or explicit group destination understood by file handlers. */
+export type ChatFileOpenTarget =
+  | { readonly groupId: string }
+  | { readonly fromInstanceId: string; readonly direction: 'center' | 'left' | 'right' | 'up' | 'down' }
+
+/** One cancellable file opening request; accepting handlers own failures. */
+export interface ChatFileOpenRequest {
+  readonly sessionId: SessionId
+  readonly path: string
+  readonly preview?: boolean
+  readonly target?: ChatFileOpenTarget
+  readonly mode?: 'default' | 'system'
+  readonly signal?: AbortSignal
+  readonly kind?: 'file' | 'directory'
+  /** One-based source line; never part of the canonical path. */
+  readonly line?: number
+  readonly textSelection?: { readonly line: number; readonly column?: number }
+}
+
+/** Deployment policy read for every file opening gesture. */
+export interface WorkspaceFileOpenPolicy { readonly mode: 'preview' | 'system' }
+
+/** Common file opener supplied by Chat. */
+export interface WorkspaceFileOpener {
+  /**
+   * Dispatch once through handlers or the native Host opener; errors reject without fallback.
+   * @param request - Session path, placement and caller cancellation.
+   * @returns completion of the accepted operation.
+   */
+  open(request: ChatFileOpenRequest): Promise<void>
+}
+
+/** Optional asynchronous presentation links; source text and Session logs stay unchanged. */
+export interface ChatTextLinks {
+  /**
+   * Resolve ordered, disjoint UTF-16 ranges; exact-token modes accept one whole-value range.
+   * @param sessionId - Session displaying the token.
+   * @param text - Parsed Markdown value.
+   * @param mode - Parsed node context.
+   * @returns confirmed display links; rejection leaves the original rendering.
+   */
+  resolve(sessionId: SessionId, text: string, mode: Parameters<TextLinks['resolve']>[1]): Promise<readonly TextLink[]>
+  /**
+   * Open a confirmed opaque target; failures reach the owner's dialog.
+   * @param sessionId - Displaying Session.
+   * @param target - Provider-owned destination.
+   * @param signal - Caller cancellation.
+   * @returns completion of navigation.
+   */
+  open(sessionId: SessionId, target: string, signal?: AbortSignal): Promise<void>
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     /** Optional prose file-mention provider. */
     chatFileMentions: ChatFileMentions
+    workspaceFileOpener: WorkspaceFileOpener
+    workspaceFileOpenPolicy: WorkspaceFileOpenPolicy
+    chatTextLinks: ChatTextLinks
+  }
+  interface Events {
+    /**
+     * Handle a common file request, calling next() when declining it.
+     * @param request - Session path, placement and cancellation.
+     * @param next - Delegate to remaining handlers and the native opener.
+     * @mode waterfall
+     * @dshScopeScan unsupported
+     */
+    'chat/open-workspace-file'(request: ChatFileOpenRequest, next: () => Promise<void>): Promise<void>
   }
 }
 
@@ -322,6 +389,8 @@ export interface PerformanceUsageInjected {
 
 /** Business callbacks injected into the Chat view. */
 export interface ChatViewInjected {
+  resolveTextLinks: TextLinks['resolve']
+  openTextLink: (target: string, signal?: AbortSignal) => Promise<void>
   /** File preparation and failure callbacks owned by the file-drag plugin. */
   readonly fileDrag: FileDragActions
   /** Resolve the reference against this Session and its current path base when the gesture begins. */

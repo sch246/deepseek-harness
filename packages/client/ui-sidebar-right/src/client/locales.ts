@@ -8,9 +8,14 @@
 
 /** Simplified Chinese dictionary and key-set source of truth. */
 export const zh = {
+  'state.pending': '正在等待侧栏归属',
+  'state.invalid': '已保存的侧栏数据需要显式恢复',
+  'state.unavailable': '侧栏归属暂不可用',
   'menu.close': '关闭',
   'menu.closeOthers': '关闭其他标签页',
   'menu.closeRight': '关闭右侧标签页',
+  'command.back': '后退',
+  'command.forward': '前进',
   'command.close': '关闭当前页面／窗口',
   'command.refresh': '刷新当前页面',
   'command.noRefresh': '当前页面不支持刷新',
@@ -53,9 +58,14 @@ export type SidebarRightKey = keyof typeof zh
 
 /** English dictionary, checked against the Chinese key set. */
 export const en = {
+  'state.pending': 'Waiting for sidebar ownership',
+  'state.invalid': 'Saved sidebar data needs explicit recovery',
+  'state.unavailable': 'Sidebar ownership is unavailable',
   'menu.close': 'Close',
   'menu.closeOthers': 'Close Other Tabs',
   'menu.closeRight': 'Close Tabs to the Right',
+  'command.back': 'Back',
+  'command.forward': 'Forward',
   'command.close': 'Close current page or window',
   'command.refresh': 'Refresh current page',
   'command.noRefresh': 'This page cannot be refreshed',
@@ -95,9 +105,14 @@ export const en = {
 
 /** Japanese copy, checked against the English keys. */
 export const ja = {
+  'state.pending': 'サイドバーの帰属を待機中',
+  'state.invalid': '保存されたサイドバーデータは明示的な復元が必要です',
+  'state.unavailable': 'サイドバーの帰属は利用できません',
   'menu.close': '閉じる',
   'menu.closeOthers': '他のタブを閉じる',
   'menu.closeRight': '右側のタブを閉じる',
+  'command.back': '戻る',
+  'command.forward': '進む',
   'command.close': '現在のページまたはウィンドウを閉じる',
   'command.refresh': '現在のページを更新',
   'command.noRefresh': 'このページは更新できません',
@@ -137,9 +152,14 @@ export const ja = {
 
 /** Spanish dictionary, checked against the English keys. */
 export const es = {
+  'state.pending': 'Esperando propiedad de la barra lateral',
+  'state.invalid': 'Los datos guardados de la barra lateral requieren recuperación explícita',
+  'state.unavailable': 'La propiedad de la barra lateral no está disponible',
   'menu.close': 'Cerrar',
   'menu.closeOthers': 'Cerrar otras pestañas',
   'menu.closeRight': 'Cerrar pestañas a la derecha',
+  'command.back': 'Atrás',
+  'command.forward': 'Adelante',
   'command.close': 'Cerrar la página o ventana actual',
   'command.refresh': 'Actualizar la página actual',
   'command.noRefresh': 'Esta página no se puede actualizar',
@@ -179,9 +199,14 @@ export const es = {
 
 /** French dictionary, checked against the English keys. */
 export const fr = {
+  'state.pending': 'En attente de la propriété de la barre latérale',
+  'state.invalid': 'Les données enregistrées de la barre latérale nécessitent une récupération explicite',
+  'state.unavailable': 'La propriété de la barre latérale est indisponible',
   'menu.close': 'Fermer',
   'menu.closeOthers': 'Fermer les autres onglets',
   'menu.closeRight': 'Fermer les onglets à droite',
+  'command.back': 'Précédent',
+  'command.forward': 'Suivant',
   'command.close': 'Fermer la page ou la fenêtre actuelle',
   'command.refresh': 'Actualiser la page actuelle',
   'command.noRefresh': 'Cette page ne peut pas être actualisée',
@@ -221,9 +246,14 @@ export const fr = {
 
 /** German dictionary, checked against the English keys. */
 export const de = {
+  'state.pending': 'Warten auf die Zuordnung der Seitenleiste',
+  'state.invalid': 'Gespeicherte Seitenleistendaten erfordern eine explizite Wiederherstellung',
+  'state.unavailable': 'Die Zuordnung der Seitenleiste ist nicht verfügbar',
   'menu.close': 'Schließen',
   'menu.closeOthers': 'Andere Tabs schließen',
   'menu.closeRight': 'Tabs rechts schließen',
+  'command.back': 'Zurück',
+  'command.forward': 'Vorwärts',
   'command.close': 'Aktuelle Seite oder Fenster schließen',
   'command.refresh': 'Aktuelle Seite aktualisieren',
   'command.noRefresh': 'Diese Seite kann nicht aktualisiert werden',
@@ -263,9 +293,14 @@ export const de = {
 
 /** Russian dictionary, checked against the English keys. */
 export const ru = {
+  'state.pending': 'Ожидание принадлежности боковой панели',
+  'state.invalid': 'Сохранённые данные боковой панели требуют явного восстановления',
+  'state.unavailable': 'Принадлежность боковой панели недоступна',
   'menu.close': 'Закрыть',
   'menu.closeOthers': 'Закрыть другие вкладки',
   'menu.closeRight': 'Закрыть вкладки справа',
+  'command.back': 'Назад',
+  'command.forward': 'Вперёд',
   'command.close': 'Закрыть текущую страницу или окно',
   'command.refresh': 'Обновить текущую страницу',
   'command.noRefresh': 'Эту страницу невозможно обновить',
@@ -305,9 +340,14 @@ export const ru = {
 
 /** Portuguese dictionary, checked against the English keys. */
 export const pt = {
+  'state.pending': 'Aguardando propriedade da barra lateral',
+  'state.invalid': 'Os dados salvos da barra lateral precisam de recuperação explícita',
+  'state.unavailable': 'A propriedade da barra lateral está indisponível',
   'menu.close': 'Fechar',
   'menu.closeOthers': 'Fechar outras abas',
   'menu.closeRight': 'Fechar abas à direita',
+  'command.back': 'Voltar',
+  'command.forward': 'Avançar',
   'command.close': 'Fechar a página ou janela atual',
   'command.refresh': 'Atualizar página atual',
   'command.noRefresh': 'Esta página não pode ser atualizada',

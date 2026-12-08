@@ -1,11 +1,13 @@
 /** Live DOM ownership for docked and floating sidebar pages. */
 import type { LayoutState, PaneId, TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { SidebarRightLayoutGroupId } from './layout-group.ts'
 import type { TabOccurrence } from './tab-domain.ts'
 
 /** A page captured from the currently mounted Session and its current occurrence. */
 export interface SidebarRightTarget {
   readonly sessionId: SessionId
+  readonly groupId?: SidebarRightLayoutGroupId | undefined
   readonly paneId: PaneId
   readonly host: 'dock' | 'float'
   readonly tabId: TabId | undefined

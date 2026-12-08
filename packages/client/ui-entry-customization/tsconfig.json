@@ -8,7 +8,7 @@
     { "path": "../../client/product-analytics/tsconfig.client.json" },
     { "path": "../../client/ui-sidebar" },
     { "path": "../../client/ui-conversation/tsconfig.client.json" },
-    { "path": "../../client/ui-sidebar-right" },
+    { "path": "../../client/ui-sidebar-right/tsconfig.client.json" },
     { "path": "../../client/ui-plugin-manager/tsconfig.client.json" },
     { "path": "../../client/ui-workspace" },
     { "path": "../../client/ui-primitives" },

@@ -21,15 +21,26 @@ export interface SidebarRightSeed {
 /**
  * Resolve the default page from the registered entry count.
  * @param tabs - current tab registry.
- * @returns the sole entry, or the guide when there are zero or multiple entries.
+ * @returns the sole automatic entry, or the guide for prepared features and zero or multiple entries.
  */
 export function defaultSeed(tabs: SidebarRightTabRegistry): SidebarRightSeed {
   const [only, ...others] = tabs.guide()
-  const single = only !== undefined && others.length === 0
+  const single = only !== undefined && others.length === 0 && tabs.get(only.kind)?.prepared !== true
   const kind = single ? only.kind : GUIDE_KIND
   const definition = tabs.get(kind)
   if (definition === undefined) throw new Error(`sidebarRight: default tab kind "${kind}" is not registered`)
   return { kind, title: definition.title(pageAddress(kind)) }
+}
+
+/**
+ * Resolve the guide retained by an emptied visible root.
+ * @param tabs - current tab registry containing the native guide.
+ * @returns the guide kind and localized title.
+ */
+export function guideSeed(tabs: SidebarRightTabRegistry): SidebarRightSeed {
+  const definition = tabs.get(GUIDE_KIND)
+  if (definition === undefined) throw new Error('sidebarRight: guide tab kind is not registered')
+  return { kind: GUIDE_KIND, title: definition.title(pageAddress(GUIDE_KIND)) }
 }
 
 /** The guide tab's kind. */

@@ -277,7 +277,7 @@ describe('sessionReferenceRule', () => {
     const text = `看看 ${wire} 的结论`
     const nodes = registry.createEvaluator()({ text, facts: {} })
     expect(nodes).toEqual([
-      plain('看看 '), { id: 'session', start: 3, end: 3 + wire.length, data: { label: '查看并分析图片' } },
+      plain('看看 '), { id: 'session', start: 3, end: 3 + wire.length, data: { label: '查看并分析图片', target: 'dsh-session:InNlc3Npb24tNDM0' } },
       plain(' 的结论', 3 + wire.length),
     ])
     assertCoverage(text, nodes)
@@ -305,7 +305,7 @@ describe('sessionReferenceRule', () => {
     registry.register(sessionReferenceRule)
     const text = '@[a](dsh-session:x)'
     expect(registry.createEvaluator()({ text, facts: { sessionLabels: ['[a]'] } })).toEqual([
-      { id: 'session', start: 0, end: text.length, data: { label: 'a' } },
+      { id: 'session', start: 0, end: text.length, data: { label: 'a', target: 'dsh-session:x' } },
     ])
   })
 })

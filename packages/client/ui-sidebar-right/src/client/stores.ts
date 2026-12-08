@@ -1,61 +1,53 @@
-/**
- * The store shell over the docking kit: one surface per session, held as plain
- * data so the kit's pure functions are the only thing that ever computes a
- * layout.
- *
- * Every action follows the same steps — mint the ids the intent needs, ask the
- * kit's planner what operations carry it out, let the settle planner keep every
- * pane populated, record it all as one history entry — and then assigns the
- * session's whole surface back in one go. Nothing here reaches into a draft to
- * edit a layout in place, which is what keeps the kit testable without a store
- * and keeps snapshot identity honest.
- *
- * The settle step is this product's rule, not the kit's: an intent never leaves
- * an expanded column with an empty pane — emptied side panes merge away, and an
- * empty root pane seeds the default page. A collapsed column may stand empty;
- * the seed waits for the expansion that would otherwise show nothing.
- *
- * A focus that changes nothing — a tab already active in its already-active
- * pane, a pane already active — plans nothing and records nothing, whoever
- * asks: the kit's chip click and `ctx.sidebarRight.focus` alike.
- *
- * So is page uniqueness: a pane holds at most one tab of each page kind (a tab
- * whose content is the kind's own page address — the guide, the explorer).
- * Opening a page into a pane that shows it focuses that tab, in that pane and
- * nowhere else, and a page dragged, dropped, or docked into such a pane merges
- * into the pane's own — the arriving tab closes and the pane's own is focused.
- * The kit plans none of this; it is decided here before its planners run.
- */
+/** Root-owned group surfaces over the docking kit; pure planners prepare each single layout/history publication. */
 import { defineStore, type EngineStoreHandle } from '@deepseek-ai/dsh-client-store'
-import { clearSidebarLayout, readSidebarLayout, writeSidebarLayout } from './persistence.ts'
+import { inspectSidebarLayout, inheritSessionSidebarLayout, writeSidebarLayout, type SidebarLayoutRead } from './persistence.ts'
 import type {
   DockMode, DockZone, FloatRect, History, LayoutOp, LayoutState, Mint, PaneId, PlannedTab, SplitId, TabId, TabRecord,
 } from '@deepseek-ai/dsh-client-ui-dockkit'
 import {
-  activeDockPaneId, createInitialState, dockPaneIds, EMPTY_HISTORY, findContentTab, findPaneContentTab, findTabPane, getPane,
+  activeDockPaneId, canSplit, createInitialState, dockPaneIds, EMPTY_HISTORY, findContentTab, findPaneContentTab, findTabPane, getPane,
   planDropTab, planDuplicateTab, planFloatTab, planOpenContent, planPlaceTab, planResizeSplit, planSetExpanded,
-  planSetMode, planSettle, planSplitPane, planUnfloatPane, record, replay, stepBack, stepForward,
+  planSetMode, planSettle, planSplitPane, planUnfloatPane, record, replay, stepBack, stepForward, zoneSplit,
 } from '@deepseek-ai/dsh-client-ui-dockkit'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { recordNavigation } from './navigation.ts'
+import type { SidebarRightContentHistory } from './content.ts'
+import type { SidebarRightDestination, SidebarRightTabNavigation } from './contract/slots.ts'
 import { GUIDE_KIND, pageAddress, type SidebarRightSeed } from './contract/seed.ts'
-import type { SidebarRightDestination } from './contract/slots.ts'
 
-/** One session's docking surface: the layout, its sequence, and the id counter. */
+/** Native record fields retained independently of the selected Session. */
+export interface SidebarRightTabRecord extends TabRecord {
+  readonly sourceSessionId?: SessionId | undefined
+  readonly navigation?: SidebarRightTabNavigation | undefined
+  readonly metadata?: JsonValue | undefined
+  readonly contentHistory?: SidebarRightContentHistory | undefined
+  readonly preview?: boolean | undefined
+  readonly pinned?: boolean | undefined
+  readonly resourceMissing?: boolean | undefined
+  /** Original provider key available only after explicit v1 inheritance. */
+  readonly legacyTabId?: TabId
+}
+
+/** One native group's layout, undo sequence, destination history and id counter. */
 export interface SurfaceState {
-  readonly layout: LayoutState
+  readonly layout: LayoutState & { readonly tabs: Readonly<Record<TabId, SidebarRightTabRecord>> }
   readonly history: History
+  /** Committed destinations for this group; never persisted with its layout. */
+  readonly navigationHistory?: { readonly entries: readonly SidebarRightTabRecord[]; readonly cursor: number }
   /** How many ids this surface has minted; carried so replay stays reproducible. */
   readonly minted: number
 }
 
 /**
- * Every session's surface, keyed by session id.
+ * Every group's surface, keyed by its native layout group id.
  *
  * Written mutable because an action receives this type as its draft; the
  * immutability that matters is behavioural — actions only ever assign a whole
  * new map, never reach into one.
  */
 export interface SidebarRightState {
-  bySession: Record<string, SurfaceState>
+  byGroup: Record<string, SurfaceState>
 }
 
 /** A planner call, as the store needs it: state and a mint in, operations out. */
@@ -80,22 +72,33 @@ function seedRecord(id: TabId, seed: () => SidebarRightSeed): TabRecord {
 
 /**
  * What the navigation controller asks the store to open, the address already
- * claimed. Placement is by `replaceTab` first, then `paneId`, then the active pane.
+ * claimed. Placement is by `destination` first, then `replaceTab`, then `paneId`, then the active pane.
  */
 export interface OpenContentIntent {
   readonly kind: string
   readonly contentId: string
   readonly title: string
+  /** Reveal this already resolved record, including a floating page, instead of opening a docked copy. */
+  readonly revealTab?: TabId
   /** Land a new tab in this pane. */
   readonly paneId?: PaneId
   /** Split the target pane and put new content alone in the new pane. */
   readonly preferNewPane?: boolean
-  /** Land new content in this tab's place and close it in the same entry; a reveal keeps it. See `SidebarRightPlacement.replaceTab`. */
+  /** Edge for `preferNewPane`; defaults to the target pane's right. */
+  readonly splitDirection?: Exclude<DockZone, 'center'>
+  /** Land new content in this tab's place and close it in the same entry; a reveal keeps it. */
   readonly replaceTab?: TabId
   /** Resource tabs reveal an existing identity by default; `false` permits duplicates. Pages always deduplicate within the target pane. */
   readonly revealIfOpened?: boolean
   /** Settle in this host instead, ignoring every placement field above; see `SidebarRightOpenResourceOptions.destination`. */
   readonly destination?: SidebarRightDestination
+  readonly sourceSessionId?: SessionId | undefined
+  readonly navigation?: SidebarRightTabNavigation | undefined
+  readonly metadata?: JsonValue | undefined
+  readonly contentHistory?: SidebarRightContentHistory | undefined
+  readonly preview?: boolean | undefined
+  readonly pinned?: boolean | undefined
+  readonly resourceMissing?: boolean | undefined
 }
 
 /**
@@ -153,14 +156,37 @@ function planOpenIn(state: LayoutState, mint: Mint, intent: OpenContentIntent, d
   return { ops: [...opened.ops, ...planFloatTab(state, mint, opened.tabId).ops], tabId: opened.tabId }
 }
 
+/** Plan a horizontal split in a chosen side (`left` or `right`) respecting the two-pane dock budget. */
+function planHorizontalSplit(
+  state: LayoutState,
+  mint: Mint,
+  paneId: PaneId | undefined,
+  makeTab: (id: TabId) => TabRecord,
+  direction: Exclude<DockZone, 'center'> = 'right',
+): readonly LayoutOp[] {
+  if ((direction !== 'left' && direction !== 'right') || !canSplit(state) || dockPaneIds(state).length >= 2) return []
+  if (direction === 'right') return planSplitPane(state, mint, paneId, makeTab)
+  const target = paneId ?? activeDockPaneId(state)
+  if (getPane(state, target).host !== 'dock') return []
+  const split = zoneSplit(direction)
+  /* v8 ignore next -- direction is 'left' */
+  if (split === undefined) return []
+  const newPaneId = mint('pane')
+  const tab = makeTab(mint('tab'))
+  return [
+    { type: 'split', paneId: target, axis: split.axis, direction: split.direction, newPaneId, newSplitId: mint('split') },
+    { type: 'openTab', paneId: newPaneId, tab, index: 0 },
+  ]
+}
+
 /** A mint that counts, so the surface can carry its position forward. */
-function counting(from: number): { mint: Mint; used: () => number } {
+function counting(from: number, groupId?: string): { mint: Mint; used: () => number } {
   let counter = from
   // The mint is where a string becomes a branded id: the prefix names the kind,
   // the counter keeps every id of this surface unique.
   const mint = ((prefix: string): string => {
     counter += 1
-    return `${prefix}${counter}`
+    return prefix === 'tab' && groupId !== undefined ? `${encodeURIComponent(groupId)}~tab${counter}` : `${prefix}${counter}`
   }) as Mint
   return { mint, used: () => counter }
 }
@@ -170,10 +196,11 @@ function counting(from: number): { mint: Mint; used: () => number } {
  * page is not seeded here — the settle rule seeds it when the column first
  * expands still empty, so a collapsed column never holds a page nobody asked
  * for, and an open into a fresh surface shows only what it opened.
+ * @param groupId - native owner qualifying newly minted tab identities.
  * @returns the initial surface.
  */
-export function createSurface(): SurfaceState {
-  const counter = counting(0)
+export function createSurface(groupId?: string): SurfaceState {
+  const counter = counting(0, groupId)
   return {
     layout: createInitialState({ next: counter.mint }),
     history: EMPTY_HISTORY,
@@ -239,15 +266,20 @@ function arriving(state: LayoutState, tabId: TabId, toPaneId: PaneId, otherwise:
 /**
  * Run one planner against a surface, settle what it left behind, and record the
  * whole intent as one history entry.
- * @param surface - the session's current surface.
+ * @param surface - the group's current surface.
  * @param plan - the kit planner to consult.
  * @param seed - the registered default page for an empty docked pane.
+ * @param groupId - native layout group id for tab qualification.
+ * @param sourceSessionId - selected source attached to newly seeded tabs.
  * @returns the next surface, or the same one when the intent changes nothing.
  */
-function advance(surface: SurfaceState, plan: SurfacePlan, seed: () => SidebarRightSeed): SurfaceState {
-  const counter = counting(surface.minted)
-  const makeTab = (id: TabId): TabRecord => seedRecord(id, seed)
-  const planned = plan(surface.layout, counter.mint, makeTab)
+function advance(
+  surface: SurfaceState, plan: SurfacePlan, seed: () => SidebarRightSeed, groupId?: string, sourceSessionId?: SessionId,
+): SurfaceState {
+  const counter = counting(surface.minted, groupId)
+  const makeTab = (id: TabId): SidebarRightTabRecord => ({ ...seedRecord(id, seed), sourceSessionId })
+  const planned = plan(surface.layout, counter.mint, makeTab).map(op => op.type === 'openTab'
+    ? { ...op, tab: { ...op.tab, sourceSessionId: (op.tab as SidebarRightTabRecord).sourceSessionId ?? sourceSessionId } } : op)
   if (planned.length === 0) return surface
   // The settle planner reads the state the intent produces, so it is applied
   // to a scratch copy first; the record then applies both parts once. The
@@ -256,51 +288,213 @@ function advance(surface: SurfaceState, plan: SurfacePlan, seed: () => SidebarRi
   const after = replay(surface.layout, planned)
   const settled = planSettle(after, counter.mint, after.expanded ? makeTab : undefined)
   const stepped = record(surface.history, surface.layout, [...planned, ...settled])
-  return { layout: stepped.state, history: stepped.history, minted: counter.used() }
+  return { ...surface, layout: stepped.state, history: stepped.history, minted: counter.used() }
 }
 
 /**
- * Replace one session's surface, leaving every other session by reference.
+ * Replace one group's surface, leaving every other session by reference.
  *
  * A session with no surface yet gets its initial one even when the intent
  * changes nothing: materializing is itself the change.
  */
 function seat(
   state: SidebarRightState,
-  sessionId: string,
+  groupId: string,
   next: (surface: SurfaceState) => SurfaceState,
 ): Record<string, SurfaceState> {
-  const existing = state.bySession[sessionId]
-  const updated = next(existing ?? createSurface())
-  return updated === existing ? state.bySession : { ...state.bySession, [sessionId]: updated }
+  const existing = state.byGroup[groupId]
+  const updated = next(existing ?? createSurface(groupId))
+  return updated === existing ? state.byGroup : { ...state.byGroup, [groupId]: updated }
 }
 
 /** Declared write set; each entry is one settled intent. */
 type SidebarRightActions = {
-  open: (draft: SidebarRightState, sessionId: string) => void
-  setExpanded: (draft: SidebarRightState, sessionId: string, expanded: boolean) => void
-  toggleExpanded: (draft: SidebarRightState, sessionId: string) => void
-  setMode: (draft: SidebarRightState, sessionId: string, mode: DockMode) => void
-  splitPane: (draft: SidebarRightState, sessionId: string, paneId?: PaneId, settled?: (paneId: PaneId) => void) => void
+  commitPrepared: (draft: SidebarRightState, groupId: string, surface: SurfaceState, publish?: () => void) => void
+  open: (draft: SidebarRightState, groupId: string) => void
+  setExpanded: (draft: SidebarRightState, groupId: string, expanded: boolean) => void
+  toggleExpanded: (draft: SidebarRightState, groupId: string) => void
+  setMode: (draft: SidebarRightState, groupId: string, mode: DockMode) => void
+  splitPane: (draft: SidebarRightState, groupId: string, paneId?: PaneId, settled?: (paneId: PaneId) => void) => void
   openContent: (
     draft: SidebarRightState,
-    sessionId: string,
+    groupId: string,
     intent: OpenContentIntent,
     settled: (tabId: TabId) => void,
   ) => void
-  duplicateTab: (draft: SidebarRightState, sessionId: string, tabId: TabId) => void
-  closeTab: (draft: SidebarRightState, sessionId: string, tabId: TabId) => void
-  focusTab: (draft: SidebarRightState, sessionId: string, tabId: TabId) => void
-  focusPane: (draft: SidebarRightState, sessionId: string, paneId: PaneId) => void
-  placeTab: (draft: SidebarRightState, sessionId: string, tabId: TabId, toPaneId: PaneId, index: number) => void
-  dropTab: (draft: SidebarRightState, sessionId: string, tabId: TabId, paneId: PaneId, zone: DockZone) => void
-  floatTab: (draft: SidebarRightState, sessionId: string, tabId: TabId, rect?: FloatRect) => void
-  unfloatPane: (draft: SidebarRightState, sessionId: string, paneId: PaneId) => void
-  moveFloat: (draft: SidebarRightState, sessionId: string, paneId: PaneId, x: number, y: number) => void
-  resizeFloat: (draft: SidebarRightState, sessionId: string, paneId: PaneId, rect: FloatRect) => void
-  resizeSplit: (draft: SidebarRightState, sessionId: string, splitId: SplitId, sizes: readonly number[]) => void
-  undo: (draft: SidebarRightState, sessionId: string) => void
-  redo: (draft: SidebarRightState, sessionId: string) => void
+  duplicateTab: (draft: SidebarRightState, groupId: string, tabId: TabId) => void
+  closeTab: (draft: SidebarRightState, groupId: string, tabId: TabId) => void
+  focusTab: (draft: SidebarRightState, groupId: string, tabId: TabId) => void
+  focusPane: (draft: SidebarRightState, groupId: string, paneId: PaneId) => void
+  placeTab: (draft: SidebarRightState, groupId: string, tabId: TabId, toPaneId: PaneId, index: number) => void
+  dropTab: (draft: SidebarRightState, groupId: string, tabId: TabId, paneId: PaneId, zone: DockZone) => void
+  floatTab: (draft: SidebarRightState, groupId: string, tabId: TabId, rect?: FloatRect) => void
+  unfloatPane: (draft: SidebarRightState, groupId: string, paneId: PaneId) => void
+  moveFloat: (draft: SidebarRightState, groupId: string, paneId: PaneId, x: number, y: number) => void
+  resizeFloat: (draft: SidebarRightState, groupId: string, paneId: PaneId, rect: FloatRect) => void
+  resizeSplit: (draft: SidebarRightState, groupId: string, splitId: SplitId, sizes: readonly number[]) => void
+  undo: (draft: SidebarRightState, groupId: string) => void
+  redo: (draft: SidebarRightState, groupId: string) => void
+}
+
+/** Build a new tab record carrying all native metadata fields from an intent. */
+function withIntentFields(tab: TabRecord, intent: OpenContentIntent, sourceSessionId?: SessionId): SidebarRightTabRecord {
+  return {
+    ...tab,
+    sourceSessionId: intent.sourceSessionId ?? sourceSessionId,
+    navigation: intent.navigation,
+    metadata: intent.metadata,
+    contentHistory: intent.contentHistory,
+    preview: intent.preview,
+    pinned: intent.pinned,
+    resourceMissing: intent.resourceMissing,
+  }
+}
+
+/** Merge intent metadata fields onto an already-committed record. */
+function mergedIntentRecord(tab: SidebarRightTabRecord, intent: OpenContentIntent): SidebarRightTabRecord {
+  return {
+    ...tab,
+    title: intent.title,
+    sourceSessionId: intent.sourceSessionId ?? tab.sourceSessionId,
+    navigation: intent.navigation ?? tab.navigation,
+    metadata: intent.metadata === undefined ? tab.metadata : intent.metadata,
+    contentHistory: intent.metadata === undefined ? tab.contentHistory : undefined,
+    preview: intent.preview ?? tab.preview,
+    pinned: intent.pinned ?? tab.pinned,
+    resourceMissing: intent.resourceMissing ?? tab.resourceMissing,
+  }
+}
+
+/**
+ * Prepare one native open without changing the authoritative store.
+ * @param surface - captured group generation.
+ * @param intent - already claimed resource and placement.
+ * @param seed - registered empty-pane content.
+ * @param groupId - opaque layout identity qualifying new tab ids.
+ * @param sourceSessionId - selected source for newly seeded pages.
+ * @returns prepared surface and actual destination selected by the native planner.
+ */
+export function prepareOpenContent(surface: SurfaceState, intent: OpenContentIntent, seed: () => SidebarRightSeed,
+  groupId: string, sourceSessionId?: SessionId): { surface: SurfaceState; tabId: TabId } {
+  let selected: TabId | undefined
+  const s = surface
+  const next = advance(s, (state, mint) => {
+    if (intent.destination !== undefined) {
+      const planned = planOpenIn(state, mint, intent, intent.destination)
+      const ops: LayoutOp[] = [...planned.ops]
+      selected = planned.tabId
+      if (state.tabs[selected] !== undefined) {
+        const after = replay(state, ops)
+        const tab = after.tabs[selected] as SidebarRightTabRecord
+        ops.push(...tabRecordOps(after, mergedIntentRecord(tab, intent)))
+      }
+      return ops.map(op => op.type === 'openTab' && op.tab.id === selected
+        ? { ...op, tab: withIntentFields(op.tab, intent, sourceSessionId) } : op)
+    }
+    const { kind, contentId, title } = intent
+    // A `replaceTab` tab that has closed since names no place, as the controller reads it.
+    const replace = intent.replaceTab !== undefined && state.tabs[intent.replaceTab] !== undefined ? intent.replaceTab : undefined
+    // A docked replaced tab lends its pane and slot; a floating one is
+    // replaced in its panel below, because a floating pane holds one tab.
+    const replaced = replace === undefined ? undefined : findTabPane(state, replace)
+    const lent = replaced?.host === 'dock' ? replaced : undefined
+    const paneId = lent?.id ?? intent.paneId
+    const index = lent === undefined || replace === undefined ? undefined : lent.tabs.indexOf(replace)
+    // A page is unique per pane, not per surface: the replaced tab's pane,
+    // docked or floating, or the pane it would land in may already show
+    // it, which is then the tab this open settles on. The same page in
+    // another pane never draws the open away — the kit's cross-pane
+    // reveal is for resources only.
+    const page = contentId === pageAddress(kind)
+    const held = page ? panePage(state, replaced?.id ?? paneId ?? activeDockPaneId(state), kind) : undefined
+    const revealed = intent.revealTab ?? (page
+      ? held
+      : intent.revealIfOpened === false ? undefined : findContentTab(state, contentId, kind))
+    if (intent.revealTab !== undefined) {
+      const existing = state.tabs[intent.revealTab]
+      if (existing?.contentId !== contentId || existing.kind !== kind) throw new Error('sidebarRight: reveal does not name the claimed content')
+    }
+    // New content replacing a floating tab takes its place in the same
+    // pane, at its rectangle and stacking index, without expanding the column.
+    if (replace !== undefined && revealed === undefined && replaced?.host === 'float') {
+      const tab = withIntentFields({ id: mint('tab'), kind, contentId, title }, intent, sourceSessionId)
+      selected = tab.id
+      return [
+        { type: 'closeTab', tabId: replace },
+        { type: 'insertPane', pane: { ...replaced, tabs: [tab.id], activeTabId: tab.id }, tabs: [tab],
+          attach: { mode: 'float', index: state.floats.indexOf(replaced.id) } },
+        { type: 'focusTab', tabId: tab.id },
+      ]
+    }
+    // A reveal of a floating tab raises its panel and leaves the column as it is,
+    // unless `revealTab` explicitly asked to reveal and expand the column.
+    const ops: LayoutOp[] = intent.revealTab === undefined && revealed !== undefined && findTabPane(state, revealed).host === 'float'
+      ? []
+      : [...planSetExpanded(state, true)]
+    let openedInNewPane: TabId | undefined
+    const split = intent.preferNewPane === true && replace === undefined && revealed === undefined
+      ? planHorizontalSplit(state, mint, paneId, (id) => {
+        openedInNewPane = id
+        return { id, kind, contentId, title }
+      }, intent.splitDirection)
+      : []
+    const planned = revealed !== undefined
+      ? { ops: [{ type: 'focusTab' as const, tabId: revealed }], tabId: revealed }
+      : openedInNewPane !== undefined
+        ? { ops: split, tabId: openedInNewPane }
+        : planOpenContent(state, mint, {
+          kind,
+          contentId,
+          title,
+          ...paneId === undefined ? {} : { paneId },
+          ...index === undefined ? {} : { index },
+          ...page
+            ? { revealIfOpened: false }
+            : intent.revealIfOpened === undefined ? {} : { revealIfOpened: intent.revealIfOpened },
+        })
+    ops.push(...planned.ops)
+    // A reveal keeps the replaced tab; only new content takes its place.
+    if (replace !== undefined && revealed === undefined) ops.push({ type: 'closeTab', tabId: replace })
+    selected = planned.tabId
+    if (state.tabs[selected] !== undefined) {
+      const after = replay(state, ops)
+      const tab = after.tabs[selected] as SidebarRightTabRecord
+      ops.push(...tabRecordOps(after, mergedIntentRecord(tab, intent)))
+    }
+    return ops.map(op => op.type === 'openTab' && op.tab.id === selected
+      ? { ...op, tab: withIntentFields(op.tab, intent, sourceSessionId) } : op)
+  }, seed, groupId, sourceSessionId)
+  if (selected === undefined) throw new Error('Sidebar planner did not select a record')
+  const tab = next.layout.tabs[selected]
+  if (tab === undefined) throw new Error('Sidebar planner did not materialize its record')
+  return { tabId: selected, surface: recordNavigation(surface, next, selected) }
+}
+
+/** Express a full native record update using existing reversible docking operations. */
+function tabRecordOps(layout: LayoutState, tab: SidebarRightTabRecord): readonly LayoutOp[] {
+  const pane = findTabPane(layout, tab.id)
+  return [{ type: 'closeTab', tabId: tab.id }, pane.host === 'dock'
+    ? { type: 'insertTab', paneId: pane.id, tab, index: pane.tabs.indexOf(tab.id) }
+    : { type: 'insertPane', pane, tabs: [tab], attach: { mode: 'float', index: layout.floats.indexOf(pane.id) } },
+  { type: 'restoreFocus', activePaneId: layout.activePaneId, floats: layout.floats,
+    paneActiveTabs: Object.fromEntries(Object.values(layout.nodes).flatMap(node => node.kind === 'pane' ? [[node.id, node.activeTabId]] : [])) }]
+}
+
+/**
+ * Prepare a native record update with optional undo recording and destination reveal; placement remains unchanged.
+ * @param surface - captured native group surface.
+ * @param tab - full record already prepared by its native owner.
+ * @param history - whether this is a navigated destination rather than a checkpoint.
+ * @param reveal - expand and select the destination in the same prepared update; defaults to preserving focus.
+ * @returns the next native surface; no authoritative state is written here.
+ */
+export function prepareTabRecord(surface: SurfaceState, tab: SidebarRightTabRecord, history: boolean, reveal = false): SurfaceState {
+  if (!history && !reveal) return { ...surface, layout: { ...surface.layout, tabs: { ...surface.layout.tabs, [tab.id]: tab } } }
+  const ops: LayoutOp[] = [...tabRecordOps(surface.layout, tab)]
+  if (reveal) ops.push(...planSetExpanded(surface.layout, true), { type: 'focusTab', tabId: tab.id })
+  const next = history ? record(surface.history, surface.layout, ops)
+    : { state: replay(surface.layout, ops), history: surface.history }
+  return { ...surface, layout: next.state, history: next.history }
 }
 
 /** One direction through the recorded sequence. */
@@ -314,42 +508,49 @@ function stepped(surface: SurfaceState, step: HistoryStepper): SurfaceState {
 }
 
 /**
- * Create the Sidebar store handle with per-Session JSON persistence in localStorage.
+ * Create the Sidebar store handle with group JSON persistence in localStorage.
  *
  * The default page arrives as a thunk: a pane is seeded when a split or an
  * expansion of an empty column needs one, which can be long after the store was
  * built and in a language the user has since changed to.
  * @param seed - the registered default page, read at each mint.
- * @returns the handle (spec, type, identity, and factory in one).
+ * @param sourceForGroup - selected source used only when a planner seeds a new page.
+ * @param entrySeed - guide page retained when closing or moving empties the sole root.
+ * @returns the singleton root handle and explicit validated group loader.
  */
 export function createSidebarRightStore(
   seed: () => SidebarRightSeed,
-): EngineStoreHandle<SidebarRightState, SidebarRightActions> {
+  sourceForGroup: (groupId: string) => SessionId | undefined = () => undefined,
+  entrySeed: () => SidebarRightSeed = seed,
+): EngineStoreHandle<SidebarRightState, SidebarRightActions> & {
+  loadGroup(groupId: string, inheritSession?: SessionId): SidebarLayoutRead
+} {
   const handle = defineStore<SidebarRightState, SidebarRightActions>({
-    init: (): SidebarRightState => ({ bySession: {} }),
+    init: (): SidebarRightState => ({ byGroup: {} }),
     actions: {
-      // Materialize a session's surface without changing it, so the first read
+      // Materialize a group's surface without changing it, so the first read
       // after a session switch sees the collapsed empty column rather than nothing.
-      open: (d, sessionId: string) => { d.bySession = seat(d, sessionId, surface => surface) },
-      setExpanded: (d, sessionId: string, expanded: boolean) => {
-        d.bySession = seat(d, sessionId, s => advance(s, state => planSetExpanded(state, expanded), seed))
+      open: (d, groupId: string) => { d.byGroup = seat(d, groupId, surface => surface) },
+      setExpanded: (d, groupId: string, expanded: boolean) => {
+        d.byGroup = seat(d, groupId, s => advance(s, state => planSetExpanded(state, expanded), seed, groupId, sourceForGroup(groupId)))
       },
-      toggleExpanded: (d, sessionId: string) => {
-        d.bySession = seat(d, sessionId, s => advance(s, state => planSetExpanded(state, !state.expanded), seed))
+      toggleExpanded: (d, groupId: string) => {
+        d.byGroup = seat(d, groupId,
+          s => advance(s, state => planSetExpanded(state, !state.expanded), seed, groupId, sourceForGroup(groupId)))
       },
       // Switching presentation is recorded like any other change, so stepping
       // back through the sequence puts the surface back the way it was drawn.
-      setMode: (d, sessionId: string, mode: DockMode) => {
-        d.bySession = seat(d, sessionId, s => advance(s, state => planSetMode(state, mode), seed))
+      setMode: (d, groupId: string, mode: DockMode) => {
+        d.byGroup = seat(d, groupId, s => advance(s, state => planSetMode(state, mode), seed, groupId, sourceForGroup(groupId)))
       },
       // `settled` reports the pane the split created, synchronously, because
       // actions return nothing; it is not called when nothing was split.
-      splitPane: (d, sessionId: string, paneId?: PaneId, settled?: (paneId: PaneId) => void) => {
-        d.bySession = seat(d, sessionId, (s) => {
+      splitPane: (d, groupId: string, paneId?: PaneId, settled?: (paneId: PaneId) => void) => {
+        d.byGroup = seat(d, groupId, (s) => {
           const next = advance(s, (state, mint, makeTab) => dockPaneIds(state).length >= 2
             || getPane(state, paneId ?? activeDockPaneId(state)).tabs.length === 0
             ? []
-            : planSplitPane(state, mint, paneId, makeTab), seed)
+            : planSplitPane(state, mint, paneId, makeTab), seed, groupId, sourceForGroup(groupId))
           if (settled !== undefined && next !== s) {
             const before = new Set(dockPaneIds(s.layout))
             for (const id of dockPaneIds(next.layout)) {
@@ -364,160 +565,121 @@ export function createSidebarRightStore(
       // floating tab, focusing or seating the tab, and closing the tab new
       // content replaces. `settled` reports the tab the planner landed on,
       // synchronously, because actions return nothing.
-      openContent: (d, sessionId: string, intent, settled) => {
-        d.bySession = seat(d, sessionId, s => advance(s, (state, mint) => {
-          if (intent.destination !== undefined) {
-            const planned = planOpenIn(state, mint, intent, intent.destination)
-            settled(planned.tabId)
-            return planned.ops
-          }
-          const { kind, contentId, title } = intent
-          // A `replaceTab` tab that has closed since names no place, as the controller reads it.
-          const replace = intent.replaceTab !== undefined && state.tabs[intent.replaceTab] !== undefined ? intent.replaceTab : undefined
-          // A docked replaced tab lends its pane and slot; a floating one is
-          // replaced in its panel below, because a floating pane holds one tab.
-          const replaced = replace === undefined ? undefined : findTabPane(state, replace)
-          const lent = replaced?.host === 'dock' ? replaced : undefined
-          const paneId = lent?.id ?? intent.paneId
-          const index = lent === undefined || replace === undefined ? undefined : lent.tabs.indexOf(replace)
-          // A page is unique per pane, not per surface: the replaced tab's pane,
-          // docked or floating, or the pane it would land in may already show
-          // it, which is then the tab this open settles on. The same page in
-          // another pane never draws the open away — the kit's cross-pane
-          // reveal is for resources only.
-          const page = contentId === pageAddress(kind)
-          const held = page ? panePage(state, replaced?.id ?? paneId ?? activeDockPaneId(state), kind) : undefined
-          const revealed = page
-            ? held
-            : intent.revealIfOpened === false ? undefined : findContentTab(state, contentId, kind)
-          // New content replacing a floating tab takes its place in the same
-          // pane, at its rectangle and stacking index, without expanding the column.
-          if (replace !== undefined && revealed === undefined && replaced?.host === 'float') {
-            const tab = { id: mint('tab'), kind, contentId, title }
-            settled(tab.id)
-            return [
-              { type: 'closeTab', tabId: replace },
-              { type: 'insertPane', pane: { ...replaced, tabs: [tab.id], activeTabId: tab.id }, tabs: [tab],
-                attach: { mode: 'float', index: state.floats.indexOf(replaced.id) } },
-              { type: 'focusTab', tabId: tab.id },
-            ]
-          }
-          // A reveal of a floating tab raises its panel and leaves the column as it is.
-          const ops: LayoutOp[] = revealed !== undefined && findTabPane(state, revealed).host === 'float'
-            ? []
-            : [...planSetExpanded(state, true)]
-          let openedInNewPane: TabId | undefined
-          const split = intent.preferNewPane === true && replace === undefined && revealed === undefined
-            ? planSplitPane(state, mint, paneId, (id) => {
-              openedInNewPane = id
-              return { id, kind, contentId, title }
-            })
-            : []
-          const planned = revealed !== undefined
-            ? { ops: [{ type: 'focusTab' as const, tabId: revealed }], tabId: revealed }
-            : openedInNewPane !== undefined
-              ? { ops: split, tabId: openedInNewPane }
-              : planOpenContent(state, mint, {
-                kind,
-                contentId,
-                title,
-                ...paneId === undefined ? {} : { paneId },
-                ...index === undefined ? {} : { index },
-                ...page
-                  ? { revealIfOpened: false }
-                  : intent.revealIfOpened === undefined ? {} : { revealIfOpened: intent.revealIfOpened },
-              })
-          ops.push(...planned.ops)
-          // A reveal keeps the replaced tab; only new content takes its place.
-          if (replace !== undefined && revealed === undefined) ops.push({ type: 'closeTab', tabId: replace })
-          settled(planned.tabId)
-          return ops
-        }, seed))
+      openContent: (d, groupId: string, intent, settled) => {
+        const prepared = prepareOpenContent(d.byGroup[groupId] ?? createSurface(groupId), intent, seed, groupId, sourceForGroup(groupId))
+        d.byGroup = { ...d.byGroup, [groupId]: prepared.surface }
+        settled(prepared.tabId)
+      },
+      commitPrepared: (d, groupId: string, surface, publish) => {
+        d.byGroup = { ...d.byGroup, [groupId]: surface }
+        publish?.()
       },
       // A page is never copied: the copy would sit beside it in the same pane.
-      duplicateTab: (d, sessionId: string, tabId: TabId) => {
-        d.bySession = seat(d, sessionId, s =>
-          advance(s, (state, mint) => pageKind(state, tabId) !== undefined ? [] : planDuplicateTab(state, mint, tabId).ops, seed))
+      duplicateTab: (d, groupId: string, tabId: TabId) => {
+        d.byGroup = seat(d, groupId, s =>
+          advance(s, (state, mint) => pageKind(state, tabId) !== undefined ? [] : planDuplicateTab(state, mint, tabId).ops,
+            seed, groupId, sourceForGroup(groupId)))
       },
-      // A tab already gone — closed twice by a racing callback and the user — is
-      // left alone rather than handed to the kit, which refuses an unknown tab.
-      // The docked surface's last tab follows the close rule, whoever asks: the
-      // guide stays (the kit hides its close routes through `canCloseTab`, and
-      // this plan refuses the programmatic path), and anything else closes
-      // together with the column, which stays empty until an expansion seeds
-      // the then-current default page.
-      closeTab: (d, sessionId: string, tabId: TabId) => {
-        d.bySession = seat(d, sessionId, s => advance(s, (state) => {
+      // A tab already gone is left alone. The sole docked guide stays; closing the
+      // last non-guide docked tab collapses the column and leaves fullscreen.
+      closeTab: (d, groupId: string, tabId: TabId) => {
+        d.byGroup = seat(d, groupId, s => advance(s, (state) => {
           if (!canCloseTab(s, tabId)) return []
           if (!soleDockedTab(state, tabId)) return [{ type: 'closeTab', tabId }]
-          // The collapse also leaves fullscreen: the reopened column shows only
-          // the reseeded default page, which never earns the whole window.
           return [{ type: 'closeTab', tabId }, ...planSetMode(state, 'push'), ...planSetExpanded(state, false)]
-        }, seed))
+        }, entrySeed, groupId, sourceForGroup(groupId)))
       },
-      focusTab: (d, sessionId: string, tabId: TabId) => {
-        d.bySession = seat(d, sessionId, s => advance(s, state => planFocusTab(state, tabId), seed))
+      focusTab: (d, groupId: string, tabId: TabId) => {
+        d.byGroup = seat(d, groupId, s => recordNavigation(s,
+          advance(s, state => planFocusTab(state, tabId), seed, groupId, sourceForGroup(groupId)), tabId))
       },
-      focusPane: (d, sessionId: string, paneId: PaneId) => {
-        d.bySession = seat(d, sessionId, s => advance(s, state => planFocusPane(state, paneId), seed))
+      focusPane: (d, groupId: string, paneId: PaneId) => {
+        d.byGroup = seat(d, groupId, s => advance(s, state => planFocusPane(state, paneId), seed, groupId, sourceForGroup(groupId)))
       },
-      placeTab: (d, sessionId: string, tabId: TabId, toPaneId: PaneId, index: number) => {
-        d.bySession = seat(d, sessionId, s =>
-          advance(s, state => arriving(state, tabId, toPaneId, () => planPlaceTab(state, tabId, toPaneId, index)), seed))
+      placeTab: (d, groupId: string, tabId: TabId, toPaneId: PaneId, index: number) => {
+        d.byGroup = seat(d, groupId, s =>
+          advance(s, state => arriving(state, tabId, toPaneId, () => planPlaceTab(state, tabId, toPaneId, index)),
+            entrySeed, groupId, sourceForGroup(groupId)))
       },
-      // Only a centre release lands in the target pane; an edge release makes a
-      // new pane, where nothing can already be — and when the release drags a
-      // pane's only tab to that pane's own edge, the default page backfills it.
-      dropTab: (d, sessionId: string, tabId: TabId, paneId: PaneId, zone: DockZone) => {
-        d.bySession = seat(d, sessionId, s => advance(s, (state, mint, makeTab) => {
+      // Only a centre release lands in the target pane; horizontal edge releases
+      // split up to two panes and backfill a vacated sole-tab pane.
+      dropTab: (d, groupId: string, tabId: TabId, paneId: PaneId, zone: DockZone) => {
+        d.byGroup = seat(d, groupId, s => advance(s, (state, mint, makeTab) => {
           if (zone === 'top' || zone === 'bottom') return []
           if (zone !== 'center' && dockPaneIds(state).length >= 2) return []
           const plan = (): readonly LayoutOp[] => planDropTab(state, mint, tabId, paneId, zone, makeTab)
           return zone === 'center' ? arriving(state, tabId, paneId, plan) : plan()
-        }, seed))
+        }, entrySeed, groupId, sourceForGroup(groupId)))
       },
-      floatTab: (d, sessionId: string, tabId: TabId, rect?: FloatRect) => {
-        d.bySession = seat(d, sessionId, s =>
-          advance(s, (state, mint) => planFloatTab(state, mint, tabId, rect).ops, seed))
+      floatTab: (d, groupId: string, tabId: TabId, rect?: FloatRect) => {
+        d.byGroup = seat(d, groupId, s =>
+          advance(s, (state, mint) => planFloatTab(state, mint, tabId, rect).ops, entrySeed, groupId, sourceForGroup(groupId)))
       },
       // A floating pane holds one tab; docking it back expands the column and
-      // lands in the active docked pane, and only a page is subject to the
-      // merge rule there.
-      unfloatPane: (d, sessionId: string, paneId: PaneId) => {
-        d.bySession = seat(d, sessionId, s => advance(s, (state) => {
+      // lands in the active docked pane, and only a page is subject to the merge rule there.
+      unfloatPane: (d, groupId: string, paneId: PaneId) => {
+        d.byGroup = seat(d, groupId, s => advance(s, (state) => {
           const floated = getPane(state, paneId).tabs[0]
           const plan = (): readonly LayoutOp[] => planUnfloatPane(state, paneId)
           /* v8 ignore next -- a floating pane holds exactly one tab. */
           const ops = floated === undefined ? plan() : arriving(state, floated, activeDockPaneId(state), plan)
           return [...planSetExpanded(state, true), ...ops]
-        }, seed))
+        }, entrySeed, groupId, sourceForGroup(groupId)))
       },
-      moveFloat: (d, sessionId: string, paneId: PaneId, x: number, y: number) => {
-        d.bySession = seat(d, sessionId, s => advance(s, () => [{ type: 'moveFloat', paneId, x, y }], seed))
+      moveFloat: (d, groupId: string, paneId: PaneId, x: number, y: number) => {
+        d.byGroup = seat(d, groupId, s => advance(s, () => [{ type: 'moveFloat', paneId, x, y }], seed, groupId, sourceForGroup(groupId)))
       },
-      resizeFloat: (d, sessionId: string, paneId: PaneId, rect: FloatRect) => {
-        d.bySession = seat(d, sessionId, s => advance(s, () => [{ type: 'resizeFloat', paneId, rect }], seed))
+      resizeFloat: (d, groupId: string, paneId: PaneId, rect: FloatRect) => {
+        d.byGroup = seat(d, groupId, s => advance(s, () => [{ type: 'resizeFloat', paneId, rect }], seed, groupId, sourceForGroup(groupId)))
       },
-      resizeSplit: (d, sessionId: string, splitId: SplitId, sizes: readonly number[]) => {
-        d.bySession = seat(d, sessionId, s => advance(s, () => planResizeSplit(splitId, sizes, 0.2), seed))
+      resizeSplit: (d, groupId: string, splitId: SplitId, sizes: readonly number[]) => {
+        d.byGroup = seat(d, groupId, s => advance(s, () => planResizeSplit(splitId, sizes, 0.2), seed, groupId, sourceForGroup(groupId)))
       },
-      undo: (d, sessionId: string) => {
-        d.bySession = seat(d, sessionId, s => stepped(s, stepBack))
+      undo: (d, groupId: string) => {
+        d.byGroup = seat(d, groupId, s => stepped(s, stepBack))
       },
-      redo: (d, sessionId: string) => {
-        d.bySession = seat(d, sessionId, s => stepped(s, stepForward))
+      redo: (d, groupId: string) => {
+        d.byGroup = seat(d, groupId, s => stepped(s, stepForward))
       },
     },
   })
-  return { ...handle, create(scopeKey) {
-    const instance = handle.create(scopeKey)
-    if (scopeKey === undefined) return instance
-    const saved = readSidebarLayout(scopeKey)
-    if (saved !== undefined) instance.store.set({ bySession: { [scopeKey]: saved } })
+  let root: ReturnType<typeof handle.create> | undefined
+  let restoring = false
+  const loaded = new Set<string>()
+  const refused = new Map<string, SidebarLayoutRead>()
+  const create = (): ReturnType<typeof handle.create> => {
+    if (root !== undefined) return root
+    const instance = handle.create()
+    let previous = instance.getSnapshot()
     instance.subscribe(() => {
-      const surface = instance.getSnapshot().bySession[scopeKey]
-      if (surface !== undefined) writeSidebarLayout(scopeKey, surface)
+      const current = instance.getSnapshot()
+      if (restoring) { previous = current; return }
+      for (const [groupId, surface] of Object.entries(current.byGroup)) {
+        if (surface === previous.byGroup[groupId]) continue
+        const read = refused.get(groupId)
+        const rejected = read?.status === 'invalid' ? read : undefined
+        if (writeSidebarLayout(groupId, surface, rejected) && rejected !== undefined) refused.set(groupId, { status: 'missing' })
+      }
+      previous = current
     })
-    return { ...instance, clearPersisted: () => { clearSidebarLayout(scopeKey) } }
+    root = instance
+    return instance
+  }
+  return { ...handle, create, loadGroup(groupId, inheritSession) {
+    if (loaded.has(groupId)) {
+      const read = refused.get(groupId)
+      return read?.status === 'invalid' ? { status: 'missing' } : read ?? { status: 'missing' }
+    }
+    const read = inheritSession === undefined ? inspectSidebarLayout(groupId) : inheritSessionSidebarLayout(inheritSession, groupId)
+    loaded.add(groupId)
+    refused.set(groupId, read)
+    if (read.status === 'saved') {
+      // Initial restoration does not rewrite either namespace before a user intent commits.
+      const instance = create()
+      restoring = true
+      try { instance.store.set({ byGroup: { ...instance.getSnapshot().byGroup, [groupId]: read.surface } }) }
+      finally { restoring = false }
+    }
+    return read.status === 'invalid' ? { status: 'missing' } : read
   } }
 }

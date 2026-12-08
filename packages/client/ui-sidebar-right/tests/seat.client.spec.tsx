@@ -13,8 +13,11 @@ import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { PaneId, SplitId, TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
 import { dockPaneIds, getPane } from '@deepseek-ai/dsh-client-ui-dockkit'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
+import { sessionLayoutGroup, workspaceLayoutGroup } from '../src/client/layout-group.ts'
 import { apply, inject } from '../src/client/index.ts'
 import { intentsFor } from '../src/client/shell/SidebarRight.tsx'
+import { SidebarRightController } from '../src/client/service.ts'
 import { registerSidebarShortcuts } from '../src/client/shortcuts.ts'
 import { ShortcutRegistry } from '@deepseek-ai/dsh-client-shortcuts/src/client/registry.ts'
 import type { SidebarRightTabInfo, SidebarRightTabMenuOwnerProps } from '../src/client/contract/slots.ts'
@@ -34,6 +37,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 }
 
 const SESSION = 's-test' as SessionId
+const GROUP = sessionLayoutGroup(SESSION)
 const OTHER = 's-other' as SessionId
 const runtimes: SlotTestRuntime[] = []
 let getAnimationsDescriptor: PropertyDescriptor | undefined
@@ -48,6 +52,7 @@ afterEach(async () => {
     for (const runtime of runtimes.splice(0)) await runtime.dispose()
   } finally {
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
     if (getAnimationsDescriptor === undefined) Reflect.deleteProperty(Element.prototype, 'getAnimations')
     else Object.defineProperty(Element.prototype, 'getAnimations', getAnimationsDescriptor)
   }
@@ -69,7 +74,9 @@ function transition(property = 'transform') {
   }
 }
 
-async function mountSeat(viewportWidth = 1440, canShow = true, entryCount = 0, opener = false, keepMounted = false) {
+async function mountSeat(viewportWidth = 1440, canShow = true, entryCount = 0, opener = false, keepMounted = false, workspace = false) {
+  vi.stubGlobal('__DSH_SIDEBAR_RIGHT_CONFIG__', { grouping: workspace ? 'workspace' : 'session' })
+  const group = workspace ? workspaceLayoutGroup('shared-workspace' as WorkspaceId) : GROUP
   const runtime = await SlotTestRuntime.create()
   runtimes.push(runtime)
   const frame = { openRightbar: vi.fn(), closeRightbar: vi.fn(), panelInfo: runtime.panelInfo }
@@ -90,7 +97,10 @@ async function mountSeat(viewportWidth = 1440, canShow = true, entryCount = 0, o
   })
   await runtime.sessions.add({ id: SESSION })
   let reference = runtime.sessions.retainFor(runtime.ctx, SESSION, { source: 'mainView' })
+  if (workspace) runtime.ctx.provide('sidebarRightGrouping', { revision: createSnapshotStore(0),
+    resolve: async () => ({ status: 'workspace', workspaceId: 'shared-workspace' as WorkspaceId }) })
   const feature = await runtime.mount({ inject: [...inject], apply })
+  await vi.waitFor(() => { expect(runtime.ctx.sidebarRight.mounted.getSnapshot()).toBe(SESSION) })
   // The frame mounts the Conversation column before the right column, so a
   // Conversation component's mount effect runs before the seat's. The opener
   // stands in for one that opens a resource as soon as a seat is mounted — it
@@ -152,11 +162,12 @@ async function mountSeat(viewportWidth = 1440, canShow = true, entryCount = 0, o
     runtime.ctx.sidebarRightTabs.register({ id: `test/${kind}`, kind, multiple, title: () => kind })
     runtime.slots.register({ name: 'sidebar.right.pane.tab', key: `test/${kind}` }, Body)
   }
-  const instance = runtime.storeOf('rightbar.session', reference) as ReturnType<ReturnType<typeof createSidebarRightStore>['create']>
+  const instance = runtime.storeOf('rightbar.group') as ReturnType<ReturnType<typeof createSidebarRightStore>['create']>
   const controller = runtime.ctx.sidebarRight
-  const layout = () => instance.getSnapshot().bySession[SESSION]!.layout
-  const open = (name = 'a.txt', options?: Parameters<typeof controller.openResource>[1]) => {
-    act(() => { controller.openResource(`dsh-resource://file/session/s-test/${name}`, options) })
+  if (!(controller instanceof SidebarRightController)) throw new Error('expected the native sidebar provider')
+  const layout = () => instance.getSnapshot().byGroup[group]!.layout
+  const open = async (name = 'a.txt', options?: Parameters<typeof controller.openResource>[1]) => {
+    await act(async () => { controller.openResource(`dsh-resource://file/session/s-test/${name}`, options) })
     return controller.active()!
   }
   const selectSession = (id: SessionId): void => {
@@ -177,20 +188,20 @@ it('keeps duplicate Session Tabs independent and preserves a body through dockin
     h.runtime.ctx.sidebarRightTabs.register({ id: 'test/shared', kind: 'shared', keepMounted: true, title: () => 'Shared' })
     h.runtime.slots.register({ name: 'sidebar.right.pane.tab', key: 'test/shared' }, () => <input data-page-input />)
   })
-  act(() => { h.controller.openTab('shared') })
+  await act(async () => { h.controller.openTab('shared') })
   const tab = h.controller.active()!
   const body = document.querySelector<HTMLInputElement>('[data-page-input]')!
   const cell = body.closest('[data-dockkit-host]')
   const close = vi.fn()
   h.runtime.ctx.effect(() => h.controller.registerCloseHandler('shared', close))
-  act(() => { h.controller.openTab('shared', { replaceTab: tab.id, revealIfOpened: false }) })
+  await act(async () => { h.controller.openTab('shared', { replaceTab: tab.id, revealIfOpened: false }) })
   expect(close).not.toHaveBeenCalled()
   let otherPane: PaneId | undefined
   act(() => { otherPane = h.controller.split() })
   fireEvent.click(body)
   expect(h.controller.active()?.id).toBe(tab.id)
   expect(otherPane).toBeDefined()
-  act(() => { h.controller.openTab('shared', { paneId: otherPane!, revealIfOpened: false, preferNewPane: true }) })
+  await act(async () => { h.controller.openTab('shared', { paneId: otherPane!, revealIfOpened: false, preferNewPane: true }) })
   expect(h.controller.tabsIn(SESSION).filter(tab => tab.kind === 'shared')).toHaveLength(2)
   const duplicate = h.controller.active()!
   expect(duplicate.id).not.toBe(tab.id)
@@ -201,7 +212,7 @@ it('keeps duplicate Session Tabs independent and preserves a body through dockin
   expect(body.closest('[data-dockkit-host]')).toBe(cell)
   const floating = h.controller.focusedTarget(body)!
   expect(floating.host).toBe('float')
-  act(() => { h.actions.setExpanded(SESSION, false) })
+  act(() => { h.actions.setExpanded(GROUP, false) })
   expect(body.closest('[hidden]')).toBeNull()
   expect(body.closest('[aria-hidden="true"]')).toBeNull()
   act(() => { body.focus() })
@@ -224,7 +235,7 @@ it('never detaches a retained page\'s embedded element across floating replaceme
       () => <div data-webview-host ref={(host) => { if (host !== null && !host.contains(webview)) host.append(webview) }} />)
     h.registerPage('files')
   })
-  act(() => { h.controller.openTab('webapp') })
+  await act(async () => { h.controller.openTab('webapp') })
   const page = h.controller.active()!
   const parent = webview.parentElement
   expect(webview.isConnected).toBe(true)
@@ -239,19 +250,19 @@ it('never detaches a retained page\'s embedded element across floating replaceme
   }
 
   // A floating tab is replaced in its panel by new content, then reveals content already open.
-  const a = h.open('a.txt')
+  const a = await h.open('a.txt')
   act(() => { h.controller.float(a.id) })
-  h.open('b.txt', { replaceTab: a.id })
+  await h.open('b.txt', { replaceTab: a.id })
   kept()
   const floating = h.controller.active()!
-  h.open('c.txt')
-  h.open('c.txt', { replaceTab: floating.id })
+  await h.open('c.txt')
+  await h.open('c.txt', { replaceTab: floating.id })
   kept()
   // A page opens from a docked target and from a floating one.
-  act(() => { h.controller.openTabFromTarget('files', h.controller.commandTarget()!) })
+  await act(async () => { h.controller.openTabFromTarget('files', h.controller.commandTarget()!) })
   kept()
   const target = h.controller.focusedTarget(element(h.view.container, `[data-tab-body="${floating.id}"]`))!
-  act(() => { h.controller.openTabFromTarget('files', target) })
+  await act(async () => { h.controller.openTabFromTarget('files', target) })
   kept()
   // The page itself floats, docks, and moves to another pane.
   act(() => { h.controller.float(page.id) })
@@ -261,7 +272,7 @@ it('never detaches a retained page\'s embedded element across floating replaceme
   kept()
   let other: PaneId | undefined
   act(() => { other = h.controller.split() })
-  act(() => { h.actions.placeTab(SESSION, page.id, other!, 0) })
+  act(() => { h.actions.placeTab(GROUP, page.id, other!, 0) })
   expect(getPane(h.layout(), other!).tabs).toContain(page.id)
   kept()
   act(() => { h.controller.toggleExpanded() })
@@ -282,7 +293,7 @@ it('retains a collapsed Session Tab and remounts an unretained hidden body', asy
     h.runtime.ctx.sidebarRightTabs.register({ id: 'test/retention', kind: 'retention', title: () => 'Retention' })
     h.runtime.slots.register({ name: 'sidebar.right.pane.tab', key: 'test/retention' }, Body)
   })
-  act(() => { h.controller.openTab('retention') })
+  await act(async () => { h.controller.openTab('retention') })
   const tab = h.controller.active()!
   const body = document.querySelector('[data-retention-parity]')!
   const signal = latest!.tab.signal
@@ -292,7 +303,7 @@ it('retains a collapsed Session Tab and remounts an unretained hidden body', asy
   expect(latest!.tab.visible).toBe(false)
   act(() => { h.controller.toggleExpanded() })
   expect(document.querySelector('[data-retention-parity]')).toBe(body)
-  act(() => { h.controller.openTab('guide') })
+  await act(async () => { h.controller.openTab('guide') })
   expect(body.isConnected).toBe(false)
   expect(signal.aborted).toBe(false)
   act(() => { h.controller.focus(tab.id) })
@@ -312,7 +323,7 @@ it('rebinds a restored Session Tab lifetime even when close and undo share one r
     h.runtime.ctx.sidebarRightTabs.register({ id: 'test/restored', kind: 'restored', keepMounted: true, title: () => 'Restored' })
     h.runtime.slots.register({ name: 'sidebar.right.pane.tab', key: 'test/restored' }, Body)
   })
-  act(() => { h.controller.openTab('restored') })
+  await act(async () => { h.controller.openTab('restored') })
   const tab = h.controller.active()!
   const original = document.querySelector('[data-restored-tab]')!
   const before = lifetime!
@@ -335,7 +346,7 @@ function element(container: HTMLElement, selector: string): HTMLElement {
 describe('RightbarSeat presentation', () => {
   it('keeps a background retained body through standard-source registration and removal', async () => {
     const h = await mountSeat(1440, true, 0, false, true)
-    const tab = h.open('retained.txt')
+    const tab = await h.open('retained.txt')
     const body = element(h.view.container, `[data-tab-body="${tab.id}"]`)
     await act(async () => { await h.runtime.sessions.add({ id: OTHER }) })
     act(() => { h.selectSession(OTHER) })
@@ -369,7 +380,7 @@ describe('RightbarSeat presentation', () => {
     const selection = document.getSelection()!
     selection.selectAllChildren(editor)
     selection.collapseToEnd()
-    act(() => { h.controller.openTabFromTarget('files', h.controller.commandTarget()!) })
+    await act(async () => { h.controller.openTabFromTarget('files', h.controller.commandTarget()!) })
     expect(document.activeElement?.hasAttribute('data-dockkit-pane')).toBe(true)
     expect(editor.contains(selection.anchorNode)).toBe(false)
     expect(editor.textContent).toBe('unsent draft')
@@ -398,29 +409,29 @@ describe('RightbarSeat presentation', () => {
     expect(h.layout().expanded).toBe(false)
     expect(closeWindow).not.toHaveBeenCalled()
     act(() => { h.controller.toggleExpanded() })
-    act(() => { h.controller.openTabFromTarget('browser', h.controller.commandTarget()!) })
+    await act(async () => { h.controller.openTabFromTarget('browser', h.controller.commandTarget()!) })
     expect(Object.values(h.layout().tabs).map(tab => tab.kind)).toEqual(['browser'])
     expect(focusedPane()).toBe(h.layout().activePaneId)
     const input = document.createElement('input')
     element(h.view.container, '[data-tab-body]').append(input)
     input.focus()
-    act(() => { h.controller.openTabFromTarget('browser', h.controller.commandTarget()!) })
+    await act(async () => { h.controller.openTabFromTarget('browser', h.controller.commandTarget()!) })
     expect(input.isConnected).toBe(false)
     expect(focusedPane()).toBe(h.layout().activePaneId)
     close()
     expect(Object.values(h.layout().tabs).map(tab => tab.kind)).toEqual(['browser'])
-    act(() => { h.controller.openTabFromTarget('files', h.controller.commandTarget()!) })
+    await act(async () => { h.controller.openTabFromTarget('files', h.controller.commandTarget()!) })
     const files = h.controller.active()!
-    act(() => { h.controller.openTabFromTarget('browser', h.controller.commandTarget()!) })
-    act(() => { h.controller.openTabFromTarget('files', h.controller.commandTarget()!) })
+    await act(async () => { h.controller.openTabFromTarget('browser', h.controller.commandTarget()!) })
+    await act(async () => { h.controller.openTabFromTarget('files', h.controller.commandTarget()!) })
     expect(h.controller.active()?.id).toBe(files.id)
     expect(focusedPane()).toBe(h.layout().activePaneId)
     act(() => { h.controller.float(files.id) })
     const float = document.querySelector<HTMLElement>('[data-dockkit-float]')!
     float.focus()
-    act(() => { h.controller.openTabFromTarget('files', h.controller.commandTarget()!) })
+    await act(async () => { h.controller.openTabFromTarget('files', h.controller.commandTarget()!) })
     expect(focusedPane()).toBe(float.dataset.dockkitFloat)
-    act(() => { h.controller.openTabFromTarget('terminal', h.controller.commandTarget()!) })
+    await act(async () => { h.controller.openTabFromTarget('terminal', h.controller.commandTarget()!) })
     expect(document.activeElement?.hasAttribute('data-dockkit-pane')).toBe(true)
     expect(h.controller.active()?.kind).toBe('terminal')
     close()
@@ -435,7 +446,7 @@ describe('RightbarSeat presentation', () => {
 
   it('focuses the new pane after splitting replaces the focused pane DOM', async () => {
     const h = await mountSeat()
-    h.open()
+    await h.open()
     element(h.view.container, '[data-dockkit-tab]').focus()
     let created: PaneId | undefined
     act(() => { created = h.controller.split() })
@@ -444,7 +455,7 @@ describe('RightbarSeat presentation', () => {
 
   it('focuses the dock on expansion while leaving floating focus alone on collapse', async () => {
     const h = await mountSeat()
-    const tab = h.open()
+    const tab = await h.open()
     act(() => { h.controller.float(tab.id) })
     const floating = element(h.view.container, '[data-dockkit-float]')
     floating.focus()
@@ -456,7 +467,7 @@ describe('RightbarSeat presentation', () => {
 
   it('retains the focused page when its body moves between docked and floating panes', async () => {
     const h = await mountSeat()
-    const tab = h.open()
+    const tab = await h.open()
     const input = document.createElement('input')
     document.querySelector<HTMLElement>('[data-tab-body]')!.append(input)
     input.focus()
@@ -471,10 +482,10 @@ describe('RightbarSeat presentation', () => {
 
   it('hides for a global main panel and retains the Session sidebar state', async () => {
     const h = await mountSeat()
-    h.open('retained.txt')
+    await h.open('retained.txt')
     const retained = h.layout()
     act(() => { h.runtime.panelInfo.set({ activePanelId: 'other-panel' as MainPanelId }) })
-    expect(element(h.view.container, '[data-sidebar-right-session]').hidden).toBe(true)
+    expect(element(h.view.container, '[data-sidebar-right-group]').hidden).toBe(true)
     expect(h.frame.closeRightbar).toHaveBeenCalled()
     expect(h.layout()).toBe(retained)
     act(() => { h.runtime.panelInfo.set({ activePanelId: null }) })
@@ -487,16 +498,16 @@ describe('RightbarSeat presentation', () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
     expect(h.controller.mounted.getSnapshot()).toBe(SESSION)
     // Armed while the Session is already on screen: the ordinary case.
-    act(() => { h.arm(true) })
+    await act(async () => { h.arm(true) })
     expect(h.opened).toHaveLength(1)
     expect(Object.values(h.layout().tabs).map(tab => tab.contentId)).toEqual(h.opened)
     // A global panel takes the Conversation's place and hides the Sidebar.
     act(() => { h.runtime.panelInfo.set({ activePanelId: 'other-panel' as MainPanelId }) })
-    expect(element(h.view.container, '[data-sidebar-right-session]').hidden).toBe(true)
+    expect(element(h.view.container, '[data-sidebar-right-group]').hidden).toBe(true)
     expect(h.controller.mounted.getSnapshot()).toBeUndefined()
     // Returning names the Session before the Conversation renders, so the
     // opener's effect in that commit opens into the Session's store.
-    act(() => { h.runtime.panelInfo.set({ activePanelId: null }) })
+    await act(async () => { h.runtime.panelInfo.set({ activePanelId: null }) })
     expect(h.controller.mounted.getSnapshot()).toBe(SESSION)
     expect(h.opened).toHaveLength(2)
     expect(Object.values(h.layout().tabs).map(tab => tab.contentId)).toEqual(h.opened)
@@ -513,8 +524,8 @@ describe('RightbarSeat presentation', () => {
     try {
       // The opener mounts in the commit that also carries a store commit of the
       // seat, and its effect runs before the seat's own effects.
-      act(() => {
-        h.actions.toggleExpanded(SESSION)
+      await act(async () => {
+        h.actions.toggleExpanded(GROUP)
         h.arm(true)
       })
       expect(published).toEqual([])
@@ -570,7 +581,7 @@ describe('RightbarSeat presentation', () => {
     const reseeded = Object.values(h.layout().tabs)[0]!
     expect(reseeded.kind).toBe('text')
     expect(reseeded.id).not.toBe(initial.id)
-    fireEvent.click(element(h.view.container, '[data-dockkit-add-tab]'))
+    await act(async () => { fireEvent.click(element(h.view.container, '[data-dockkit-add-tab]')) })
     const guide = Object.values(h.layout().tabs).find(tab => tab.kind === 'guide')!
     expect(h.view.container.querySelector('[data-dockkit-add-tab]')).toBeNull()
     expect(h.view.container.querySelector(`[data-dockkit-tab-close="${reseeded.id}"]`)).not.toBeNull()
@@ -578,7 +589,7 @@ describe('RightbarSeat presentation', () => {
     act(() => { h.controller.close(reseeded.id) })
     expect(h.layout().tabs[reseeded.id]).toBeUndefined()
     expect(h.view.container.querySelector(`[data-dockkit-tab-close="${guide.id}"]`)).toBeNull()
-    const preview = h.open('ordinary.txt')
+    const preview = await h.open('ordinary.txt')
     expect(h.view.container.querySelector(`[data-dockkit-tab-close="${preview.id}"]`)).not.toBeNull()
     act(() => { h.controller.close(preview.id) })
     expect(h.layout().tabs[preview.id]).toBeUndefined()
@@ -590,7 +601,7 @@ describe('RightbarSeat presentation', () => {
 
   it('offers close for a floating tab while the docked pane keeps its sole tab', async () => {
     const h = await mountSeat()
-    const floating = h.open('floating.txt')
+    const floating = await h.open('floating.txt')
     act(() => { h.controller.float(floating.id) })
     const paneId = getPane(h.layout(), h.layout().floats[0]!).id
     expect(h.view.container.querySelector('[data-dockkit-tab-close]')).toBeNull()
@@ -610,7 +621,7 @@ describe('RightbarSeat presentation', () => {
     expect(panel.hasAttribute('data-sidebar-right-open')).toBe(false)
     expect(panel.getAttribute('aria-hidden')).toBe('true')
     expect(h.frame.closeRightbar).toHaveBeenCalled()
-    h.open()
+    await h.open()
     expect(element(h.view.container, '[data-sidebar-right-panel]')).toBe(panel)
     expect(panel.hasAttribute('data-sidebar-right-open')).toBe(true)
     expect(h.frame.openRightbar).toHaveBeenLastCalledWith(true, false)
@@ -622,23 +633,23 @@ describe('RightbarSeat presentation', () => {
     const h = await mountSeat()
     const panel = element(h.view.container, '[data-sidebar-right-panel]')
     expect(panel.hasAttribute('data-sidebar-right-opening')).toBe(false)
-    h.open()
+    await h.open()
     // The tab the opening seeds mounts under the mark, so it starts at the closed position.
     const host = element(h.view.container, "[data-dockkit-host='dock']")
     expect(panel.hasAttribute('data-sidebar-right-opening')).toBe(true)
     fireEvent.transitionEnd(host)
     expect(panel.hasAttribute('data-sidebar-right-opening')).toBe(false)
-    act(() => { h.actions.splitPane(SESSION) })
+    act(() => { h.actions.splitPane(GROUP) })
     expect(panel.hasAttribute('data-sidebar-right-opening')).toBe(false)
     fireEvent.click(element(h.view.container, '[data-sidebar-right-toggle]'))
     expect(panel.hasAttribute('data-sidebar-right-opening')).toBe(false)
-    act(() => { h.actions.setExpanded(SESSION, true) })
+    act(() => { h.actions.setExpanded(GROUP, true) })
     expect(panel.hasAttribute('data-sidebar-right-opening')).toBe(true)
     // Closing before the slide ends clears the mark.
     fireEvent.click(element(h.view.container, '[data-sidebar-right-toggle]'))
     expect(panel.hasAttribute('data-sidebar-right-opening')).toBe(false)
     // Leaving the screen cancels the slide, so returning shows the items in place.
-    act(() => { h.actions.setExpanded(SESSION, true) })
+    act(() => { h.actions.setExpanded(GROUP, true) })
     expect(panel.hasAttribute('data-sidebar-right-opening')).toBe(true)
     act(() => { h.runtime.panelInfo.set({ activePanelId: 'other-panel' as MainPanelId }) })
     act(() => { h.runtime.panelInfo.set({ activePanelId: null }) })
@@ -647,7 +658,7 @@ describe('RightbarSeat presentation', () => {
 
   it('fills the viewport without replacing the content tree or releasing the wide track', async () => {
     const h = await mountSeat()
-    const tab = h.open()
+    const tab = await h.open()
     const panel = element(h.view.container, '[data-sidebar-right-panel]')
     const body = element(h.view.container, '[data-tab-body]')
     expect(panel.style.width).toBe('420px')
@@ -669,7 +680,7 @@ describe('RightbarSeat presentation', () => {
 
   it('derives narrow fullscreen without recording mode and returns to normal when widened', async () => {
     const h = await mountSeat(767, false)
-    h.open()
+    await h.open()
     expect(h.layout().mode).toBe('push')
     expect(h.frame.openRightbar).toHaveBeenLastCalledWith(false, true)
     const stored = h.instance.getSnapshot()
@@ -682,7 +693,7 @@ describe('RightbarSeat presentation', () => {
 
   it('closes on automatic fullscreen exit and stays closed after widening', async () => {
     const h = await mountSeat(500, false)
-    const tab = h.open()
+    const tab = await h.open()
     const signal = h.bodies.get(tab.id)!.tab.signal
     fireEvent.click(element(h.view.container, '[data-sidebar-right-mode]'))
     expect(h.layout().expanded).toBe(false)
@@ -697,7 +708,7 @@ describe('RightbarSeat presentation', () => {
 
   it('applies the automatic fullscreen rule of the width it renders at to the fullscreen command', async () => {
     const h = await mountSeat()
-    h.open()
+    await h.open()
     // Narrowed below the automatic fullscreen width, the command closes the panel.
     h.view.update({ width: 420, viewportWidth: 700, canShow: false })
     fireEvent.click(element(h.view.container, '[data-sidebar-right-mode]'))
@@ -713,7 +724,7 @@ describe('RightbarSeat presentation', () => {
 
   it('preserves manual fullscreen through narrow and wide viewport changes', async () => {
     const h = await mountSeat()
-    h.open()
+    await h.open()
     fireEvent.click(element(h.view.container, '[data-sidebar-right-mode]'))
     const stored = h.instance.getSnapshot()
     h.view.update({ width: 420, viewportWidth: 500, canShow: false })
@@ -725,7 +736,7 @@ describe('RightbarSeat presentation', () => {
 
   it('collapses a normal panel that cannot fit without clearing records or reopening on growth', async () => {
     const h = await mountSeat()
-    const tab = h.open()
+    const tab = await h.open()
     const signal = h.bodies.get(tab.id)!.tab.signal
     h.view.update({ width: 420, viewportWidth: 900, canShow: false })
     expect(h.layout().expanded).toBe(false)
@@ -741,13 +752,13 @@ describe('RightbarSeat presentation', () => {
 describe('RightbarSeat fullscreen entry', () => {
   it('retains the previous report until its transform finishes, then leaves the track in place on exit', async () => {
     const h = await mountSeat()
-    act(() => { h.actions.setMode(SESSION, 'fullscreen') })
+    act(() => { h.actions.setMode(GROUP, 'fullscreen') })
     const panel = element(h.view.container, '[data-sidebar-right-panel]')
     const slide = transition()
     const unrelated = transition('opacity')
     vi.spyOn(panel, 'getAnimations').mockReturnValue([slide.animation, unrelated.animation])
     h.frame.closeRightbar.mockClear()
-    h.open()
+    await h.open()
     expect(panel.hasAttribute('data-sidebar-right-open')).toBe(true)
     expect(panel.dataset['sidebarRightPanel']).toBe('fullscreen')
     expect(h.frame.openRightbar).not.toHaveBeenCalled()
@@ -761,13 +772,13 @@ describe('RightbarSeat fullscreen entry', () => {
 
   it('reports immediately without a transform transition, including zero-duration and reduced-motion entry', async () => {
     const h = await mountSeat()
-    act(() => { h.actions.setMode(SESSION, 'fullscreen') })
+    act(() => { h.actions.setMode(GROUP, 'fullscreen') })
     const unrelated = transition('opacity')
     const ended = transition()
     ended.finish()
     vi.spyOn(element(h.view.container, '[data-sidebar-right-panel]'), 'getAnimations')
       .mockReturnValue([unrelated.animation, ended.animation])
-    h.open()
+    await h.open()
     expect(h.frame.openRightbar).toHaveBeenCalledExactlyOnceWith(true, true)
     unrelated.finish()
   })
@@ -776,7 +787,7 @@ describe('RightbarSeat fullscreen entry', () => {
     const h = await mountSeat(767, false)
     const slide = transition()
     vi.spyOn(element(h.view.container, '[data-sidebar-right-panel]'), 'getAnimations').mockReturnValue([slide.animation])
-    h.open()
+    await h.open()
     expect(h.frame.openRightbar).not.toHaveBeenCalled()
     await act(async () => { slide.cancel(); await Promise.allSettled([slide.animation.finished]) })
     expect(h.frame.openRightbar).toHaveBeenCalledExactlyOnceWith(false, true)
@@ -788,7 +799,7 @@ describe('RightbarSeat fullscreen entry', () => {
     const replacement = transition()
     const animations = vi.spyOn(element(h.view.container, '[data-sidebar-right-panel]'), 'getAnimations')
       .mockReturnValue([first.animation])
-    h.open()
+    await h.open()
     animations.mockReturnValue([replacement.animation])
     await act(async () => { first.cancel(); await Promise.allSettled([first.animation.finished]) })
     expect(h.frame.openRightbar).not.toHaveBeenCalled()
@@ -798,17 +809,17 @@ describe('RightbarSeat fullscreen entry', () => {
 
   it.each(['close', 'push', 'session', 'unmount'])('ignores a late completion after %s', async (change) => {
     const h = await mountSeat()
-    act(() => { h.actions.setMode(SESSION, 'fullscreen') })
+    act(() => { h.actions.setMode(GROUP, 'fullscreen') })
     const slide = transition()
     vi.spyOn(element(h.view.container, '[data-sidebar-right-panel]'), 'getAnimations').mockReturnValue([slide.animation])
-    h.open()
+    await h.open()
     expect(h.frame.openRightbar).not.toHaveBeenCalled()
     if (change === 'close') fireEvent.click(element(h.view.container, '[data-sidebar-right-toggle]'))
     else if (change === 'push') fireEvent.click(element(h.view.container, '[data-sidebar-right-mode]'))
     else if (change === 'session') {
       await h.runtime.sessions.add({ id: OTHER })
       act(() => { h.selectSession(OTHER) })
-      act(() => { h.controller.openResource('dsh-resource://file/session/s-other/b.txt') })
+      await act(async () => { h.controller.openResource('dsh-resource://file/session/s-other/b.txt') })
     } else await h.runtime.dispose()
     const openCalls = [...h.frame.openRightbar.mock.calls]
     const closeCalls = h.frame.closeRightbar.mock.calls.length
@@ -819,10 +830,10 @@ describe('RightbarSeat fullscreen entry', () => {
 
   it('uses the current viewport report when entry crosses the fullscreen breakpoint', async () => {
     const h = await mountSeat()
-    act(() => { h.actions.setMode(SESSION, 'fullscreen') })
+    act(() => { h.actions.setMode(GROUP, 'fullscreen') })
     const slide = transition()
     vi.spyOn(element(h.view.container, '[data-sidebar-right-panel]'), 'getAnimations').mockReturnValue([slide.animation])
-    h.open()
+    await h.open()
     h.view.update({ width: 420, viewportWidth: 500, canShow: false })
     expect(h.frame.openRightbar).not.toHaveBeenCalled()
     await act(async () => { slide.finish(); await slide.animation.finished })
@@ -834,7 +845,7 @@ describe('RightbarSeat fullscreen entry', () => {
     const slide = transition()
     const animations = vi.spyOn(element(h.view.container, '[data-sidebar-right-panel]'), 'getAnimations')
       .mockReturnValue([slide.animation])
-    h.open()
+    await h.open()
     expect(h.frame.openRightbar).toHaveBeenCalledExactlyOnceWith(true, false)
     expect(animations).not.toHaveBeenCalled()
     slide.finish()
@@ -842,14 +853,14 @@ describe('RightbarSeat fullscreen entry', () => {
 })
 
 describe('slot-owned useTabInfo', () => {
-  it('updates body and title navigation with no layout commit and retains the bound hook', async () => {
+  it('updates body and title navigation through one native commit and retains the bound hook', async () => {
     const h = await mountSeat()
-    const tab = h.open('a.txt', { params: { line: 3 } })
+    const tab = await h.open('a.txt', { params: { line: 3 } })
     const stored = h.instance.getSnapshot()
     const hook = h.hooks.get(tab.id)
     const signal = h.bodies.get(tab.id)!.tab.signal
-    act(() => { h.controller.tabDomain.navigate(SESSION, tab.id, { address: tab.contentId, params: { line: 7 } }) })
-    expect(h.instance.getSnapshot()).toBe(stored)
+    await act(async () => { h.controller.openResource(tab.contentId, { params: { line: 7 } }) })
+    expect(h.instance.getSnapshot()).not.toBe(stored)
     expect(h.hooks.get(tab.id)).toBe(hook)
     expect(h.bodies.get(tab.id)?.tab.navigation).toEqual({ address: tab.contentId, params: { line: 7 }, revision: 2 })
     expect(h.titles.get(tab.id)?.tab.navigation).toBe(h.bodies.get(tab.id)?.tab.navigation)
@@ -859,11 +870,11 @@ describe('slot-owned useTabInfo', () => {
 
   it('isolates same-kind record state and reports inactive titles, hiding, floating and docking', async () => {
     const h = await mountSeat()
-    const a = h.open('a.txt')
-    const b = h.open('b.txt')
+    const a = await h.open('a.txt')
+    const b = await h.open('b.txt')
     const bodyB = element(h.view.container, '[data-tab-body]')
     expect(h.titles.get(a.id)?.tab.visible).toBe(true)
-    act(() => { h.actions.focusTab(SESSION, a.id) })
+    act(() => { h.actions.focusTab(GROUP, a.id) })
     const bodyA = element(h.view.container, '[data-tab-body]')
     expect(bodyA.dataset['instance']).not.toBe(bodyB.dataset['instance'])
     expect(bodyA.dataset['tabBody']).toBe(a.id)
@@ -871,7 +882,7 @@ describe('slot-owned useTabInfo', () => {
     const docked = h.bodies.get(a.id)!.panel.id
     expect(h.bodies.get(a.id)?.panel).toEqual({ id: docked, isFloating: false })
     expect(h.titles.get(a.id)?.panel).toEqual({ id: docked, isFloating: false })
-    act(() => { h.actions.setExpanded(SESSION, false) })
+    act(() => { h.actions.setExpanded(GROUP, false) })
     expect(h.bodies.get(a.id)?.tab.visible).toBe(false)
     expect(h.titles.get(a.id)?.tab.visible).toBe(false)
     expect(h.titles.get(b.id)?.tab.visible).toBe(false)
@@ -894,19 +905,19 @@ describe('slot-owned useTabInfo', () => {
 
   it('keeps session records and navigation while unmounted, aborting only removal and plugin unload', async () => {
     const h = await mountSeat()
-    const own = h.open()
+    const own = await h.open()
     const info = h.bodies.get(own.id)!
     const stored = h.instance.getSnapshot()
     await h.runtime.sessions.add({ id: OTHER })
     expect(h.instance.getSnapshot()).toBe(stored)
     expect(info.tab.signal.aborted).toBe(false)
     act(() => { h.selectSession(OTHER) })
-    act(() => { h.controller.openResource('dsh-resource://file/session/s-other/other.txt', { params: { line: 9 } }) })
+    await act(async () => { h.controller.openResource('dsh-resource://file/session/s-other/other.txt', { params: { line: 9 } }) })
     const otherTab = h.controller.active()!
-    expect(otherTab.id).toBe(own.id)
+    expect(otherTab.id).not.toBe(own.id)
     const otherInfo = h.bodies.get(otherTab.id)!
     expect(otherInfo.tab.signal).not.toBe(info.tab.signal)
-    act(() => { info.tab.actions.openResource('dsh-resource://file/session/s-test/b.txt') })
+    await act(async () => { info.tab.actions.openResource('dsh-resource://file/session/s-test/b.txt') })
     expect(Object.values(h.layout().tabs).map(tab => tab.title)).toContain('b.txt')
     expect(h.controller.active()?.contentId).toBe(otherTab.contentId)
     expect(h.bodies.get(otherTab.id)?.tab.navigation.params).toEqual({ line: 9 })
@@ -942,19 +953,18 @@ describe('slot-owned useTabInfo', () => {
     })
     expect(h.view.container.querySelector('[data-sidebar-right-guide]')).toBeNull()
     expect(captured?.tab.kind).toBe('guide')
-    act(() => { h.controller.openTab('guide') })
+    await act(async () => { h.controller.openTab('guide') })
     const stored = h.instance.getSnapshot()
-    const guide = h.controller.active()!
-    act(() => { h.controller.tabDomain.navigate(SESSION, guide.id, { address: guide.contentId, params: undefined }) })
-    expect(h.instance.getSnapshot()).toBe(stored)
-    expect(captured?.tab.navigation.revision).toBe(2)
-    expect(element(h.view.container, '[data-guide-replacement]').dataset['guideReplacement']).toBe('2')
+    await act(async () => { h.controller.openTab('guide') })
+    expect(h.instance.getSnapshot()).not.toBe(stored)
+    expect(captured?.tab.navigation.revision).toBeGreaterThan(1)
+    expect(Number(element(h.view.container, '[data-guide-replacement]').dataset['guideReplacement'])).toBeGreaterThan(1)
     expect(captured?.sidebar.expanded).toBe(true)
   })
 
   it('follows type replacement and returns to the builtin when it leaves', async () => {
     const h = await mountSeat()
-    h.open()
+    await h.open()
     let release = () => {}
     await act(async () => {
       release = h.runtime.ctx.sidebarRightTabs.register({ id: 'extension/text', kind: 'text', title: () => 'Extension' })
@@ -973,7 +983,7 @@ describe('slot-owned useTabInfo', () => {
     await act(async () => {
       h.runtime.slots.register({ name: 'sidebar.right.tab.menu.item', id: 'test' },
         (props: PropsRuntime<'sidebar.right.tab.menu.item'>) => { menu = props; return null })
-      h.actions.openContent(SESSION, { kind: 'missing', contentId: 'missing://content', title: 'Missing' }, () => {})
+      h.actions.openContent(GROUP, { kind: 'missing', contentId: 'missing://content', title: 'Missing' }, () => {})
     })
     expect(h.view.container.querySelector('[data-sidebar-right-unavailable]')).not.toBeNull()
     const chip = element(h.view.container, '[data-dockkit-tab]')
@@ -1027,7 +1037,7 @@ describe('slot-owned useTabInfo', () => {
     const h = await mountSeat()
     // Expanding first seeds the left pane's guide; only the right pane will lack one.
     act(() => { h.controller.toggleExpanded() })
-    h.open()
+    await h.open()
     const splitButtons = () => h.view.container.querySelectorAll<HTMLButtonElement>('[data-dockkit-split-button]')
     expect(splitButtons()).toHaveLength(1)
     act(() => { h.controller.split() })
@@ -1038,15 +1048,15 @@ describe('slot-owned useTabInfo', () => {
     expect(splitButtons()).toHaveLength(2)
     expect([...splitButtons()].every(button => button.hasAttribute('disabled'))).toBe(true)
     const right = dockPaneIds(h.layout())[1]!
-    h.open('right.txt', { paneId: right })
+    await h.open('right.txt', { paneId: right })
     const guide = getPane(h.layout(), right).tabs.find(id => h.layout().tabs[id]?.kind === 'guide')!
-    act(() => { h.actions.closeTab(SESSION, guide) })
+    act(() => { h.actions.closeTab(GROUP, guide) })
     const add = element(h.view.container, '[data-dockkit-add-tab]')
     expect(add.closest('[data-dockkit-pane]')?.getAttribute('data-dockkit-pane')).toBe(right)
-    fireEvent.click(add)
+    await act(async () => { fireEvent.click(add) })
     expect(getPane(h.layout(), right).tabs.filter(id => h.layout().tabs[id]?.kind === 'guide')).toHaveLength(1)
     const closing = [...getPane(h.layout(), right).tabs]
-    act(() => { for (const tabId of closing) h.actions.closeTab(SESSION, tabId) })
+    act(() => { for (const tabId of closing) h.actions.closeTab(GROUP, tabId) })
     expect(dockPaneIds(h.layout())).toHaveLength(1)
     expect(splitButtons()).toHaveLength(1)
     expect(splitButtons()[0]?.disabled).toBe(false)
@@ -1099,7 +1109,7 @@ describe('intentsFor — the kit\'s gestures as one session\'s store actions', (
 
 it('keeps a resource tab and reports a synchronous cleanup failure from its close button', async () => {
   const h = await mountSeat()
-  const tab = h.open('terminal')
+  const tab = await h.open('terminal')
   const failure = new Error('process still running')
   const release = h.controller.registerCloseHandler('text', () => { throw failure })
   const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -1119,44 +1129,44 @@ it('keeps a resource tab and reports a synchronous cleanup failure from its clos
 describe('the reveal glow', () => {
   it('marks the pane of a revealed tab already on screen, docked or floating, restarts on a repeat, and clears when the animation ends', async () => {
     const h = await mountSeat()
-    const a = h.open('a.txt')
-    h.open('b.txt')
+    const a = await h.open('a.txt')
+    await h.open('b.txt')
     const marked = (): HTMLElement[] => [...document.querySelectorAll<HTMLElement>('[data-sidebar-right-flash]')]
     expect(marked()).toEqual([])
     // Switching back to a background tab is the visible change and marks nothing.
-    h.open('a.txt')
+    await h.open('a.txt')
     expect(marked()).toEqual([])
-    h.open('a.txt')
+    await h.open('a.txt')
     const pane = document.querySelector<HTMLElement>(`[data-dockkit-pane="${h.layout().activePaneId}"]`)!
     expect(marked()).toEqual([pane])
     expect(pane.dataset.sidebarRightFlash).toBe('odd')
-    h.open('a.txt')
+    await h.open('a.txt')
     expect(pane.dataset.sidebarRightFlash).toBe('even')
     fireEvent.animationEnd(pane)
     expect(marked()).toEqual([])
     act(() => { h.controller.float(a.id) })
-    h.open('a.txt')
+    await h.open('a.txt')
     const floating = document.querySelector<HTMLElement>('[data-dockkit-float]')!
     expect(marked()).toEqual([floating])
     fireEvent.animationEnd(floating)
     // An open that lands new content marks nothing.
-    h.open('c.txt')
+    await h.open('c.txt')
     expect(marked()).toEqual([])
   })
 
   it('plays each request once and only on screen: a hidden Session ends its glow and never replays it, and a later mount skips it', async () => {
     const h = await mountSeat()
-    h.open('a.txt')
-    h.open('b.txt')
+    await h.open('a.txt')
+    await h.open('b.txt')
     const marked = (): HTMLElement[] => [...document.querySelectorAll<HTMLElement>('[data-sidebar-right-flash]')]
-    h.open('b.txt')
+    await h.open('b.txt')
     expect(marked()).toHaveLength(1)
     act(() => { h.runtime.panelInfo.set({ activePanelId: 'other-panel' as MainPanelId }) })
     expect(marked()).toEqual([])
     act(() => { h.runtime.panelInfo.set({ activePanelId: null }) })
     expect(marked()).toEqual([])
     // A request whose Session is hidden in the same commit is dropped, not deferred.
-    act(() => {
+    await act(async () => {
       h.controller.openResource('dsh-resource://file/session/s-test/b.txt')
       h.runtime.panelInfo.set({ activePanelId: 'other-panel' as MainPanelId })
     })
@@ -1168,7 +1178,78 @@ describe('the reveal glow', () => {
     expect(again.container.querySelector('[data-dockkit-pane]')).not.toBeNull()
     expect(marked()).toEqual([])
     // A new request still plays.
-    h.open('b.txt')
+    await h.open('b.txt')
     expect(marked().length).toBeGreaterThan(0)
   })
+})
+
+it('keeps an ordinary tab DOM, draft and exact source Session through same-workspace selection', async () => {
+  const h = await mountSeat(1440, true, 0, false, true, true)
+  let effectiveSource: SessionId | undefined
+  await act(async () => {
+    h.runtime.ctx.sidebarRightTabs.register({ id: 'source-editor', kind: 'editor', keepMounted: true, title: () => 'Draft' })
+    h.runtime.slots.register({ name: 'sidebar.right.pane.tab', key: 'source-editor' }, ({ sessionId }: PropsRuntime<'sidebar.right.pane.tab'>) => {
+      effectiveSource = sessionId
+      return <input data-shared-source defaultValue="unsaved draft" />
+    })
+    h.controller.openTab('editor')
+  })
+  const tab = h.controller.active()!
+  const body = document.querySelector<HTMLInputElement>('[data-shared-source]')!
+  const occurrence = h.controller.tabDomain.occurrenceById(tab.id)
+  expect(effectiveSource).toBe(SESSION)
+  const layout = h.layout()
+  await act(async () => { await h.runtime.sessions.add({ id: OTHER }); h.selectSession(OTHER) })
+  expect(h.layout()).toBe(layout)
+  expect(document.querySelector('[data-shared-source]')).toBe(body)
+  expect(body.value).toBe('unsaved draft')
+  expect(effectiveSource).toBe(SESSION)
+  expect(h.controller.tabDomain.occurrenceById(tab.id)).toBe(occurrence)
+  expect(occurrence.signal.aborted).toBe(false)
+})
+
+it('pins a preview through the native controller and navigates distinct tab bodies with Alt arrows', async () => {
+  const h = await mountSeat()
+  const a = await h.open('a.txt', { preview: true })
+  const title = element(h.view.container, `[data-sidebar-right-tab-title][data-sidebar-right-tab="${a.id}"]`)
+  expect(title.hasAttribute('data-sidebar-right-preview')).toBe(true)
+  act(() => { h.controller.pin(h.controller.targetForTab(GROUP, a.id)!) })
+  expect(title.hasAttribute('data-sidebar-right-pinned')).toBe(true)
+  expect(title.hasAttribute('data-sidebar-right-preview')).toBe(false)
+  const b = await h.open('b.txt', { preview: true })
+  expect(h.layout().tabs[a.id]).toMatchObject({ pinned: true, preview: false })
+  expect(h.layout().tabs[b.id]).toMatchObject({ preview: true })
+  const registry = new ShortcutRegistry('web', 'windows')
+  h.runtime.ctx.effect(() => registerSidebarShortcuts({ register: command => registry.register(command),
+    registerFixed: command => registry.registerFixed(command), runtime: 'web' }, h.controller,
+  h.runtime.ctx.locale.bind('sidebarRight'), vi.fn()))
+  expect(registry.fixedCatalog.getSnapshot().map(command => command.id)).toEqual(['sidebar.right.back', 'sidebar.right.forward'])
+  const pane = element(h.view.container, '[data-dockkit-pane]')
+  pane.focus()
+  const navigate = async (code: 'ArrowLeft' | 'ArrowRight') => {
+    await act(async () => { fireEvent.keyDown(document.activeElement!, { code, altKey: true }) })
+  }
+  expect(fireEvent.keyDown(pane, { code: 'ArrowLeft', altKey: true, ctrlKey: true })).toBe(true)
+  expect(h.controller.active()?.id).toBe(b.id)
+  const dialog = document.createElement('div')
+  dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true'); document.body.append(dialog)
+  try {
+    expect(fireEvent.keyDown(pane, { code: 'ArrowLeft', altKey: true })).toBe(true)
+    expect(h.controller.active()?.id).toBe(b.id)
+  } finally { dialog.remove() }
+  expect(fireEvent.keyDown(pane, { code: 'ArrowLeft', altKey: true, isComposing: true })).toBe(true)
+  expect(h.controller.active()?.id).toBe(b.id)
+  const consumed = (event: KeyboardEvent) => { event.preventDefault() }
+  pane.addEventListener('keydown', consumed)
+  try {
+    await navigate('ArrowLeft')
+    expect(h.controller.active()?.id).toBe(b.id)
+  } finally { pane.removeEventListener('keydown', consumed) }
+  await navigate('ArrowLeft')
+  expect(h.controller.active()?.id).toBe(a.id)
+  expect(element(h.view.container, '[data-tab-body]').dataset['tabBody']).toBe(a.id)
+  await navigate('ArrowRight')
+  expect(h.controller.active()?.id).toBe(b.id)
+  expect(element(h.view.container, '[data-tab-body]').dataset['tabBody']).toBe(b.id)
+  expect(fireEvent.keyDown(document.activeElement!, { code: 'ArrowRight', altKey: true })).toBe(true)
 })

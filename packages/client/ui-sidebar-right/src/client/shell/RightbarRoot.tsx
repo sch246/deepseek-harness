@@ -1,38 +1,37 @@
-/** Root-scoped controller for the right Sidebar's Session content. */
-import { useLayoutEffect } from 'react'
+/** Root renderer of native layout groups; Session scopes belong to individual tabs. */
 import type { HostObservable, InjectFace, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { SidebarSessionViewSnapshot } from '../session-views.ts'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { SidebarRightSelection } from '../selection.ts'
+import type { SidebarRightState } from '../stores.ts'
+import type { SidebarRightLayoutGroupId } from '../layout-group.ts'
 import type {} from '../contract/slots.ts'
 import css from './SidebarRight.module.css'
 
-/** Root-only retained Session targets and their committed mount lifetimes. */
+/** Native selected ownership and root tree projections. */
 export interface RightbarRootInjected {
-  readonly hooks: { readonly views: HostObservable<readonly SidebarSessionViewSnapshot[]> }
-  readonly mountView: (reference: SessionReference) => () => void
+  readonly hooks: {
+    readonly selection: HostObservable<SidebarRightSelection>
+    readonly groups: HostObservable<SidebarRightState>
+    readonly defaults: HostObservable<ReadonlyMap<SidebarRightLayoutGroupId, SessionId>>
+  }
 }
 
-type RootProps = PropsRuntime<'rightbar'> & PropsRenderSlots<'rightbar.session'> & InjectFace<RightbarRootInjected>
-
-function SessionView({ view, visible, SessionProvider, renderSlot, mountView, width, viewportWidth, canShow }:
-  Pick<RootProps, 'SessionProvider' | 'renderSlot' | 'mountView' | 'width' | 'viewportWidth' | 'canShow'>
-  & { readonly view: SidebarSessionViewSnapshot; readonly visible: boolean }) {
-  useLayoutEffect(() => mountView(view.reference), [mountView, view.reference])
-  const active = visible && view.selected
-  return <div className={css.session} hidden={!active} data-sidebar-right-session={view.sessionId}>
-    <SessionProvider session={view.reference}>
-      {renderSlot('rightbar.session', { width, viewportWidth, canShow, active, retainTab: view.retainTab })}
-    </SessionProvider>
-  </div>
-}
+type RootProps = PropsRuntime<'rightbar'> & PropsRenderSlots<'rightbar.group'> & InjectFace<RightbarRootInjected>
 
 /**
- * Keep independent Session subtrees and hide those outside the selected Conversation.
- * @param props - frame geometry, view targets and the authorized Session renderer.
- * @returns the foreground and retained background Sidebars.
+ * Render one stable subtree per native group, independent of selected Session changes.
+ * @param props - native group projections and frame geometry.
+ * @returns foreground and retained background native layouts.
  */
-export function RightbarRoot({ usePanelInfo, useViews, ...props }: RootProps) {
+export function RightbarRoot({ usePanelInfo, useSelection, useGroups, useDefaults, renderSlot, width, viewportWidth, canShow }: RootProps) {
   const visible = usePanelInfo(info => info.activePanelId === null)
-  const views = useViews(value => value)
-  return <>{views.map(view => <SessionView key={view.sessionId} {...props} view={view} visible={visible} />)}</>
+  const selection = useSelection(value => value)
+  const groups = useGroups(value => value.byGroup)
+  const defaults = useDefaults(value => value)
+  return <>{[...defaults].filter(([groupId]) => groups[groupId] !== undefined).map(([groupId, sessionId]) => {
+    const active = visible && selection.status === 'ready' && selection.groupId === groupId
+    return <div className={css.session} hidden={!active} key={groupId} data-sidebar-right-group={groupId}>
+      {renderSlot('rightbar.group', { width, viewportWidth, canShow, groupId, sessionId, active })}
+    </div>
+  })}</>
 }

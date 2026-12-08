@@ -351,7 +351,7 @@ describe('SidebarRightController — the two opens', () => {
     publish()
     const before = entries()
     controller.openTab('guide', { replaceTab: tabOf('a.txt') })
-    expect(Object.values(layout().tabs).map(tab => tab.title)).toEqual(['seed', 'a.txt'])
+    expect(getPane(layout(), layout().activePaneId).tabs.map(id => layout().tabs[id]?.title)).toEqual(['seed', 'a.txt'])
     expect(controller.active()?.kind).toBe('guide')
     expect(entries()).toBe(before + 1)
   })
@@ -610,21 +610,19 @@ describe('SidebarRightController — a tab\'s own actions', () => {
     const releaseOther = adopt(OTHER, other)
     other.actions.open(OTHER)
     other.actions.setExpanded(OTHER, true)
-    const otherSurface = other.getSnapshot().bySession[OTHER]
+    const otherSurface = other.getSnapshot().byGroup[OTHER]
     if (otherSurface === undefined) throw new Error('expected the other surface')
     show(OTHER)
     fromOwn.openResource(B_TXT)
     fromOwn.openTab('guide', { revealIfOpened: false })
     expect(Object.values(layout().tabs).map(tab => tab.title)).toContain('b.txt')
-    expect(other.getSnapshot().bySession[OTHER]).toBe(otherSurface)
-    // Tab ids repeat across sessions: the seeded guides share one. Closing this
-    // session's closes this session's, aborts its occurrence at once although
-    // no seat draws the session, and the other keeps its own.
-    expect(otherSurface.layout.tabs[guide.id]).toBeDefined()
+    expect(other.getSnapshot().byGroup[OTHER]).toBe(otherSurface)
+    expect(otherSurface.layout.tabs[guide.id]).toBeUndefined()
+    expect(Object.values(otherSurface.layout.tabs)).toHaveLength(1)
     guideOccurrence.tabActions.close()
     expect(layout().tabs[guide.id]).toBeUndefined()
     expect(guideOccurrence.signal.aborted).toBe(true)
-    expect(other.getSnapshot().bySession[OTHER]).toBe(otherSurface)
+    expect(other.getSnapshot().byGroup[OTHER]).toBe(otherSurface)
     expect(controller.active()?.kind).toBe('guide')
     releaseOther()
   })
@@ -638,11 +636,11 @@ describe('SidebarRightController — a tab\'s own actions', () => {
     const { tabActions } = controller.tabDomain.occurrence(SESSION, own)
     // The runtime disposed the Session's store generation.
     unadopt()
-    const before = instance.getSnapshot().bySession
+    const before = instance.getSnapshot().byGroup
     tabActions.openResource(B_TXT)
     tabActions.openTab('guide')
     tabActions.close()
-    expect(instance.getSnapshot().bySession).toBe(before)
+    expect(instance.getSnapshot().byGroup).toBe(before)
     // Adopted, they land; released, they stop again.
     const release = adopt(SESSION, instance)
     tabActions.openResource(B_TXT)
@@ -662,7 +660,7 @@ describe('SidebarRightController — a tab\'s own actions', () => {
     instance.actions.setExpanded(SESSION, true)
     expect(pin).toHaveBeenCalledWith('sidebar://guide', expect.any(AbortSignal))
     instance.actions.openContent(SESSION, { kind: 'text', contentId: A_TXT, title: 'a' }, () => {})
-    const surface = instance.getSnapshot().bySession[SESSION]
+    const surface = instance.getSnapshot().byGroup[SESSION]
     const tab = Object.values(surface?.layout.tabs ?? {}).find(record => record.contentId === A_TXT)
     if (tab === undefined) throw new Error('expected the opened tab')
     const occurrence = controller.tabDomain.occurrence(SESSION, tab)
@@ -674,7 +672,7 @@ describe('SidebarRightController — a tab\'s own actions', () => {
     const second = adopt(SESSION, instance)
     first()
     instance.actions.openContent(SESSION, { kind: 'text', contentId: B_TXT, title: 'b' }, () => {})
-    const again = Object.values(instance.getSnapshot().bySession[SESSION]?.layout.tabs ?? {}).find(record => record.contentId === B_TXT)
+    const again = Object.values(instance.getSnapshot().byGroup[SESSION]?.layout.tabs ?? {}).find(record => record.contentId === B_TXT)
     if (again === undefined) throw new Error('expected the second tab')
     const held = controller.tabDomain.occurrence(SESSION, again)
     expect(pin).toHaveBeenCalledWith(B_TXT, held.signal)

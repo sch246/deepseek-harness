@@ -87,6 +87,8 @@ export interface SidebarRightGuideBox extends SidebarRightGuideEntry {
   /** Active implementation identity used to dispatch the entry renderer. */
   readonly providerId: string
   readonly kind: string
+  /** Requires a provider action to prepare metadata before opening. */
+  readonly prepared?: boolean
 }
 
 
@@ -102,8 +104,12 @@ export interface SidebarRightTabDefinition {
   readonly id: string
   /** Type discriminator: what the tabs of this type are, and what `openTab` names. */
   readonly kind: string
+  /** Glyph for the registered feature in sidebar navigation. */
+  readonly icon?: ComponentType<IconProps>
   /** Each open by kind creates independent content; omission keeps one page per kind in each pane. */
   readonly multiple?: boolean
+  /** Prepared features require metadata and open through their contributed guide action instead of automatic pane seeding. */
+  readonly prepared?: boolean
   /** Lazily keep a visited body mounted through hiding, Session changes and docking; default false. */
   readonly keepMounted?: boolean
   /**
@@ -407,7 +413,8 @@ export class SidebarRightTabRegistry {
   private refresh(): void {
     this.cached = this.active().map(entry => entry.definition)
     this.guideEntries = this.cached
-      .flatMap(definition => (definition.guide ?? []).map(entry => ({ ...entry, kind: definition.kind, providerId: definition.id })))
+      .flatMap(definition => (definition.guide ?? []).map(entry => ({ ...entry, kind: definition.kind, providerId: definition.id,
+        ...definition.prepared === undefined ? {} : { prepared: definition.prepared } })))
       .sort((left, right) => left.order - right.order)
     notifySubscribers(this.listeners, '[ui-sidebar-right] tab registry')
   }

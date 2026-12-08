@@ -12,7 +12,7 @@ declare module '@deepseek-ai/dsh-api-session-controller/client' {
 /** Owns its reference until retirement finishes or the Sidebar plugin shuts down. */
 export class SidebarSessionView {
   /** Session reference released exclusively by this View. */
-  readonly reference: SessionReference
+  private acquiredReference: SessionReference | undefined
   private readonly tabs = new Map<TabId, number>()
   private mounts = 0
   private retired = false
@@ -20,18 +20,33 @@ export class SidebarSessionView {
 
   /**
    * @param sessionId - Session displayed by this view.
-   * @param sessions - allocator for this view's independent reference.
    * @param onDispose - removes this view from the collection's index before reference release.
    * @param onTabRelease - reconsiders retention after a body releases its hold.
    */
   constructor(
     readonly sessionId: SessionId,
-    sessions: ISessions,
     private readonly onDispose: (view: SidebarSessionView) => void,
     private readonly onTabRelease: (view: SidebarSessionView) => void,
-  ) {
-    this.reference = sessions.retain(sessionId, { source: 'sidebarView' })
-    void this.reference.ready.catch((error: unknown) => { console.error('Sidebar Session opening failed:', error) })
+  ) {}
+
+  /** Complete reference, absent while synchronous retention subscribers are running. */
+  get acquired(): SessionReference | undefined { return this.acquiredReference }
+
+  /** SessionProvider target; callers publish it only after acquisition finishes. */
+  get reference(): SessionReference {
+    if (this.acquiredReference === undefined) throw new Error('Sidebar Session view reference is not acquired')
+    return this.acquiredReference
+  }
+
+  /**
+   * Acquire after the collection has indexed this view and established its tab holds.
+   * @param sessions - allocator whose retention notifications may synchronously reenter the collection.
+   */
+  acquire(sessions: ISessions): void {
+    const reference = sessions.retain(this.sessionId, { source: 'sidebarView' })
+    this.acquiredReference = reference
+    void reference.ready.catch((error: unknown) => { console.error('Sidebar Session opening failed:', error) })
+    if (this.disposed) reference.release()
   }
 
   /** Whether an initialized retained body still needs this view. */
@@ -86,6 +101,6 @@ export class SidebarSessionView {
     this.disposed = true
     this.retired = true
     this.onDispose(this)
-    this.reference.release()
+    this.acquiredReference?.release()
   }
 }

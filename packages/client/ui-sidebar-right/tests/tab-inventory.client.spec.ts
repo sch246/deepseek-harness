@@ -1,66 +1,75 @@
 // @vitest-environment jsdom
-/** Dormant saved layouts expose only provider metadata, with in-window stores authoritative. */
+/** Dormant native layouts expose source metadata without creating occurrence lifetimes. */
 import { afterEach, expect, it, vi } from 'vitest'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { TabRecord } from '@deepseek-ai/dsh-client-ui-dockkit'
+import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
 import { SidebarTabInventory } from '../src/client/tab-inventory.ts'
-import { sidebarPersistence } from '../src/client/persistence.ts'
+import { sidebarPersistence, writeSidebarLayout } from '../src/client/persistence.ts'
+import { sessionLayoutGroup } from '../src/client/layout-group.ts'
+import { createSurface, type SurfaceState } from '../src/client/stores.ts'
 
 afterEach(() => { localStorage.clear(); vi.restoreAllMocks() })
 const session = 'inactive-session' as SessionId
-const tab = { id: 'tab2', kind: 'terminal', contentId: 'terminal-page', title: 'Terminal' } as TabRecord
-function save(id: SessionId, tabs: Record<string, unknown>): void {
-  localStorage.setItem(`${sidebarPersistence}.${id}`, JSON.stringify({ bySession: { [id]: { minted: 3, layout: { tabs, expanded: false, mode: 'push', rootId: 'pane1', activePaneId: 'pane1', floats: [], nodes: { pane1: { id: 'pane1', kind: 'pane', host: 'dock', tabs: Object.keys(tabs), activeTabId: Object.keys(tabs)[0] } } } } } }))
+const group = sessionLayoutGroup(session)
+const id = `${encodeURIComponent(group)}~tab2` as TabId
+const tab = { id, kind: 'terminal', contentId: 'terminal-page', title: 'Terminal', sourceSessionId: session }
+function surface(): SurfaceState {
+  const empty = createSurface(group)
+  const pane = empty.layout.nodes[empty.layout.activePaneId]
+  if (pane?.kind !== 'pane') throw new Error('expected initial pane')
+  return { ...empty, minted: 2, layout: { ...empty.layout, tabs: { [id]: tab }, nodes: {
+    ...empty.layout.nodes, [pane.id]: { ...pane, tabs: [id], activeTabId: id },
+  } } }
 }
+function save(): void { writeSidebarLayout(group, surface()) }
 
-it('inventories collapsed and inactive saved Sessions without creating occurrences or resources', () => {
-  save(session, { [tab.id]: tab })
-  const other = 'other-session' as SessionId
-  save(other, { tab3: { ...tab, id: 'tab3', kind: 'documentPreview', contentId: '/a.ts' } })
+it('inventories collapsed saved groups without mounting sources or pinning resources', () => {
+  save()
   localStorage.setItem('unrelated', 'broken')
   const inventory = new SidebarTabInventory()
-  expect(inventory.source.getSnapshot()).toEqual([
-    { sessionId: session, tabId: tab.id, kind: tab.kind, contentId: tab.contentId },
-    { sessionId: other, tabId: 'tab3', kind: 'documentPreview', contentId: '/a.ts' },
-  ])
+  expect(inventory.source.getSnapshot()).toEqual([{ ...tab, sessionId: session, tabId: id, groupId: group, paneId: 'pane1', active: true, live: false }])
 })
 
-it('rejects an invalid layout as a whole without skipping later valid Sessions', () => {
-  save('invalid' as SessionId, { [tab.id]: tab, wrongId: tab })
-  save(session, { [tab.id]: tab })
-  localStorage.setItem(`${sidebarPersistence}.broken-json`, '{')
-  localStorage.setItem(`${sidebarPersistence}.missing-tabs`, '{"bySession":null}')
+it('rejects a whole invalid group without skipping another valid group or deleting its bytes', () => {
+  save()
+  localStorage.setItem(`${sidebarPersistence}.session:broken`, '{')
   const inventory = new SidebarTabInventory()
   expect(inventory.source.getSnapshot()).toHaveLength(1)
-  inventory.remove(session)
+  expect(localStorage.getItem(`${sidebarPersistence}.session:broken`)).toBe('{')
+  inventory.remove(group)
   expect(inventory.source.getSnapshot()).toEqual([])
 })
 
-it('keeps stable membership across title and layout changes and ignores another window storage writes', () => {
-  save(session, { [tab.id]: tab })
+it('publishes native title changes and ignores another window storage writes', () => {
+  save()
   const inventory = new SidebarTabInventory()
+  inventory.updateGroup(group, surface())
   const snapshot = inventory.source.getSnapshot()
-  inventory.update(session, [{ ...tab, title: 'Renamed' }])
+  inventory.updateGroup(group, surface())
   expect(inventory.source.getSnapshot()).toBe(snapshot)
-  save(session, {})
-  window.dispatchEvent(new StorageEvent('storage', { key: `${sidebarPersistence}.${session}` }))
-  expect(inventory.source.getSnapshot()).toBe(snapshot)
-  inventory.update(session, [])
+  const renamed = { ...surface(), layout: { ...surface().layout, tabs: { [id]: { ...tab, title: 'Renamed' } } } }
+  inventory.updateGroup(group, renamed)
+  const current = inventory.source.getSnapshot()
+  expect(current[0]?.title).toBe('Renamed')
+  writeSidebarLayout(group, createSurface(group))
+  window.dispatchEvent(new StorageEvent('storage', { key: `${sidebarPersistence}.${group}` }))
+  expect(inventory.source.getSnapshot()).toBe(current)
+  inventory.updateGroup(group, undefined)
   expect(inventory.source.getSnapshot()).toEqual([])
 })
 
-it('publishes in-memory membership even when browser storage is inaccessible', () => {
+it('publishes live metadata even when storage is inaccessible', () => {
   vi.spyOn(Storage.prototype, 'length', 'get').mockImplementation(() => { throw new Error('storage blocked') })
   const inventory = new SidebarTabInventory()
-  inventory.update(session, [tab])
-  expect(inventory.source.getSnapshot()).toMatchObject([{ sessionId: session, tabId: tab.id }])
+  inventory.updateGroup(group, surface())
+  expect(inventory.source.getSnapshot()).toMatchObject([{ sessionId: session, tabId: id, live: true }])
 })
 
 it('allows startup without browser globals or with a key removed during enumeration', () => {
   vi.stubGlobal('localStorage', undefined)
   try { expect(new SidebarTabInventory().source.getSnapshot()).toEqual([]) }
   finally { vi.unstubAllGlobals() }
-  save(session, { [tab.id]: tab })
+  save()
   vi.spyOn(Storage.prototype, 'getItem').mockReturnValue(null)
   expect(new SidebarTabInventory().source.getSnapshot()).toEqual([])
 })

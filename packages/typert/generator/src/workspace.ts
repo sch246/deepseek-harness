@@ -18,6 +18,8 @@ export interface WorkspaceEmitResult extends ModelEmitResult {
 
 /** Behavior switches for one {@link WorkspaceTypertGenerator}. */
 export interface WorkspaceTypertGeneratorOptions {
+  /** Include direct face-aggregate references outside root/packages; defaults to false and excludes vendor contributors. */
+  readonly externalProjectReferences?: boolean
   /**
    * Run the per-package syntactic/semantic diagnostic pass before analysis
    * (default true). Pass false only when the same orchestration already
@@ -64,6 +66,8 @@ export class WorkspaceTypertGenerator {
     return new WorkspaceAnalyzer({
       root: this.root,
       caches: this.caches,
+      ...(this.options.externalProjectReferences === undefined
+        ? {} : { externalProjectReferences: this.options.externalProjectReferences }),
       ...(faces === undefined ? {} : { faces }),
     }).discoverPackages(includeManifest)
   }
@@ -81,6 +85,8 @@ export class WorkspaceTypertGenerator {
       root: this.root,
       packages: contributors,
       caches: this.caches,
+      ...(this.options.externalProjectReferences === undefined
+        ? {} : { externalProjectReferences: this.options.externalProjectReferences }),
       ...(faces === undefined ? {} : { faces }),
       ...(this.options.checkDiagnostics === undefined ? {} : { checkDiagnostics: this.options.checkDiagnostics }),
       ...(this.options.rejectBuildOutputs === undefined ? {} : { rejectBuildOutputs: this.options.rejectBuildOutputs }),

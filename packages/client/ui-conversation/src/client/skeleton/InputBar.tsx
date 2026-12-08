@@ -51,7 +51,7 @@ export const InputBar = memo(function InputBar({
   useAccess,
   useProjection, sessionId, variant, occurrence, disabled: inert = false, blocked,
   workspacePickerOpen = false, onRequestWorkspace,
-  placeholder, accessory,
+  placeholder, accessory, dropRegionId,
 }: InputBarProps) {
   const input = useInput(s => s)
   const notice = useNotices(s => s)
@@ -479,6 +479,18 @@ export const InputBar = memo(function InputBar({
           dropLimits: imageLimits === undefined ? undefined : {
             count: imageLimits.maxImagesPerMessage,
             size: imageSizeText(imageLimits.maxImageBytes),
+          },
+        })}
+        {renderSlot('conversation.input.fileDrop', {
+          dropRegionId,
+          canAcceptDrop,
+          onAddFiles: intakeFiles,
+          labels: {
+            title: t(canAcceptDrop ? 'attachment.dropTitle' : 'attachment.dropBlocked'),
+            desc: !canAcceptDrop || imageLimits === undefined ? undefined : t('attachment.dropDesc', {
+              count: imageLimits.maxImagesPerMessage,
+              size: imageSizeText(imageLimits.maxImageBytes),
+            }),
           },
         })}
         {/* One scrollport, one text surface: the contenteditable grows with

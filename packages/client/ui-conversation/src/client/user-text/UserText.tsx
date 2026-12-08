@@ -1,7 +1,7 @@
 /** User-text presentation delegates evaluation to its data-layer document and renders JSON business nodes. */
 import { Fragment, useEffect, useMemo } from 'react'
 import type { FactoryComponentPropsOf } from '@deepseek-ai/dsh-client-ui-slots'
-import { HoverCardGroup, ReferenceChip, UserTextRun } from '@deepseek-ai/dsh-client-ui-primitives'
+import { HoverCardGroup, LinkedText, ReferenceChip, UserTextRun } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { UserTextNodeProps } from '../contract/slots.ts'
 import type { UserTextNode } from '../contract/user-text.ts'
 import css from './UserText.module.css'
@@ -46,19 +46,22 @@ export function UserText({
 }
 
 /**
- * Display an unmatched substring without business interpretation.
- * @param props - parser-produced plain-text node.
- * @returns its inline text.
+ * Display a plain-text node with resource actions only in interactive views.
+ * @param props - parser-produced plain-text node and interaction policy.
+ * @returns its inline text with delegated resource links when enabled.
  */
-export function PlainUserText({ node }: UserTextNodeProps<'text'>) {
-  return <UserTextRun text={node.data.display ?? node.data.text} />
+export function PlainUserText({ node, interactive }: UserTextNodeProps<'text'>) {
+  return <UserTextRun text={node.data.display ?? node.data.text} interactive={interactive} />
 }
 
 /**
- * Display a confirmed Session label without inventing navigation behavior.
- * @param props - Session reference JSON and its original spelling.
- * @returns the existing non-interactive Session chip.
+ * Display a confirmed Session label and delegate explicit destinations when interactive.
+ * @param props - Session reference JSON, original spelling, and interaction policy.
+ * @returns an inline chip with navigation only for an interactive wire reference.
  */
-export function SessionReference({ node, raw }: UserTextNodeProps<'session'>) {
-  return <ReferenceChip appearance="session" label={node.data.label} title={raw} />
+export function SessionReference({ node, raw, interactive }: UserTextNodeProps<'session'>) {
+  const chip = <ReferenceChip appearance="session" label={node.data.label} title={raw} />
+  return interactive && node.data.target !== undefined
+    ? <LinkedText text={node.data.target} mode="target">{chip}</LinkedText>
+    : chip
 }

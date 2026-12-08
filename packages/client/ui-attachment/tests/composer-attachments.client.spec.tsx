@@ -90,99 +90,14 @@ function props(overrides: Partial<ComposerAttachmentsOwnerProps> = {}): Paramete
 }
 
 describe('ComposerAttachments', () => {
-  it('accepts file drops anywhere on the document and keeps non-file drags native', () => {
+  it('leaves OS document file drops to the independently mounted fileDrop adapter', () => {
     const onAddFiles = vi.fn()
-    const view = render(<ComposerAttachments {...props({
-      onAddFiles,
-      dropLimits: { count: 20, size: '5MB' },
-    })} />)
-
-    expect(fireEvent.dragEnter(document.body, { dataTransfer: null })).toBe(true)
-    const textTransfer = { types: ['text/plain'], files: [], dropEffect: 'none' }
-    expect(fireEvent.dragEnter(document.body, { dataTransfer: textTransfer })).toBe(true)
-    expect(fireEvent.dragOver(document.body, { dataTransfer: textTransfer })).toBe(true)
-    expect(fireEvent.drop(document.body, { dataTransfer: textTransfer })).toBe(true)
-    expect(view.queryByRole('status')).toBeNull()
-
-    const image = attachment('dropped').file
-    const dataTransfer = { types: ['Files'], files: [image], items: [], dropEffect: 'none' }
-    expect(fireEvent.dragEnter(document.body, { dataTransfer })).toBe(false)
-    expect(view.getByRole('status').textContent).toContain('文件或图片拖动到此处即可添加')
-    expect(view.getByRole('status').textContent).toContain('图片限制：最多 20 张，每张 5MB')
-    expect(fireEvent.dragOver(document.body, { dataTransfer })).toBe(false)
-    expect(dataTransfer.dropEffect).toBe('copy')
-    expect(fireEvent.drop(document.body, { dataTransfer })).toBe(false)
-    expect(onAddFiles).toHaveBeenCalledWith([image], new Set())
-    expect(view.queryByRole('status')).toBeNull()
-  })
-
-  it('reports dropped directories from the entry API beside the dropped files', () => {
-    const onAddFiles = vi.fn()
-    render(<ComposerAttachments {...props({ onAddFiles })} />)
-    const folder = new File([], 'project')
-    const note = new File([Uint8Array.of(1)], 'notes.md', { type: 'text/markdown' })
-    const entry = (isDirectory: boolean | null, file: File) => ({
-      kind: 'file', getAsFile: () => new File([], file.name), webkitGetAsEntry: () => (isDirectory === null ? null : { isDirectory }),
-    })
-    fireEvent.drop(document.body, {
-      dataTransfer: {
-        types: ['Files'],
-        files: [folder, note],
-        items: [entry(true, folder), entry(false, note), { kind: 'string', getAsFile: () => null }],
-        dropEffect: 'none',
-      },
-    })
-    expect(onAddFiles).toHaveBeenCalledWith([folder, note], new Set([folder]))
-    // An entry API that answers nothing, or a browser without it, reports no directories.
-    fireEvent.drop(document.body, {
-      dataTransfer: {
-        types: ['Files'],
-        files: [note],
-        items: [entry(null, note), { kind: 'file', getAsFile: () => note }, entry(true, folder)],
-        dropEffect: 'none',
-      },
-    })
-    expect(onAddFiles).toHaveBeenLastCalledWith([note], new Set())
-  })
-
-  it('tracks nested file drags and clears an aborted drag', () => {
-    const view = render(<ComposerAttachments {...props()} />)
-    const dataTransfer = { types: ['Files'], files: [], items: [], dropEffect: 'none' }
-    fireEvent.dragLeave(document.body, {
-      dataTransfer: { types: ['text/plain'], files: [], dropEffect: 'none' },
-    })
-    fireEvent.dragEnter(document.body, { dataTransfer })
-    fireEvent.dragEnter(document.body, { dataTransfer })
-    fireEvent.dragLeave(document.body, { dataTransfer, clientX: 5, clientY: 5 })
-    expect(view.getByRole('status')).toBeTruthy()
-    fireEvent.dragLeave(document.body, { dataTransfer, clientX: 5, clientY: 5 })
-    expect(view.queryByRole('status')).toBeNull()
-    fireEvent.dragEnter(document.documentElement, { dataTransfer })
-    const leftViewport = new Event('dragleave', { bubbles: true, cancelable: true })
-    Object.defineProperties(leftViewport, {
-      dataTransfer: { value: dataTransfer },
-      clientX: { value: -1 },
-      clientY: { value: 5 },
-    })
-    fireEvent(document.documentElement, leftViewport)
-    expect(view.queryByRole('status')).toBeNull()
-    fireEvent.dragEnter(document.body, { dataTransfer })
-    fireEvent.dragEnd(window, { dataTransfer })
-    expect(view.queryByRole('status')).toBeNull()
-  })
-
-  it('shows a blocked drop without forwarding its files', () => {
-    const onAddFiles = vi.fn()
-    const view = render(<ComposerAttachments {...props({ canAcceptDrop: false, onAddFiles })} />)
-    const image = attachment('blocked').file
-    const dataTransfer = { types: ['Files'], files: [image], items: [], dropEffect: 'copy' }
-    fireEvent.dragEnter(document.body, { dataTransfer })
-    expect(view.getByRole('status').textContent).toBe('当前无法添加文件或图片')
-    fireEvent.dragOver(document.body, { dataTransfer })
-    expect(dataTransfer.dropEffect).toBe('none')
-    fireEvent.drop(document.body, { dataTransfer })
+    render(<ComposerAttachments {...props({ attachments: [attachment('draft')], onAddFiles })} />)
+    const dataTransfer = { types: ['Files'], files: [attachment('dropped').file], items: [] }
+    expect(fireEvent.dragEnter(document.body, { dataTransfer })).toBe(true)
+    expect(fireEvent.drop(document.body, { dataTransfer })).toBe(true)
     expect(onAddFiles).not.toHaveBeenCalled()
-    expect(view.queryByRole('status')).toBeNull()
+    expect(document.querySelector('[role="status"]')).toBeNull()
   })
 
   it('routes rail removal and closes previews on Escape or attachment removal', () => {

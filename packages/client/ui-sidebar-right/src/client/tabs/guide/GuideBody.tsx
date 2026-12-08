@@ -74,6 +74,7 @@ function EntryBox({ entry, described, onPick, shortcut }: {
     <button
       type="button"
       className={css.entry}
+      disabled={entry.prepared === true}
       data-sidebar-right-guide-entry={entry.kind}
       aria-keyshortcuts={shortcut?.aria}
       onClick={() => { onPick(entry) }}

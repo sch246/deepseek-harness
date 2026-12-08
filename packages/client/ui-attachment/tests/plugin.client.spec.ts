@@ -6,6 +6,7 @@ import { TestSessions } from '@deepseek-ai/dsh-client-test-runtime'
 import { apply as applyHost } from '../src/index.ts'
 import { apply, inject } from '../src/client/index.ts'
 import { ComposerAttachments } from '../src/client/ComposerAttachments.tsx'
+import { NativeComposerFileDrop } from '../src/client/NativeComposerFileDrop.tsx'
 import { MessageImages, MessageImagesContent } from '../src/client/MessageImages.tsx'
 
 const IMAGE_SLOTS = [
@@ -27,6 +28,7 @@ async function bench() {
   ctx.slots.register({
     name: 'root',
     children: {
+      'conversation.input.fileDrop': { kind: 'single', scope: 'session-maybe' },
       'conversation.input.attachments': { kind: 'single', scope: 'session-maybe' },
       'conversation.chat.message.images': { kind: 'single', scope: 'session' },
       'conversation.chat.user.images': { kind: 'single', scope: 'session' },
@@ -60,6 +62,9 @@ describe('attachment plugin', () => {
     expect(ctx.slots.entries('conversation.input.attachments')).toMatchObject([{
       locale: 'conversation', component: ComposerAttachments,
     }])
+    expect(ctx.slots.entries('conversation.input.fileDrop')).toMatchObject([{
+      component: NativeComposerFileDrop,
+    }])
     const composer = register.mock.calls.find(([options]) => options.name === 'conversation.input.attachments')!
     const injectComposer = composer[0].inject as () => { readFileDrag: () => undefined }
     injectComposer().readFileDrag()
@@ -69,6 +74,7 @@ describe('attachment plugin', () => {
     }
     await fiber.dispose()
     expect(ctx.slots.entries('conversation.input.attachments')).toHaveLength(0)
+    expect(ctx.slots.entries('conversation.input.fileDrop')).toHaveLength(0)
     for (const name of IMAGE_SLOTS) expect(ctx.slots.entries(name)).toHaveLength(0)
     expect(ctx.slots.snapshot('factory:conversation.images.content')).toHaveLength(0)
   })

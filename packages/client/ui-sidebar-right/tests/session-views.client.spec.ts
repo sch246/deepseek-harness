@@ -30,7 +30,8 @@ it('keeps one reference per View until the final committed root of a retired Vie
   const r = await runtime()
   const disposed = vi.fn()
   const changed = vi.fn()
-  const view = new SidebarSessionView(A, r.sessions, disposed, changed)
+  const view = new SidebarSessionView(A, disposed, changed)
+  view.acquire(r.sessions)
   owners.push(view)
   await view.reference.ready
   const release = vi.spyOn(view.reference, 'release')

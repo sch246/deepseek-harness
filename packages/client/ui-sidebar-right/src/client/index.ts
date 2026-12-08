@@ -1,32 +1,8 @@
+/** Native browser assembly: one root group store, exact source Session seats and selected command ownership. */
 import { IconCloseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
-import { TabMenuContent } from './shell/TabMenuContent.tsx'
-import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
-/**
- * Browser half: fill the frame's right column with the panel, put the expand
- * button in the conversation header, and own the seats a tab type registers
- * into.
- *
- * Two seats share one session-scoped store, which the slot runtime allows
- * because both are session-scoped (a handle may not span scopes). The panel seat
- * in the frame draws the surface normally or fullscreen, retaining the track
- * on wide viewports; the header's corner seat draws the way back in
- * while the panel is hidden. The store is the layout's only source of truth; the docking
- * kit's pure planners compute every change and the store records them, one
- * history entry per intent.
- *
- * The frame is a base package and never injects this one. What it needs —
- * whether the panel is shown and whether it wants a track — arrives through its
- * own `ctx.layout` action face, reported by the seat that knows both facts.
- *
- * Tab types register in two stages: the type itself into `ctx.sidebarRightTabs`,
- * its body into the keyed `sidebar.right.pane.tab` seat under the same kind. The
- * guide registers through those stages unmodified, exactly as a type shipped
- * from another package does — `ui-sidebar-documentpreview` is the live proof.
- */
 import type {} from '@deepseek-ai/dsh-client-shortcuts/client'
-import { observeSidebarFocus } from './focus.ts'
-import { registerSidebarShortcuts } from './shortcuts.ts'
+import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-resources/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
@@ -35,39 +11,65 @@ import type { ILayout } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
+import { Config } from '../config.ts'
+import { SidebarRightSelectionOwner } from './selection.ts'
+import type { SidebarRightLayoutGroupId } from './layout-group.ts'
+import { observeSidebarFocus } from './focus.ts'
+import { registerSidebarShortcuts } from './shortcuts.ts'
 import type {} from './contract/slots.ts'
 import { GuideBody, type GuideInjected } from './tabs/guide/GuideBody.tsx'
 import { GuideTitle } from './tabs/guide/GuideTitle.tsx'
+import { createGuidePins } from './tabs/guide/guide-pins.ts'
 import { ExpandButton } from './shell/ExpandButton.tsx'
 import { RightbarSeat, type SidebarRightInjected } from './shell/SidebarRight.tsx'
 import { closeWithPaneFocus, openWithPaneFocus } from './shell/close-focus.ts'
 import { RightbarRoot, type RightbarRootInjected } from './shell/RightbarRoot.tsx'
+import { TabMenuContent } from './shell/TabMenuContent.tsx'
 import { SidebarSessionViews } from './session-views.ts'
-import { createSidebarRightController, type SidebarRightController } from './service.ts'
+import { createSidebarRightController, type ISidebarRightClient } from './service.ts'
 import { SidebarRightTabRegistry } from './tab-registry.ts'
 import { createSidebarRightStore } from './stores.ts'
 import { en, ja, es, fr, de, ru, pt, zh } from './locales.ts'
 import { GUIDE_ID, guideDefinition } from './tabs/guide/definition.ts'
-import { createGuidePins } from './tabs/guide/guide-pins.ts'
 import { guideTabInfoFactory, tabInfoFactory } from './tab-info.ts'
-import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
-import { defaultSeed } from './contract/seed.ts'
+import { prepareSidebarSource, retainSidebarSource } from './source.ts'
+import { defaultSeed, guideSeed } from './contract/seed.ts'
 
+export { SidebarRightTabRegistry } from './tab-registry.ts'
+export { TabDomain } from './tab-domain.ts'
+export { tabInfoFactory, guideTabInfoFactory } from './tab-info.ts'
+export { GuideBody } from './tabs/guide/GuideBody.tsx'
+export { GuideTitle } from './tabs/guide/GuideTitle.tsx'
+export { GUIDE_ID, guideDefinition } from './tabs/guide/definition.ts'
+export { en as sidebarRightEn, zh as sidebarRightZh } from './locales.ts'
+export type { TabHookContext } from './tab-info.ts'
+
+export type { SidebarRightLayoutGroupId } from './layout-group.ts'
+export type {
+  SidebarRightContentDestination, SidebarRightContentCheckpoint, SidebarRightContentNavigation,
+  SidebarRightNavigation, SidebarRightNavigationOptions, SidebarRightPreparedPublication, SidebarRightContentHistory,
+  SidebarRightContentHistoryEntry, SidebarRightRestoredContent, SidebarRightContentStatus, SidebarRightRestoreContext,
+  SidebarRightContentCallbacks, SidebarRightContentRestorer,
+} from './content.ts'
+export type { SidebarRightGrouping, SidebarRightGroupingResult } from './grouping.ts'
 export type { SidebarRightTarget } from './focus.ts'
 export type { RightbarSeatProps, SidebarRightInjected, SidebarRightPresentation } from './shell/SidebarRight.tsx'
 export type { GuideBodyProps, GuideInjected } from './tabs/guide/GuideBody.tsx'
 export type { ExpandButtonProps } from './shell/ExpandButton.tsx'
-export type { SidebarRightState, SurfaceState } from './stores.ts'
+export type { SidebarRightState, SurfaceState, SidebarRightTabRecord } from './stores.ts'
 export type {
-  ISidebarRight, SidebarRightOpenResourceOptions, SidebarRightOpenTabOptions,
-  SidebarRightPlacement, SidebarRightCloseHandler, SurfaceActions,
+  ISidebarRight, ISidebarRightClient, SidebarRightFlash, SidebarRightOpenResourceOptions, SidebarRightOpenTabOptions,
+  SidebarRightPlacement, SidebarRightCloseHandler, SidebarRightCloseGuard, SidebarRightCloseGuardContext,
+  SidebarRightCloseGuardOptions, SidebarRightRequestOptions, SidebarRightOpenRequest, SidebarRightOpenResult,
+  SidebarRightCloseResult, SurfaceActions,
 } from './service.ts'
 export type {
   SidebarRightGuideBox, SidebarRightGuideEntry, SidebarRightTabClaim, SidebarRightTabDefinition,
   SidebarRightTabPriority,
 } from './tab-registry.ts'
 export type {
-  SidebarRightTabInfo, SidebarRightTabInjected, UseSidebarRightTabInfo, SidebarRightTabActions,
+  SidebarRightDestination, SidebarRightTabInfo, SidebarRightTabInjected, UseSidebarRightTabInfo, SidebarRightTabActions,
   SidebarRightTabMenuOwnerProps, SidebarRightTabNavigation, SidebarRightTabPlacement, SidebarRightGuideEntryOwnerProps,
   SidebarRightGuideActionEntry, SidebarRightGuideActionsOwnerProps,
 } from './contract/slots.ts'
@@ -77,7 +79,7 @@ export type {
 } from './contract/params.ts'
 // The layout ids and rectangle the navigation face takes, so a caller needs no import from the kit.
 export type { FloatRect, PaneId, TabId, TabRecord } from '@deepseek-ai/dsh-client-ui-dockkit'
-export type { PinResource, SidebarRightNavigator, TabOccurrence, SidebarRightOccurrenceId } from './tab-domain.ts'
+export type { PinResource, SidebarRightNavigator, TabOccurrence, SidebarRightOccurrenceId, SidebarRightOccurrenceRecord } from './tab-domain.ts'
 export type { SidebarRightKey } from './locales.ts'
 export type { OpenContentIntent } from './stores.ts'
 export type { SidebarRightOpenTab } from './tab-inventory.ts'
@@ -91,46 +93,55 @@ export const inject = ['contextMenus', 'slots', 'layout', 'locale', 'resources',
 declare module '@deepseek-ai/cordis' {
   interface Context {
     /** Right-Sidebar navigation and presentation face. */
-    sidebarRight: SidebarRightController
+    sidebarRight: ISidebarRightClient
     /** Right-Sidebar tab-type registry (stage one of a tab type's registration). */
     sidebarRightTabs: SidebarRightTabRegistry
   }
 }
 
 /**
- * Client plugin body: provide the registry and the navigation face, register the
- * panel seat and the rail seat over one store with their extension children, and
- * register the guide type through the same public two-stage path any other type
- * uses.
+ * Provide the native root group store, exact source retention and keyed tab seats.
+ * Register the guide through the same public type and content slots as providers.
  * @param ctx - client root context carrying the slot registry, the frame's face, and copy.
  */
 export function apply(ctx: ClientContext): void {
   // The registry and the face it backs are built here, at apply's top level,
-  // and never inside an effect. A registry other packages register into cannot
-  // have an effect-internal scope as its host: `register()` adds an effect to
-  // this fiber, and doing that from another plugin's apply while the effect is
-  // still the active scope stalls browser boot with no error at all. The
-  // template this follows (ui-conversation's definition registry) is built at
-  // its own apply top level for the same reason.
+  // and never inside an effect.
   const t = ctx.locale.bind(NS)
   const tabs = new SidebarRightTabRegistry(ctx)
+  const config = Config((globalThis as { __DSH_SIDEBAR_RIGHT_CONFIG__?: unknown }).__DSH_SIDEBAR_RIGHT_CONFIG__ ?? {})
+  const selection = new SidebarRightSelectionOwner(config.grouping)
   const views = new SidebarSessionViews(ctx.sessions)
+  ctx.inject(['sidebarRightGrouping'], (scope) => {
+    scope.effect(() => selection.provide(scope.sidebarRightGrouping), 'ui-sidebar-right: workspace ownership')
+  })
+  const defaults = new Map<SidebarRightLayoutGroupId, SessionId>()
+  const handle = createSidebarRightStore(() => defaultSeed(tabs), (groupId) => {
+    return [...defaults].find(([id]) => id === groupId)?.[1]
+  }, () => guideSeed(tabs))
+  const instance = handle.create()
+  const groups = new Map<SidebarRightLayoutGroupId, () => void>()
   ctx.effect(() => {
     const current = ctx.uiSession.adapter.current
-    const sync = (): void => { views.select(current.getSnapshot().key as SessionId | undefined) }
+    const sync = (): void => { selection.select(current.getSnapshot().key as SessionId | undefined) }
     const unsubscribe = current.subscribe(sync)
     sync()
-    return () => { unsubscribe(); views.dispose() }
+    return () => { unsubscribe(); selection.dispose(); views.dispose() }
   }, 'ui-sidebar-right: retained Session views')
   const layout: ILayout = ctx.layout
   // The automatic fullscreen rule as the seats last rendered it: the frame
   // hands them its width as owner props, and every seat reports the same rule.
   let autoFullscreen = false
-  const { controller, adopt, forget, show, measure } = createSidebarRightController(
+  const { controller, adoptGroup, bind, show, measure } = createSidebarRightController(
     tabs,
     (address, signal) => { ctx.resources.pin(address, signal) },
     {
       autoFullscreen: () => autoFullscreen,
+      seed: () => defaultSeed(tabs),
+      selection: selection.source,
+      sourceCatalog: ctx.sessions.list,
+      prepareSource: (sourceSessionId, signal) => prepareSidebarSource(ctx.sessions, sourceSessionId, signal),
+      retainSource: (sourceSessionId, signal) => retainSidebarSource(ctx.sessions, sourceSessionId, signal),
       openWithFocus: (sessionId, open) => { openWithPaneFocus(document, sessionId, open) },
       closeWithFocus: (sessionId, paneId, close) => { closeWithPaneFocus(document, sessionId, paneId, close) },
     },
@@ -142,17 +153,22 @@ export function apply(ctx: ClientContext): void {
     id: 'sidebar.close', target: 'tab', order: 100,
     resolve: ({ sessionId, paneId, tab }) => {
       const tabId = tab.id
-      const tabs = controller.menuTabs(sessionId, paneId, tabId)
-      if (!tabs.close && tabs.all.length === 0) return []
+      const closeable = controller.menuTabs(sessionId, paneId, tabId)
+      if (!closeable.close && closeable.all.length === 0) return []
+      const closeOne = (id: TabId) => {
+        const target = controller.targetForTabId(id)
+        if (target !== undefined) void controller.requestClose(target).catch((error: unknown) => { console.error('Sidebar tab close failed:', error) })
+        else controller.closeIn(sessionId, id)
+      }
       const closeMany = (ids: readonly TabId[]) => {
         for (const id of ids) {
-          if (controller.menuTabs(sessionId, paneId, tabId).all.includes(id)) controller.closeIn(sessionId, id)
+          if (controller.menuTabs(sessionId, paneId, tabId).all.includes(id)) closeOne(id)
         }
       }
       return [
-        { id: 'close', commandId: 'page.close' as ShortcutCommandId, icon: { key: 'sidebar.close' }, label: t('menu.close'), disabled: !tabs.close, run: () => { if (controller.menuTabs(sessionId, paneId, tabId).close) controller.closeIn(sessionId, tabId) } },
-        { id: 'others', label: t('menu.closeOthers'), disabled: tabs.all.length === 0, run: () => { closeMany(tabs.all) } },
-        ...tabs.right.length === 0 ? [] : [{ id: 'right', label: t('menu.closeRight'), run: () => { closeMany(tabs.right) } }],
+        { id: 'close', commandId: 'page.close' as ShortcutCommandId, icon: { key: 'sidebar.close' }, label: t('menu.close'), disabled: !closeable.close, run: () => { if (controller.menuTabs(sessionId, paneId, tabId).close) closeOne(tabId) } },
+        { id: 'others', label: t('menu.closeOthers'), disabled: closeable.all.length === 0, run: () => { closeMany(closeable.all) } },
+        ...closeable.right.length === 0 ? [] : [{ id: 'right', label: t('menu.closeRight'), run: () => { closeMany(closeable.right) } }],
       ]
     },
   }), 'sidebar: menu actions')
@@ -161,32 +177,64 @@ export function apply(ctx: ClientContext): void {
     children: { 'sidebar.right.tab.menu.item': { kind: 'list', scope: 'session' } },
     inject: () => ({ hooks: { views: views.source } }),
   }, TabMenuContent)), 'sidebar: menu extensions')
-  // The Session on screen: the selected one while the Conversation fills the
-  // main column. Both sources notify before React renders their change, so the
-  // service names the arriving Session before any component of that commit
-  // reads it, and its seat mints the Session's store in the same render.
+  // Selection resolves native ownership before commands or React seats observe the arriving group.
   ctx.effect(() => {
     const sync = (): void => {
-      const selected = views.source.getSnapshot().find(view => view.selected)
-      show(layout.panelInfo.getSnapshot().activePanelId === null ? selected?.sessionId : undefined)
+      const selected = selection.source.getSnapshot()
+      if (selected.status !== 'ready') { show(undefined); return }
+      defaults.set(selected.groupId, selected.sessionId)
+      handle.loadGroup(selected.groupId, config.grouping === 'session' ? selected.sessionId : undefined)
+      if (!groups.has(selected.groupId)) groups.set(selected.groupId, adoptGroup(selected.groupId, instance))
+      bind(selected.sessionId, selected.groupId)
+      instance.actions.open(selected.groupId)
+      views.select(selected.sessionId)
+      show(layout.panelInfo.getSnapshot().activePanelId === null ? selected.sessionId : undefined)
     }
-    const unsubscribeViews = views.source.subscribe(sync)
+    const unsubscribeSelection = selection.source.subscribe(sync)
     const unsubscribePanel = layout.panelInfo.subscribe(sync)
     sync()
     return () => {
-      unsubscribeViews()
+      unsubscribeSelection()
       unsubscribePanel()
       show(undefined)
+      for (const release of groups.values()) release()
+      groups.clear()
     }
   }, 'ui-sidebar-right: on-screen Session')
+  ctx.effect(() => {
+    const held = new Map<string, { signal: AbortSignal; release?: () => void }>()
+    const sync = (): void => {
+      for (const row of controller.openTabs.getSnapshot()) {
+        if (row.live !== true || held.has(row.tabId) || row.sourceSessionId === undefined
+          || ctx.sessions.list.getSnapshot().byId[row.sourceSessionId] === undefined) continue
+        const occurrence = controller.tabDomain.occurrence(row.sourceSessionId, { id: row.tabId })
+        if (occurrence.signal.aborted) continue
+        // Session retention synchronously republishes the catalog, so reserve this lease first.
+        const lease: { signal: AbortSignal; release?: () => void } = { signal: occurrence.signal }
+        held.set(row.tabId, lease)
+        try { lease.release = views.hold(row.sourceSessionId, row.tabId, occurrence.signal) }
+        catch (error) {
+          if (held.get(row.tabId) === lease) held.delete(row.tabId)
+          throw error
+        }
+        if (held.get(row.tabId) !== lease) lease.release()
+      }
+    }
+    const unsubscribe = controller.openTabs.subscribe(() => {
+      // Abort can republish retention before inventory removes the old record.
+      for (const [tabId, lease] of held) if (lease.signal.aborted) held.delete(tabId)
+      sync()
+    })
+    const unsubscribeCatalog = ctx.sessions.list.subscribe(sync)
+    sync()
+    return () => { unsubscribe(); unsubscribeCatalog(); for (const lease of held.values()) lease.release?.(); held.clear() }
+  }, 'ui-sidebar-right: exact tab source references')
   const disposeRegistry = ctx.reflect.provide('sidebarRightTabs', tabs)
   const disposeService = ctx.reflect.provide('sidebarRight', controller)
   // Registered first, so it tears down last: the faces outlive every seat and
-  // type that reaches for them. provide()'s disposer settles asynchronously;
-  // teardown is synchronous fire-and-forget, matching ui-layout's root entry.
-  // Unloading aborts every tab occurrence, which releases every pin.
+  // type that reaches for them. Unloading aborts every tab occurrence, which releases every pin.
   ctx.effect(() => () => {
-    controller.tabDomain.dispose()
+    controller.dispose()
     void disposeService()
     void disposeRegistry()
   }, 'ui-sidebar-right: service faces')
@@ -198,26 +246,8 @@ export function apply(ctx: ClientContext): void {
   if (typeof document !== 'undefined') ctx.effect(() => observeSidebarFocus(document), 'ui-sidebar-right: focus')
 
   ctx.effect(() => {
-    const handle = createSidebarRightStore(() => defaultSeed(tabs))
-    // Each Session Context generation owns one Store. Background tab actions
-    // use the latest adoption for that Session.
-    const adoptions = new Map<SessionId, () => void>()
-    const store: typeof handle = {
-      ...handle,
-      create: (scopeKey) => {
-        const instance = handle.create(scopeKey)
-        if (scopeKey !== undefined) {
-          const sessionId = scopeKey as SessionId
-          adoptions.get(sessionId)?.()
-          adoptions.set(sessionId, adopt(sessionId, instance))
-        }
-        return { ...instance, clearPersisted() {
-          instance.clearPersisted()
-          if (scopeKey !== undefined) forget(scopeKey as SessionId)
-        } }
-      },
-    }
-    const injected: Omit<SidebarRightInjected, 'keyedHooks' | 'occurrence' | 'closeTab' | 'measureRoom' | 'hooks'> = {
+    const store: typeof handle = { ...handle, create: () => instance }
+    const injected: Omit<SidebarRightInjected, 'keyedHooks' | 'occurrence' | 'closeTab' | 'measureRoom' | 'moveIntents' | 'mountView'> = {
       syncPresentation({ shown, track, fullscreen }) {
         if (shown) layout.openRightbar(track, fullscreen)
         else layout.closeRightbar()
@@ -225,52 +255,88 @@ export function apply(ctx: ClientContext): void {
       reportAutoFullscreen: (value) => { autoFullscreen = value },
       splitPane: (paneId) => { controller.split(paneId) },
       toggleFullscreen: () => { const target = controller.commandTarget(); if (target !== undefined) controller.toggleFullscreen(target) },
+      navigateHistory: (direction) => {
+        const target = controller.focusedTarget()
+        if (target === undefined || !controller.hasHistory(target, direction)) return false
+        void controller.navigateHistory(target, direction).catch((error: unknown) => { console.error('Sidebar navigation failed:', error) })
+        return true
+      },
+      pinTab: (tabId) => {
+        const target = controller.targetForTabId(tabId)
+        if (target !== undefined) controller.pin(target)
+      },
       openTab: (kind, options) => { controller.openTab(kind, options) },
+      hooks: {
+        contextMenuTarget: ctx.contextMenus.active,
+        sources: views.source,
+        sessionCatalog: ctx.sessions.list,
+        contentStatus: controller.contentStatus,
+        shortcuts: ctx.shortcuts.catalog,
+        tabTypes: { subscribe: listener => tabs.subscribe(listener), getSnapshot: () => tabs.entries() },
+      },
     }
-    const tabTypes = { subscribe: (listener: () => void) => tabs.subscribe(listener), getSnapshot: () => tabs.entries() }
 
     const disposeTypes = [tabs.register(guideDefinition(t))]
     const disposeSeat = ctx.slots.inject('rightbar', function* () {
       yield ctx.slots.register({
         name: 'rightbar',
-        children: { 'rightbar.session': { kind: 'single', scope: 'session' } },
+        children: { 'rightbar.group': { kind: 'single', scope: 'root' } },
         inject: (): RightbarRootInjected => ({
-          hooks: { views: views.source },
-          mountView: reference => views.mount(reference),
+          hooks: { selection: selection.source, groups: instance, defaults: {
+            subscribe: listener => selection.source.subscribe(listener), getSnapshot: () => defaults,
+          } },
         }),
       }, RightbarRoot)
       yield ctx.slots.register({
-        name: 'rightbar.session',
+        name: 'rightbar.group',
         locale: NS,
         children: {
           'sidebar.right.pane.tab': { kind: 'keyed', scope: 'session', inject: { hooks: { tabInfo: tabInfoFactory } } },
           'sidebar.right.pane.tab.title': { kind: 'keyed', scope: 'session', inject: { hooks: { tabInfo: tabInfoFactory } } },
         },
         store,
-        inject: (sessionId): SidebarRightInjected => ({
+        inject: (): SidebarRightInjected => ({
           ...injected,
-          hooks: {
-            contextMenuTarget: ctx.contextMenus.active, shortcuts: ctx.shortcuts.catalog, tabTypes, flash: controller.flashOf(sessionId),
+          hooks: { ...injected.hooks, sources: views.source, sessionCatalog: ctx.sessions.list },
+          mountView: reference => views.mount(reference),
+          moveIntentsFor: groupId => controller.moveIntentsForGroup(groupId),
+          measureRoom: (groupId, canSplitPane) => {
+            const selected = selection.source.getSnapshot()
+            if (selected.status === 'ready' && selected.groupId === groupId) measure(selected.sessionId, canSplitPane)
           },
-          measureRoom: (canSplitPane) => { measure(sessionId, canSplitPane) },
           closeTab: (tabId) => {
-            try { controller.closeIn(sessionId, tabId) }
-            catch (error) { console.error('Sidebar tab close failed:', error) }
+            const target = controller.targetForTabId(tabId)
+            if (target !== undefined) void controller.requestClose(target).catch((error: unknown) => { console.error('Sidebar tab close failed:', error) })
           },
-          keyedHooks: { tabNavigation: key => controller.tabDomain.occurrence(sessionId, { id: key as TabId }).navigation },
-          occurrence: tab => controller.tabDomain.occurrence(sessionId, tab),
+          keyedHooks: {
+            tabNavigation: key => controller.tabDomain.occurrenceById(key as TabId).navigation,
+            flash: key => controller.flashOf(key as SidebarRightLayoutGroupId),
+          },
+          occurrence: tab => controller.tabDomain.occurrenceById(tab.id),
         }),
       }, RightbarSeat)
     })
-    // The expand button shares the panel's store: it only needs to know whether
-    // the panel is expanded, and to ask for it to be. The header's corner seat
-    // is its own place, past the utilities, so showing and hiding it moves
-    // nothing else in the row.
     const disposeExpand = ctx.slots.inject('conversation.session.header.corner', () => ctx.slots.register({
       name: 'conversation.session.header.corner',
       locale: NS,
-      store,
-      inject: () => ({ hooks: { shortcuts: ctx.shortcuts.catalog } }),
+      inject: () => ({ hooks: { shortcuts: ctx.shortcuts.catalog, expanded: {
+        subscribe: (listener: () => void) => {
+          const releases = [instance.subscribe(listener), selection.source.subscribe(listener)]
+          return () => { for (const release of releases) release() }
+        },
+        getSnapshot: () => {
+          const selected = selection.source.getSnapshot()
+          return selected.status !== 'ready'
+            ? undefined : instance.getSnapshot().byGroup[selected.groupId]?.layout.expanded ?? false
+        },
+      }, notice: {
+        subscribe: (listener: () => void) => selection.source.subscribe(listener),
+        getSnapshot: (): 'pending' | 'invalid' | 'unavailable' | undefined => {
+          const selected = selection.source.getSnapshot()
+          if (selected.status === 'pending' || selected.status === 'unavailable') return selected.status
+          return undefined
+        },
+      } }, expand: () => { if (controller.mounted.getSnapshot() !== undefined) controller.toggleExpanded() } }),
     }, ExpandButton))
     // Stage two for the guide: it declares the chain child it hosts and reads
     // the registry's entry boxes, which an ordinary type has no reason to do.
@@ -312,8 +378,6 @@ export function apply(ctx: ClientContext): void {
       disposeExpand()
       disposeSeat()
       for (const dispose of disposeTypes.reverse()) dispose()
-      for (const release of adoptions.values()) release()
-      adoptions.clear()
     }
   }, 'ui-sidebar-right: seats and shipped tab type')
 }

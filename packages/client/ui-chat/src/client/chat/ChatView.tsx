@@ -62,7 +62,7 @@ const MOTION_TAIL_MS = 800
  */
 export function ChatView({
   useSession, useChat, useConversation, useSessions, renderSlot,
-  sessionId, openFile, openExternalLink, resolveFilePath, useContextMenu,
+  sessionId, openFile, resolveTextLinks, openTextLink, openExternalLink, resolveFilePath, useContextMenu,
   loadOlder, consumeOlder, loadThrough, loadImage, inspectCall, chatScroll, forkAt,
   usePresentation, useProjection, useInteractionIds, dispatchInteraction, t, fileDrag,
 }: ChatViewSlotProps) {
@@ -138,16 +138,24 @@ export function ChatView({
   const loadingOlder = useSession(s => s.loadingOlder)
   const historyLoadStatus = useSession(s => s.historyLoadStatus)
   const historyWasPartial = useSession(s => s.historyWasPartial)
-  const [fileOpenError, setFileOpenError] = useState<{ path: string; message: string } | null>(null)
+  const [fileOpenError, setFileOpenError] = useState<{ retry: () => void; message: string; kind: 'file' | 'resource' } | null>(null)
   const [fileOpenBusy, setFileOpenBusy] = useState(false)
   // Close/retry must ignore a settlement that started before the latest
   // gesture; otherwise a cancelled in-flight refusal reopens the dialog.
   const fileOpenRequest = useRef(0)
+  const fileOpenController = useRef<AbortController>()
+  useEffect(() => () => { fileOpenRequest.current += 1; fileOpenController.current?.abort() }, [])
 
-  const requestOpenFile = useCallback((path: string, options?: OpenFileOptions) => {
+  const requestOpen = useCallback((
+    run: (signal: AbortSignal) => Promise<void>, retry: () => void, kind: 'file' | 'resource', callerSignal?: AbortSignal,
+  ) => {
+    fileOpenController.current?.abort()
+    const controller = new AbortController()
+    fileOpenController.current = controller
+    const signal = callerSignal === undefined ? controller.signal : AbortSignal.any([controller.signal, callerSignal])
     const id = ++fileOpenRequest.current
     setFileOpenBusy(true)
-    void (options === undefined ? openFile(path) : openFile(path, options)).then(
+    void run(signal).then(
       () => {
         if (id !== fileOpenRequest.current) return
         setFileOpenError(null)
@@ -155,19 +163,28 @@ export function ChatView({
       },
       (error: unknown) => {
         if (id !== fileOpenRequest.current) return
-        setFileOpenError({
-          path,
-          message: openFailureMessage(
-            error,
-            t('fileOpen.unknown'),
-          ),
-        })
         setFileOpenBusy(false)
+        if (signal.aborted) { setFileOpenError(null); return }
+        setFileOpenError({ retry, kind, message: openFailureMessage(error, t(kind === 'file' ? 'fileOpen.unknown' : 'resourceOpen.unknown')) })
       },
     )
-  }, [openFile, t])
+  }, [t])
+
+  const requestOpenFile = useCallback((path: string, options?: OpenFileOptions) => {
+    const retry = (): void => { requestOpen(signal => openFile(path, { ...options, signal }), retry, 'file', options?.signal) }
+    retry()
+  }, [openFile, requestOpen])
+
+  const textLinks = useMemo(() => ({
+    resolve: resolveTextLinks,
+    open: (target: string): void => {
+      const retry = (): void => { requestOpen(signal => openTextLink(target, signal), retry, 'resource') }
+      retry()
+    },
+  }), [resolveTextLinks, openTextLink, requestOpen])
 
   const closeFileOpenError = useCallback(() => {
+    fileOpenController.current?.abort()
     fileOpenRequest.current += 1
     setFileOpenError(null)
     setFileOpenBusy(false)
@@ -277,6 +294,7 @@ export function ChatView({
               openExternalLink={openExternalLink}
               fileImages={fileImages}
               renderCode={renderCode}
+              textLinks={textLinks}
             >
               {renderSlot('conversation.chat.flow', {
                 entries, pendingInputs, lastInputTurn, deferCollapse,
@@ -313,9 +331,10 @@ export function ChatView({
       {fileOpenError !== null && (
         <FileOpenErrorDialog
           message={fileOpenError.message}
+          kind={fileOpenError.kind}
           busy={fileOpenBusy}
           onClose={closeFileOpenError}
-          onRetry={() => { requestOpenFile(fileOpenError.path) }}
+          onRetry={fileOpenError.retry}
           t={t}
         />
       )}
@@ -323,10 +342,11 @@ export function ChatView({
   )
 }
 
-/** In-page Host open-path refusal: the wire reason plus a retry of the same path. */
+/** In-page opening refusal with its original reason and retry operation. */
 function FileOpenErrorDialog({
-  message, busy, onClose, onRetry, t,
+  message, kind, busy, onClose, onRetry, t,
 }: {
+  kind: 'file' | 'resource'
   message: string
   busy: boolean
   onClose: () => void
@@ -338,7 +358,7 @@ function FileOpenErrorDialog({
       open
       onClose={onClose}
       closeLabel={t('close')}
-      title={t('fileOpen.title')}
+      title={t(kind === 'file' ? 'fileOpen.title' : 'resourceOpen.title')}
       description={message}
       footer={(
         <>

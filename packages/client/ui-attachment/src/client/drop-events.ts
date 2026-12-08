@@ -1,6 +1,6 @@
-/** Document drag-and-drop listeners owned by one mounted attachment view. */
+/** Document drag-and-drop listeners split between OS file drops and in-app file drags. */
 import { FILE_DRAG_TOKEN_TYPE } from '@deepseek-ai/dsh-util-file-drag'
-import type { ComposerAttachmentsProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { ComposerAttachmentsProps, ComposerFileDropProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 
 /**
  * Members of a drop that are directories. The `File` a directory drop yields
@@ -21,26 +21,24 @@ function droppedDirectories(dataTransfer: DataTransfer, files: readonly File[]):
 }
 
 /**
- * Install one attachment view's file-drop listeners.
+ * Install one native adapter's OS external file-drop listeners (excluding in-app file drags).
  * @param canAcceptDrop - whether this view accepts the dropped files.
  * @param onAddFiles - attachment intake callback.
  * @param dragDepth - the view's retained nested-drag counter.
  * @param setDragActive - publish whether a file drag is active.
- * @param readFileDrag - resolve an original image retained by this application during a browser drag.
  * @returns cleanup for exactly these listeners.
  */
-export function installDocumentDropEvents(
-  canAcceptDrop: ComposerAttachmentsProps['canAcceptDrop'],
-  onAddFiles: ComposerAttachmentsProps['onAddFiles'],
+export function installDocumentFileDropEvents(
+  canAcceptDrop: ComposerFileDropProps['canAcceptDrop'],
+  onAddFiles: ComposerFileDropProps['onAddFiles'],
   dragDepth: { current: number },
   setDragActive: (active: boolean) => void,
-  readFileDrag: (transfer: DataTransfer) => File | undefined,
 ): () => void {
   const fileTransfer = (event: globalThis.DragEvent): DataTransfer | null => {
     const dataTransfer = event.dataTransfer
-    if (dataTransfer === null || (!dataTransfer.types.includes('Files') && !dataTransfer.types.includes(FILE_DRAG_TOKEN_TYPE))) return null
-    if (dataTransfer.types.includes(FILE_DRAG_TOKEN_TYPE)
-      && (!(event.target instanceof Element) || event.target.closest('[data-composer-card]') === null)) return null
+    if (dataTransfer === null || !dataTransfer.types.includes('Files') || dataTransfer.types.includes(FILE_DRAG_TOKEN_TYPE)) {
+      return null
+    }
     return dataTransfer
   }
   const reset = (): void => {
@@ -48,11 +46,10 @@ export function installDocumentDropEvents(
     setDragActive(false)
   }
   const onDragEnter = (event: globalThis.DragEvent): void => {
-    const dataTransfer = fileTransfer(event)
-    if (dataTransfer === null) return
+    if (fileTransfer(event) === null) return
     event.preventDefault()
     dragDepth.current += 1
-    if (!dataTransfer.types.includes(FILE_DRAG_TOKEN_TYPE)) setDragActive(true)
+    setDragActive(true)
   }
   const onDragOver = (event: globalThis.DragEvent): void => {
     const dataTransfer = fileTransfer(event)
@@ -74,8 +71,7 @@ export function installDocumentDropEvents(
     event.preventDefault()
     reset()
     if (canAcceptDrop) {
-      const image = dataTransfer.types.includes(FILE_DRAG_TOKEN_TYPE) ? readFileDrag(dataTransfer) : undefined
-      const files = image === undefined ? [...dataTransfer.files] : [image]
+      const files = [...dataTransfer.files]
       if (files.length > 0) onAddFiles(files, droppedDirectories(dataTransfer, files))
     }
   }
@@ -90,5 +86,52 @@ export function installDocumentDropEvents(
     document.removeEventListener('dragleave', onDragLeave)
     document.removeEventListener('drop', onDrop)
     window.removeEventListener('dragend', reset)
+  }
+}
+
+/**
+ * Install in-app image-drag listeners targeting only the composer card without a page overlay.
+ * @param canAcceptDrop - whether this view accepts the dropped file.
+ * @param onAddFiles - attachment intake callback.
+ * @param readFileDrag - resolve an original image retained by this application during a browser drag.
+ * @returns cleanup for exactly these listeners.
+ */
+export function installInAppImageDropEvents(
+  canAcceptDrop: ComposerAttachmentsProps['canAcceptDrop'],
+  onAddFiles: ComposerAttachmentsProps['onAddFiles'],
+  readFileDrag: (transfer: DataTransfer) => File | undefined,
+): () => void {
+  const inAppTransfer = (event: globalThis.DragEvent): DataTransfer | null => {
+    const dataTransfer = event.dataTransfer
+    if (dataTransfer === null || !dataTransfer.types.includes(FILE_DRAG_TOKEN_TYPE)) return null
+    if (!(event.target instanceof Element) || event.target.closest('[data-composer-card]') === null) return null
+    return dataTransfer
+  }
+  const onDragEnter = (event: globalThis.DragEvent): void => {
+    if (inAppTransfer(event) === null) return
+    event.preventDefault()
+  }
+  const onDragOver = (event: globalThis.DragEvent): void => {
+    const dataTransfer = inAppTransfer(event)
+    if (dataTransfer === null) return
+    event.preventDefault()
+    dataTransfer.dropEffect = canAcceptDrop ? 'copy' : 'none'
+  }
+  const onDrop = (event: globalThis.DragEvent): void => {
+    const dataTransfer = inAppTransfer(event)
+    if (dataTransfer === null) return
+    event.preventDefault()
+    if (canAcceptDrop) {
+      const image = readFileDrag(dataTransfer)
+      if (image !== undefined) onAddFiles([image], new Set())
+    }
+  }
+  document.addEventListener('dragenter', onDragEnter)
+  document.addEventListener('dragover', onDragOver)
+  document.addEventListener('drop', onDrop)
+  return () => {
+    document.removeEventListener('dragenter', onDragEnter)
+    document.removeEventListener('dragover', onDragOver)
+    document.removeEventListener('drop', onDrop)
   }
 }

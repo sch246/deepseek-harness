@@ -45,7 +45,7 @@ describe('openResource with a destination — six transitions', () => {
 
   it('2. opens unopened content in a new floating panel on a surface not yet created, leaving the column collapsed and unseeded', () => {
     const h = harness()
-    expect(h.instance.getSnapshot().bySession[SESSION]).toBeUndefined()
+    expect(h.instance.getSnapshot().byGroup[SESSION]).toBeUndefined()
     h.controller.openResource(A, { destination: 'float', params: { line: 7 } })
     const a = h.only('a.txt')
     expect(h.host(a)).toBe('float')

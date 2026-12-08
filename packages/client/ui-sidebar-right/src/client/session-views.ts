@@ -2,6 +2,7 @@
 import type { ISessions, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
 import { SidebarSessionView } from './session-view.ts'
 
 /** The reference is exclusively a framework SessionProvider target, not a business-component service. */
@@ -32,14 +33,31 @@ export class SidebarSessionViews {
     if (this.closed || this.selected === sessionId) return
     this.selected = sessionId
     if (sessionId !== undefined && !this.views.has(sessionId)) {
-      const view = new SidebarSessionView(sessionId, this.sessions, (disposed) => {
-        this.viewsByReference.delete(disposed.reference)
-      }, (released) => { this.prune(released) })
-      this.views.set(sessionId, view)
-      this.viewsByReference.set(view.reference, view)
+      const view = this.create(sessionId)
+      this.acquire(view)
     }
     for (const view of this.views.values()) this.prune(view)
     this.publish()
+  }
+
+  /**
+   * Retain the exact source generation for one native record.
+   * @param sessionId - persisted business source.
+   * @param tabId - group-qualified native record.
+   * @param signal - native occurrence lifetime.
+   * @returns release of this record's source reference hold.
+   */
+  hold(sessionId: SessionId, tabId: TabId, signal: AbortSignal): () => void {
+    if (this.closed || signal.aborted) return () => {}
+    const existing = this.views.get(sessionId)
+    const view = existing ?? this.create(sessionId)
+    const release = view.retainTab(tabId, signal)
+    if (existing === undefined) {
+      try { this.acquire(view) }
+      catch (error) { release(); throw error }
+    }
+    this.publish()
+    return release
   }
 
   /**
@@ -59,9 +77,29 @@ export class SidebarSessionViews {
   /** Plugin shutdown releases every view, including any awaiting a React unmount. */
   dispose(): void {
     this.closed = true
+    const views = new Set([...this.views.values(), ...this.viewsByReference.values()])
     this.views.clear()
     this.source.set([])
-    for (const view of this.viewsByReference.values()) view.dispose()
+    for (const view of views) view.dispose()
+  }
+
+  private create(sessionId: SessionId): SidebarSessionView {
+    const view = new SidebarSessionView(sessionId, (disposed) => {
+      if (disposed.acquired !== undefined) this.viewsByReference.delete(disposed.acquired)
+    }, (released) => { this.prune(released) })
+    // retain() publishes the Session catalog synchronously; reentrant holds must find this view.
+    this.views.set(sessionId, view)
+    return view
+  }
+
+  private acquire(view: SidebarSessionView): void {
+    try { view.acquire(this.sessions) }
+    catch (error) {
+      if (this.views.get(view.sessionId) === view) this.views.delete(view.sessionId)
+      view.dispose()
+      throw error
+    }
+    if (this.views.get(view.sessionId) === view) this.viewsByReference.set(view.reference, view)
   }
 
   private prune(view: SidebarSessionView): void {
@@ -73,7 +111,9 @@ export class SidebarSessionViews {
   }
 
   private publish(): void {
-    this.source.set([...this.views.values()].sort((a, b) => a.sessionId.localeCompare(b.sessionId)).map(view => ({
+    const views = [...this.views.values()].filter(view => view.acquired !== undefined)
+      .sort((a, b) => a.sessionId.localeCompare(b.sessionId))
+    this.source.set(views.map(view => ({
       sessionId: view.sessionId, reference: view.reference, selected: view.sessionId === this.selected, retainTab: view.retainTab,
     })))
   }

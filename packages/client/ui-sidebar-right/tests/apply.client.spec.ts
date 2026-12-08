@@ -1,12 +1,5 @@
 /**
  * The plugin's wiring, and its removal when the plugin goes.
- *
- * The registry and the navigation controller are real, because "provided"
- * means what those faces do; the slot, locale, frame, and resource faces are
- * recorders, because what matters here is what was handed to them — two seats
- * over one store, the guide's body under its own id, the frame reports, the
- * on-screen Session — and that every registration is gone after dispose, which
- * is what makes a reload safe. The seats' components have their own specs.
  */
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -19,11 +12,11 @@ import type { Shortcuts, ShortcutCommand } from '@deepseek-ai/dsh-client-shortcu
 import { TabMenuContent } from '../src/client/shell/TabMenuContent.tsx'
 import { apply, inject } from '../src/client/index.ts'
 import type { GuideInjected, SidebarRightInjected } from '../src/client/index.ts'
-import { apply as hostApply } from '../src/index.ts'
+import { clearSidebarLayout, invalidSidebarPersistence, readSidebarLayout, sidebarPersistence } from '../src/client/persistence.ts'
+import { sessionLayoutGroup } from '../src/client/layout-group.ts'
 import { SidebarRightController } from '../src/client/service.ts'
 import { SidebarRightTabRegistry } from '../src/client/tab-registry.ts'
 import type { createSidebarRightStore } from '../src/client/stores.ts'
-import * as sidebarStores from '../src/client/stores.ts'
 import { RightbarSeat } from '../src/client/shell/SidebarRight.tsx'
 import { RightbarRoot } from '../src/client/shell/RightbarRoot.tsx'
 import { ExpandButton } from '../src/client/shell/ExpandButton.tsx'
@@ -35,6 +28,7 @@ import { en, ja, zh, es, fr, de, ru, pt } from '../src/client/locales.ts'
 const SHORTCUT_CATALOG: readonly never[] = []
 
 const SESSION = 's-test' as SessionId
+const GROUP = sessionLayoutGroup(SESSION)
 
 interface Recorded {
   name: string
@@ -76,14 +70,18 @@ async function boot(shortcuts: Partial<Shortcuts> = {}) {
   const resources = { pin: vi.fn<(address: string, signal: AbortSignal) => void>() }
   const menus = new MenuRegistry(vi.fn())
   onTestFinished(() => { menus.dispose() })
-  ctx.provide('contextMenus', { register: menus.register.bind(menus), open: vi.fn() } as never)
+  ctx.provide('contextMenus', { register: menus.register.bind(menus), open: vi.fn(), active: createSnapshotStore(null) } as never)
   ctx.provide('slots', slots as never)
   ctx.provide('locale', locale as never)
   ctx.provide('shortcuts', { runtime: 'web', register: () => () => {},
     catalog: { getSnapshot: () => SHORTCUT_CATALOG, subscribe: () => () => {} }, ...shortcuts } as never)
   ctx.provide('layout', layout as never)
   ctx.provide('resources', resources as never)
-  ctx.provide('sessions', { retain: vi.fn(() => ({ ready: Promise.resolve(), release: vi.fn() })) } as never)
+  ctx.provide('sessions', {
+    list: createSnapshotStore({ phase: 'ready', byId: { [SESSION]: { id: SESSION }, 's-other': { id: 's-other' } }, ids: [SESSION, 's-other'] }),
+    binding: () => ({ session: { getSnapshot: () => ({ openState: 'open' }) } }),
+    retain: vi.fn((sessionId: SessionId) => ({ sessionId, ready: Promise.resolve(), release: vi.fn() })),
+  } as never)
   ctx.provide('uiSession', { adapter: { current } } as never)
   const fiber = ctx.plugin({ inject: [...inject], apply })
   await fiber.await()
@@ -100,10 +98,6 @@ async function boot(shortcuts: Partial<Shortcuts> = {}) {
 }
 
 describe('ui-sidebar-right apply', () => {
-  it('keeps the host Loader entry inert', () => {
-    expect(hostApply).not.toThrow()
-  })
-
   it('routes native close through the shortcut service and contains bridge rejections', async () => {
     onTestFinished(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
     const closeWindow = vi.fn<() => Promise<void>>().mockResolvedValue()
@@ -135,24 +129,21 @@ describe('ui-sidebar-right apply', () => {
     expect(guide?.id).toBe(GUIDE_ID)
     expect(guide?.priority).toBe('builtin')
     expect(guide?.title('sidebar://guide')).toBe('tab.guide.title')
-    // The guide body binds the dictionary for its More card; the chip title draws no product copy.
     expect(registered.map(entry => [entry.name, entry.key, entry.locale, entry.component])).toEqual([
       ['contextMenu.icon', 'sidebar.close', undefined, IconCloseOutlineRegular],
       ['contextMenu.content', 'tab', undefined, TabMenuContent],
       ['rightbar', undefined, undefined, RightbarRoot],
-      ['rightbar.session', undefined, 'sidebarRight', RightbarSeat],
+      ['rightbar.group', undefined, 'sidebarRight', RightbarSeat],
       ['conversation.session.header.corner', undefined, 'sidebarRight', ExpandButton],
       ['sidebar.right.pane.tab', GUIDE_ID, 'sidebarRight', GuideBody],
       ['sidebar.right.pane.tab.title', GUIDE_ID, undefined, GuideTitle],
     ])
-    // The panel declares the extension seats; the guide declares its chain child.
-    expect(Object.keys(seat('rightbar.session').children as object)).toEqual([
+    expect(Object.keys(seat('rightbar.group').children as object)).toEqual([
       'sidebar.right.pane.tab', 'sidebar.right.pane.tab.title',
     ])
     expect(seat('sidebar.right.pane.tab').children).toMatchObject({ 'sidebar.right.tab.guide': { kind: 'chain', scope: 'session' } })
-    // Both seats read one store: the button only needs to know whether the panel is expanded.
-    expect(seat('rightbar.session').store).toBeDefined()
-    expect(seat('conversation.session.header.corner').store).toBe(seat('rightbar.session').store)
+    expect(seat('rightbar.group').store).toBeDefined()
+    expect(seat('conversation.session.header.corner').store).toBeUndefined()
   })
 
   it('names the selected Session as on screen while the Conversation fills the main column', async () => {
@@ -170,8 +161,7 @@ describe('ui-sidebar-right apply', () => {
 
   it('hands the panel seat the frame report, the room rule, the opens, the observable registry, and the Tab domain', async () => {
     const { ctx, layout, current, resources, seat, injectedOf } = await boot()
-    const injected = injectedOf(seat('rightbar.session')) as SidebarRightInjected
-    // The frame learns the composition of expanded and presentation, nothing else.
+    const injected = injectedOf(seat('rightbar.group')) as SidebarRightInjected
     injected.syncPresentation({ shown: true, track: true, fullscreen: false })
     expect(layout.openRightbar).toHaveBeenLastCalledWith(true, false)
     injected.syncPresentation({ shown: true, track: true, fullscreen: true })
@@ -180,117 +170,76 @@ describe('ui-sidebar-right apply', () => {
     expect(layout.openRightbar).toHaveBeenLastCalledWith(false, true)
     injected.syncPresentation({ shown: false, track: false, fullscreen: false })
     expect(layout.closeRightbar).toHaveBeenCalledOnce()
-    // The registry, observable: what the seat dispatches a kind to.
     expect(injected.hooks.tabTypes.getSnapshot().find(type => type.kind === 'guide')?.id).toBe(GUIDE_ID)
     const seen = vi.fn()
     const unsubscribe = injected.hooks.tabTypes.subscribe(seen)
     ctx.sidebarRightTabs.register({ id: 'spec/text', kind: 'text', patterns: ['dsh-resource://file/**'], title: () => 'text' })
     expect(seen).toHaveBeenCalledOnce()
     unsubscribe()
-    // The runtime mints each Session's store from the handle the registration
-    // declared; selecting the Session puts it on screen, and the service acts on
-    // its adopted store.
-    const handle = seat('rightbar.session').store as ReturnType<typeof createSidebarRightStore>
-    handle.create().clearPersisted()
-    const instance = handle.create(SESSION)
+    const handle = seat('rightbar.group').store as ReturnType<typeof createSidebarRightStore>
+    const instance = handle.create()
     vi.stubGlobal('document', { activeElement: null, querySelectorAll: () => [] })
     onTestFinished(() => { vi.unstubAllGlobals() })
     injected.toggleFullscreen()
     expect(injectedOf(seat('conversation.session.header.corner'))).toHaveProperty('hooks.shortcuts')
     current.set({ key: SESSION })
     injected.openTab('guide', { revealIfOpened: false })
-    const surface = instance.getSnapshot().bySession[SESSION]
-    expect(surface?.layout.expanded).toBe(true)
+    await vi.waitFor(() => { expect(instance.getSnapshot().byGroup[GROUP]?.layout.expanded).toBe(true) })
+    const surface = instance.getSnapshot().byGroup[GROUP]
     expect(Object.values(surface?.layout.tabs ?? {}).map(tab => tab.kind)).toEqual(['guide'])
-    // Holding a record pins its address through the resource model.
     if (surface === undefined) throw new Error('expected a surface')
     expect(resources.pin).toHaveBeenCalledWith('sidebar://guide', expect.any(AbortSignal))
-    // The seat reports the room rule its kit measured; a narrow pane is not split.
-    const panes = () => Object.values(instance.getSnapshot().bySession[SESSION]?.layout.nodes ?? {}).filter(node => node.kind === 'pane')
-    injected.measureRoom(() => false)
+    const panes = () => Object.values(instance.getSnapshot().byGroup[GROUP]?.layout.nodes ?? {}).filter(node => node.kind === 'pane')
+    injected.measureRoom(GROUP, () => false)
     injected.splitPane(surface.layout.activePaneId)
     expect(panes()).toHaveLength(1)
-    injected.measureRoom(() => true)
+    injected.measureRoom(GROUP, () => true)
     injected.splitPane(surface.layout.activePaneId)
     expect(panes()).toHaveLength(2)
-    // The fullscreen command follows the automatic fullscreen rule the seats report.
-    const layoutOf = () => instance.getSnapshot().bySession[SESSION]?.layout
+    const layoutOf = () => instance.getSnapshot().byGroup[GROUP]?.layout
     injected.toggleFullscreen()
     expect(layoutOf()?.mode).toBe('fullscreen')
     injected.reportAutoFullscreen(true)
     injected.toggleFullscreen()
     expect(layoutOf()?.expanded).toBe(false)
     expect(layoutOf()?.mode).toBe('push')
-    // A global panel takes the Conversation's place: no Session is on screen.
     layout.panelInfo.set({ activePanelId: 'plugins' })
     expect(() => { ctx.sidebarRight.toggleExpanded() }).toThrow('no session surface is mounted')
   })
 
-  it('adopts each session\'s store instance as the runtime mints it, so a tab\'s own actions land with no seat bound', async () => {
-    const { ctx, resources, seat } = await boot()
-    const handle = seat('rightbar.session').store as ReturnType<typeof createSidebarRightStore>
-    // Both seats declare the same wrapped handle, so either minting adopts.
-    expect(seat('conversation.session.header.corner').store).toBe(handle)
-    const instance = handle.create(SESSION)
-    instance.actions.open(SESSION)
-    // The first expansion seeds the guide; a second tab beside it makes it closable.
-    instance.actions.setExpanded(SESSION, true)
-    instance.actions.openContent(SESSION, { kind: 'text', contentId: 'dsh-resource://file/session/s/a.txt', title: 'a' }, () => {})
-    const guide = Object.values(instance.getSnapshot().bySession[SESSION]?.layout.tabs ?? {}).find(tab => tab.kind === 'guide')
+  it('adopts each group store instance, so a tab\'s own actions land with no seat bound', async () => {
+    const { ctx, resources, seat, current } = await boot()
+    const handle = seat('rightbar.group').store as ReturnType<typeof createSidebarRightStore>
+    expect(seat('conversation.session.header.corner').store).toBeUndefined()
+    const instance = handle.create()
+    current.set({ key: SESSION })
+    instance.actions.open(GROUP)
+    instance.actions.setExpanded(GROUP, true)
+    instance.actions.openContent(GROUP, { kind: 'text', contentId: 'dsh-resource://file/session/s/a.txt', title: 'a' }, () => {})
+    const guide = Object.values(instance.getSnapshot().byGroup[GROUP]?.layout.tabs ?? {}).find(tab => tab.kind === 'guide')
     if (guide === undefined) throw new Error('expected the seeded guide')
-    // Held and pinned from the store's own commit: no seat synced anything.
     const occurrence = ctx.sidebarRight.tabDomain.occurrence(SESSION, guide)
     expect(resources.pin).toHaveBeenCalledWith('sidebar://guide', occurrence.signal)
+    current.set({ key: undefined })
     occurrence.tabActions.close()
-    expect(instance.getSnapshot().bySession[SESSION]?.layout.tabs[guide.id]).toBeUndefined()
+    expect(instance.getSnapshot().byGroup[GROUP]?.layout.tabs[guide.id]).toBeUndefined()
     expect(occurrence.signal.aborted).toBe(true)
     expect(ctx.sidebarRight.openTabs.getSnapshot().length).toBeGreaterThan(0)
-    instance.clearPersisted()
+    for (const tab of ctx.sidebarRight.openTabs.getSnapshot()) ctx.sidebarRight.closeIn(tab.sessionId, tab.tabId)
     expect(ctx.sidebarRight.openTabs.getSnapshot()).toEqual([])
   })
 
-  it('releases replaced store adoptions once and keeps the latest store for each Session', async () => {
-    const originalFactory = sidebarStores.createSidebarRightStore
-    const stops: Array<ReturnType<typeof vi.fn<() => void>>> = []
-    const factory = vi.spyOn(sidebarStores, 'createSidebarRightStore').mockImplementation((seed) => {
-      const handle = originalFactory(seed)
-      return {
-        ...handle,
-        create(scopeKey) {
-          const instance = handle.create(scopeKey)
-          return {
-            ...instance,
-            subscribe(listener) {
-              const stop = vi.fn(instance.subscribe(listener))
-              stops.push(stop)
-              return stop
-            },
-          }
-        },
-      }
-    })
-    let b: Awaited<ReturnType<typeof boot>> | undefined
-    try {
-      b = await boot()
-      const handle = b.seat('rightbar.session').store as ReturnType<typeof createSidebarRightStore>
-      const other = 's-other' as SessionId
-      handle.create(SESSION)
-      handle.create(other)
-      handle.create(SESSION)
-      handle.create(other)
-      const current = handle.create(SESSION)
-      const currentOther = handle.create(other)
-      expect(stops.map(stop => stop.mock.calls.length)).toEqual([1, 1, 1, 1, 0, 0])
-      current.actions.setExpanded(SESSION, true)
-      currentOther.actions.setExpanded(other, true)
-      expect(new Set(b.ctx.sidebarRight.openTabs.getSnapshot().map(tab => tab.sessionId)))
-        .toEqual(new Set([SESSION, other]))
-      await b.fiber.dispose()
-      expect(stops.map(stop => stop.mock.calls.length)).toEqual([1, 1, 1, 1, 1, 1])
-    } finally {
-      await b?.ctx.fiber.dispose()
-      factory.mockRestore()
-    }
+  it('uses one root store across repeated group selection and releases group subscriptions once', async () => {
+    const h = await boot()
+    const handle = h.seat('rightbar.group').store as ReturnType<typeof createSidebarRightStore>
+    const instance = handle.create()
+    expect(handle.create()).toBe(instance)
+    h.current.set({ key: SESSION })
+    h.current.set({ key: 's-other' as SessionId })
+    h.current.set({ key: SESSION })
+    expect(Object.keys(instance.getSnapshot().byGroup)).toHaveLength(2)
+    await h.fiber.dispose()
+    expect(h.ctx.get('sidebarRight')).toBeUndefined()
   })
 
   it('hands the guide body the registry\'s entry boxes, observable', async () => {
@@ -325,21 +274,22 @@ describe('ui-sidebar-right apply', () => {
 
   it('takes every registration and both faces back when disposed, aborting the open records, so a reload registers again', async () => {
     const { ctx, registered, dictionaries, current, fiber, seat, injectedOf } = await boot()
-    const injected = injectedOf(seat('rightbar.session')) as SidebarRightInjected
-    const handle = seat('rightbar.session').store as ReturnType<typeof createSidebarRightStore>
-    // Minted under the session key, so the instance is adopted and the teardown releases it.
-    const instance = handle.create(SESSION)
+    const injected = injectedOf(seat('rightbar.group')) as SidebarRightInjected
+    const handle = seat('rightbar.group').store as ReturnType<typeof createSidebarRightStore>
+    const instance = handle.create()
     current.set({ key: SESSION })
     injected.openTab('guide')
-    const surface = instance.getSnapshot().bySession[SESSION]
+    await vi.waitFor(() => {
+      expect(Object.values(instance.getSnapshot().byGroup[GROUP]?.layout.tabs ?? {}).find(tab => tab.kind === 'guide')).toBeDefined()
+    })
+    const surface = instance.getSnapshot().byGroup[GROUP]
     const guide = Object.values(surface?.layout.tabs ?? {})[0]
     if (guide === undefined) throw new Error('expected the guide tab')
     const { signal, tabActions } = ctx.sidebarRight.tabDomain.occurrence(SESSION, guide)
     await fiber.dispose()
     expect(signal.aborted).toBe(true)
-    // The adoption went with the plugin: a late action from the dead occurrence changes nothing.
     tabActions.close()
-    expect(instance.getSnapshot().bySession[SESSION]?.layout.tabs[guide.id]).toBeDefined()
+    expect(instance.getSnapshot().byGroup[GROUP]?.layout.tabs[guide.id]).toBeDefined()
     expect(ctx.get('sidebarRight')).toBeUndefined()
     expect(ctx.get('sidebarRightTabs')).toBeUndefined()
     expect(registered).toEqual([])
@@ -355,12 +305,12 @@ it('closes captured pane tabs and rechecks tabs moved or closed while their menu
   onTestFinished(async () => { await h.ctx.fiber.dispose() })
   vi.stubGlobal('document', { activeElement: null, querySelectorAll: () => [] })
   onTestFinished(() => { vi.unstubAllGlobals() })
-  const handle = h.seat('rightbar.session').store as ReturnType<typeof createSidebarRightStore>
-  const instance = handle.create(SESSION)
-  instance.clearPersisted()
-  instance.actions.open(SESSION)
-  instance.actions.setExpanded(SESSION, true)
-  const surface = instance.getSnapshot().bySession[SESSION]!
+  clearSidebarLayout(GROUP)
+  h.current.set({ key: SESSION })
+  const handle = h.seat('rightbar.group').store as ReturnType<typeof createSidebarRightStore>
+  const instance = handle.create()
+  instance.actions.setExpanded(GROUP, true)
+  const surface = instance.getSnapshot().byGroup[GROUP]!
   const guide = Object.values(surface.layout.tabs)[0]!
   const guideTarget = { kind: 'tab', value: { sessionId: SESSION, paneId: surface.layout.activePaneId, tab: guide } } as const
   const empty = h.menus.resolve(guideTarget)
@@ -376,11 +326,11 @@ it('closes captured pane tabs and rechecks tabs moved or closed while their menu
   expect(run).toHaveBeenCalledOnce()
   remove()
   const add = (name: string) => {
-    instance.actions.openContent(SESSION, { kind: 'text', contentId: `dsh-resource://file/session/s/${name}`, title: name }, () => {})
-    return Object.values(instance.getSnapshot().bySession[SESSION]!.layout.tabs).find(tab => tab.title === name)!
+    instance.actions.openContent(GROUP, { kind: 'text', contentId: `dsh-resource://file/session/s/${name}`, title: name, sourceSessionId: SESSION }, () => {})
+    return Object.values(instance.getSnapshot().byGroup[GROUP]!.layout.tabs).find(tab => tab.title === name)!
   }
   const first = add('first'), second = add('second'), third = add('third')
-  const paneId = instance.getSnapshot().bySession[SESSION]!.layout.activePaneId
+  const paneId = instance.getSnapshot().byGroup[GROUP]!.layout.activePaneId
   const target = (tab: typeof first) => ({ kind: 'tab', value: { sessionId: SESSION, paneId, tab } }) as const
   const right = h.menus.resolve(target(first))
   expect(right.source.getSnapshot().map(action => [action.id, action.icon !== undefined])).toEqual([
@@ -388,18 +338,37 @@ it('closes captured pane tabs and rechecks tabs moved or closed while their menu
   ])
   h.ctx.sidebarRight.closeIn(SESSION, second.id)
   right.select('sidebar.close/right')
-  expect(instance.getSnapshot().bySession[SESSION]!.layout.tabs[third.id]).toBeUndefined()
-  expect(instance.getSnapshot().bySession[SESSION]!.layout.tabs[first.id]).toBeDefined()
+  expect(instance.getSnapshot().byGroup[GROUP]!.layout.tabs[third.id]).toBeUndefined()
+  expect(instance.getSnapshot().byGroup[GROUP]!.layout.tabs[first.id]).toBeDefined()
   const others = h.menus.resolve(target(first))
   others.select('sidebar.close/others')
-  expect(Object.keys(instance.getSnapshot().bySession[SESSION]!.layout.tabs)).toEqual([first.id])
+  expect(Object.keys(instance.getSnapshot().byGroup[GROUP]!.layout.tabs)).toEqual([first.id])
   const close = h.menus.resolve(target(first))
   close.select('sidebar.close/close')
-  expect(instance.getSnapshot().bySession[SESSION]!.layout.tabs[first.id]).toBeUndefined()
+  expect(instance.getSnapshot().byGroup[GROUP]!.layout.tabs[first.id]).toBeUndefined()
   const fresh = add('fresh')
   const stale = h.menus.resolve(target(fresh))
   h.ctx.sidebarRight.closeIn(SESSION, fresh.id)
   stale.select('sidebar.close/close')
-  expect(instance.getSnapshot().bySession[SESSION]!.layout.tabs[fresh.id]).toBeUndefined()
-  instance.clearPersisted()
+  expect(instance.getSnapshot().byGroup[GROUP]!.layout.tabs[fresh.id]).toBeUndefined()
+  clearSidebarLayout(GROUP)
+})
+
+it('adopts native defaults after archiving invalid bytes and saves the replacement layout', async () => {
+  const raw = '{invalid-sidebar'
+  const values = new Map([[`${sidebarPersistence}.${GROUP}`, raw]])
+  vi.stubGlobal('localStorage', { getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => { values.set(key, value) } })
+  onTestFinished(() => { vi.unstubAllGlobals() })
+  const h = await boot()
+  onTestFinished(async () => { await h.ctx.fiber.dispose() })
+  h.current.set({ key: SESSION })
+  expect(h.ctx.sidebarRight.mounted.getSnapshot()).toBe(SESSION)
+  const injected = h.injectedOf(h.seat('rightbar.group')) as SidebarRightInjected
+  injected.openTab('guide')
+  await vi.waitFor(() => { expect(h.ctx.sidebarRight.openTabs.getSnapshot()).toMatchObject([{ kind: 'guide' }]) })
+  expect(values.get(`${invalidSidebarPersistence}.${GROUP}`)).toBe(raw)
+  expect(readSidebarLayout(GROUP)?.layout).toMatchObject({ expanded: true })
+  const handle = h.seat('rightbar.group').store as ReturnType<typeof createSidebarRightStore>
+  expect(readSidebarLayout(GROUP)?.layout).toEqual(handle.create().getSnapshot().byGroup[GROUP]?.layout)
 })

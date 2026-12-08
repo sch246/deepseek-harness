@@ -421,7 +421,7 @@ function makeHarness(
   const useChatGroup = bindKeyedSnapshotSelector(
     key => grouped?.groupSource(key as GroupKey) ?? absentGroup,
   )
-  const openFile = vi.fn<(path: string) => Promise<void>>().mockResolvedValue(undefined)
+  const openFile = vi.fn<ChatViewSlotProps['openFile']>().mockResolvedValue(undefined)
   const openUserFile = vi.fn<(path: string) => void>()
   const renderUserContent = createUserContentFixture({ openFile: openUserFile })
   let preparedOlder: (() => void) | null = null
@@ -571,6 +571,8 @@ function makeHarness(
     openView,
     completeViewRequest: () => {},
     openFile,
+    resolveTextLinks: async () => [],
+    openTextLink: async () => {},
     openExternalLink: vi.fn(),
     loadOlder,
     consumeOlder,
@@ -785,7 +787,9 @@ describe('Chat node rendering', () => {
     })
     const view = render(<h.ChatView {...h.props} />)
     fireEvent.click(view.getByRole('button', { name: 'source' }))
-    expect(h.openFile).toHaveBeenCalledWith('src/index.ts', { line: 24 })
+    const signal = h.openFile.mock.calls[0]?.[1]?.signal
+    expect(signal).toBeInstanceOf(AbortSignal)
+    expect(h.openFile).toHaveBeenCalledWith('src/index.ts', { line: 24, signal })
   })
 
   it('threads the injected file-mention vocabulary into the closing prose only', () => {
@@ -4016,13 +4020,15 @@ describe('ChatView', () => {
     expect((owner.node.data as { readonly root: ToolCallBlock }).root).toBe(block)
     expect(owner.openFile).not.toBe(h.openFile)
     owner.openFile('src/a.ts')
-    expect(h.openFile).toHaveBeenCalledWith('src/a.ts')
+    const signal = h.openFile.mock.calls[0]?.[1]?.signal
+    expect(signal).toBeInstanceOf(AbortSignal)
+    expect(h.openFile).toHaveBeenCalledWith('src/a.ts', { signal })
     owner.inspectCall?.('a')
     expect(h.openView).toHaveBeenCalledWith('trajectory', 'a')
   })
 
   it('shows a Host open refusal with the reason and retries the same path', async () => {
-    const openFile = vi.fn<(path: string) => Promise<void>>()
+    const openFile = vi.fn<ChatViewSlotProps['openFile']>()
       .mockRejectedValueOnce(new Error('xdg-open is not available'))
       .mockResolvedValueOnce(undefined)
     const h = makeHarness({ nodes: [toolResult(3, 'a')] })
@@ -4038,8 +4044,12 @@ describe('ChatView', () => {
       expect(screen.queryByRole('dialog')).toBeNull()
     })
     expect(openFile).toHaveBeenCalledTimes(2)
-    expect(openFile).toHaveBeenNthCalledWith(1, 'src/a.ts')
-    expect(openFile).toHaveBeenNthCalledWith(2, 'src/a.ts')
+    const firstSignal = openFile.mock.calls[0]?.[1]?.signal
+    const secondSignal = openFile.mock.calls[1]?.[1]?.signal
+    expect(firstSignal).toBeInstanceOf(AbortSignal)
+    expect(secondSignal).toBeInstanceOf(AbortSignal)
+    expect(openFile).toHaveBeenNthCalledWith(1, 'src/a.ts', { signal: firstSignal })
+    expect(openFile).toHaveBeenNthCalledWith(2, 'src/a.ts', { signal: secondSignal })
   })
 
   it('keeps a non-Error Host refusal visible and dismisses it on cancel', async () => {

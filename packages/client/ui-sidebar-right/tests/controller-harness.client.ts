@@ -27,15 +27,17 @@ export function controllerHarness() {
     title: address => address.slice(address.lastIndexOf('/') + 1),
   })
   const pin = vi.fn<(address: string, signal: AbortSignal) => void>()
+  const seed = () => ({ kind: 'guide', title: 'seed' })
   const { controller, adopt, forget, show, measure } = createSidebarRightController(tabs, pin, {
     autoFullscreen: () => false,
+    seed,
     openWithFocus: (_sessionId, open) => { open() },
     closeWithFocus: (_sessionId, _paneId, close) => { close() },
   })
-  const instance = createSidebarRightStore(() => ({ kind: 'guide', title: 'seed' })).create()
+  const instance = createSidebarRightStore(seed).create()
   const unadopt = adopt(SESSION, instance)
   const layout = (): LayoutState => {
-    const surface = instance.getSnapshot().bySession[SESSION]
+    const surface = instance.getSnapshot().byGroup[SESSION]
     if (surface === undefined) throw new Error('expected a surface')
     return surface.layout
   }
@@ -47,7 +49,7 @@ export function controllerHarness() {
     return () => { show(undefined) }
   }
   const titles = (): string[] => {
-    const surface = instance.getSnapshot().bySession[SESSION]
+    const surface = instance.getSnapshot().byGroup[SESSION]
     return surface === undefined ? [] : Object.values(surface.layout.tabs).map(tab => tab.title)
   }
   const tabOf = (title: string): TabId => {
@@ -55,7 +57,7 @@ export function controllerHarness() {
     if (found === undefined) throw new Error(`expected a tab titled ${title}`)
     return found.id
   }
-  const entries = (): number => instance.getSnapshot().bySession[SESSION]?.history.entries.length ?? 0
+  const entries = (): number => instance.getSnapshot().byGroup[SESSION]?.history.entries.length ?? 0
   const expand = (): void => { instance.actions.setExpanded(SESSION, true) }
   return { controller, adopt, unadopt, forget, show, measure, tabs, instance, pin, publish, titles, tabOf, layout, entries, room, expand }
 }

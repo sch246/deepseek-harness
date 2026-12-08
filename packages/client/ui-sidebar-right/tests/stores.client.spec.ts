@@ -20,7 +20,7 @@ function harness() {
   const instance = createSidebarRightStore(() => ({ kind: 'guide', title: 'Start' })).create()
   instance.actions.open(SESSION)
   const surface = () => {
-    const held = instance.getSnapshot().bySession[SESSION]
+    const held = instance.getSnapshot().byGroup[SESSION]
     if (held === undefined) throw new Error('expected a surface')
     return held
   }

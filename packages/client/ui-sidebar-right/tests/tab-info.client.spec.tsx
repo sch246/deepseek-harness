@@ -4,12 +4,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { bindSnapshotSelector } from '@deepseek-ai/dsh-client-test-runtime'
 import { keyedObservableHook } from '@deepseek-ai/dsh-client-ui-renderer/src/client/bindings.tsx'
+import type { SidebarRightLayoutGroupId } from '../src/client/layout-group.ts'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { findTabPane, type TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
 import type { UseSidebarRightTabInfo } from '../src/client/contract/slots.ts'
 import { createSidebarRightStore } from '../src/client/stores.ts'
 import { TabDomain, type TabOccurrence } from '../src/client/tab-domain.ts'
-import { tabInfoFactory, type TabHookContext } from '../src/client/tab-info.ts'
+import { createNativeTabInfoHook, tabInfoFactory, type NativeTabHookContext } from '../src/client/tab-info.ts'
 
 const SESSION = 's-info' as SessionId
 const ADDRESS = 'dsh-resource://file/session/s-info/a.txt'
@@ -27,10 +28,10 @@ function harness() {
   const navigationSources = new Map<string, TabOccurrence['navigation']>()
   const useStore = bindSnapshotSelector(instance)
   // The renderer erases the keyed snapshot type; this family contains only tab navigation sources.
-  const useTabNavigation = keyedObservableHook(key => navigationSources.get(key)) as TabHookContext['useTabNavigation']
+  const useTabNavigation = keyedObservableHook(key => navigationSources.get(key)) as NativeTabHookContext['useTabNavigation']
   // Only sessionId is read from the standard share by this internal factory.
   const standard = { sessionId: SESSION } as Parameters<typeof tabInfoFactory>[0]
-  const layout = () => instance.getSnapshot().bySession[SESSION]?.layout
+  const layout = () => instance.getSnapshot().byGroup[SESSION]?.layout
   const sync = (): void => {
     const committed = layout()
     if (committed === undefined) throw new Error('expected the layout to commit')
@@ -39,10 +40,10 @@ function harness() {
   const bind = (tabId: TabId): UseSidebarRightTabInfo => {
     const occurrence = domain.occurrence(SESSION, { id: tabId })
     navigationSources.set(tabId, occurrence.navigation)
-    return tabInfoFactory(standard, {
-      tabId, title: false, fullscreen: false, active: true, shortcuts: [],
+    return tabInfoFactory(standard, { useTabInfo: createNativeTabInfoHook(SESSION, {
+      groupId: SESSION as unknown as SidebarRightLayoutGroupId, tabId, title: false, fullscreen: false, active: true, shortcuts: [],
       signal: occurrence.signal, actions: occurrence.tabActions, useStore, useTabNavigation,
-    })
+    }) })
   }
   const open = (beforeCommit?: (tabId: TabId) => void, address = ADDRESS): TabId => {
     let opened: TabId | undefined

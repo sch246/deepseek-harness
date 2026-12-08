@@ -14,26 +14,18 @@
  * reserves its underlying track only after the panel covers the frame, without
  * animating those hidden columns.
  *
- * The panel has no header of its own: its two controls — presentation switch
- * and collapse — ride the docking kit's chrome seat at the end of the top-right
- * pane's tab strip, so the strip is the panel's whole top edge. The way back in
- * while collapsed is not here either: it is one button in the conversation
- * header (`ExpandButton.tsx`), because it exists only while this panel is
- * hidden. Floating panels remain in the same content tree; untransformed
- * ancestors let their fixed-position frames cross the column and conversation.
- *
  * Tab bodies do not live here. Each one is a registration under its type's kind,
  * dispatched through the keyed `sidebar.right.pane.tab` seat (and a live chip
  * title through `sidebar.right.pane.tab.title`), so a new tab type needs no edit
  * to this file. What a body receives beyond the record — navigation, lifetime
  * signal, actions — is read through the slot-owned useTabInfo hook. The Tab
- * domain follows each session's store commits, including sessions off screen.
+ * domain follows the native root group store, including hidden groups.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode, RefObject } from 'react'
 import type { ContextMenuTarget } from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
-import { IconPanelLeftOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconPanelLeftOutlineRegular, IconPinOutlineRegular, Tooltip, modalSelector } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {
   HostObservable, InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime, PropsStore,
 } from '@deepseek-ai/dsh-client-ui-slots'
@@ -41,16 +33,20 @@ import type {} from '../contract/slots.ts'
 import type { DockIntents, DockMode, DockSurfaceProps, FloatRect, TabId, TabRecord, TabRenderer } from '@deepseek-ai/dsh-client-ui-dockkit'
 import { canSplit, dockPaneIds, DockLayout, findPaneContentTab } from '@deepseek-ai/dsh-client-ui-dockkit'
 import type { HalvesFit, LayoutState, PaneId } from '@deepseek-ai/dsh-client-ui-dockkit'
+import type { SidebarRightLayoutGroupId } from '../layout-group.ts'
+import type { SidebarSessionViewSnapshot } from '../session-views.ts'
+import type { SessionReference, SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { GUIDE_KIND, pageAddress } from '../contract/seed.ts'
 import { dockLabels } from '../labels.ts'
+import type { SidebarRightContentStatus } from '../content.ts'
+import type { SidebarRightTabRecord, createSidebarRightStore, SurfaceState } from '../stores.ts'
+import { canCloseTab } from '../stores.ts'
 import type { SidebarRightFlash, SidebarRightOpenTabOptions } from '../service.ts'
 import type { SidebarRightTabDefinition } from '../tab-registry.ts'
-import type { createSidebarRightStore, SurfaceState } from '../stores.ts'
-import { canCloseTab } from '../stores.ts'
 import type { TabOccurrence } from '../tab-domain.ts'
 import type { SidebarRightTabNavigation } from '../contract/slots.ts'
-import type { TabHookContext } from '../tab-info.ts'
+import { createNativeTabInfoHook, type TabHookContext } from '../tab-info.ts'
 import { flashPane } from './flash.ts'
 import css from './SidebarRight.module.css'
 
@@ -74,25 +70,16 @@ export interface SidebarRightPresentation {
 export interface SidebarRightInjected {
   /**
    * Report the panel's presentation to the frame.
-   *
-   * The frame sizes the track and places the resize handle; this only tells it
-   * the composition of the facts this package owns, and is called whenever that
-   * composition changes.
    */
   readonly syncPresentation: (presentation: SidebarRightPresentation) => void
   /**
    * Record this seat's room rule for `ctx.sidebarRight`'s splits, replacing its previous one.
-   *
-   * The docking kit measures its panes after it renders; the seat forwards each
-   * reading, and the service applies it when it splits this seat's Session.
+   * @param groupId - native owner of the measured pane.
    * @param canSplitPane - whether two working halves of a docked pane would fit; unmeasured panes fit.
    */
-  readonly measureRoom: (canSplitPane: (paneId: PaneId) => boolean) => void
+  readonly measureRoom: (groupId: SidebarRightLayoutGroupId, canSplitPane: (paneId: PaneId) => boolean) => void
   /**
    * Record whether the frame width this seat renders at presents an expanded panel fullscreen automatically.
-   *
-   * The fullscreen command reads the latest report: while it holds, the command
-   * closes the panel instead of switching its recorded mode.
    * @param autoFullscreen - whether the frame is narrower than the automatic fullscreen width.
    */
   readonly reportAutoFullscreen: (autoFullscreen: boolean) => void
@@ -101,8 +88,16 @@ export interface SidebarRightInjected {
    * the guide opened by kind, through the same path as every other open.
    */
   readonly openTab: (kind: string, options?: SidebarRightOpenTabOptions) => void
+  /** Navigate the focused native group; false leaves browser input untouched. */
+  readonly navigateHistory?: (direction: 'back' | 'forward') => boolean
+  /** Pin a title through the native record owner. */
+  readonly pinTab?: (tabId: TabId) => void
   /** Close through the resource owner's cleanup handler. */
   readonly closeTab: (tabId: TabId) => void
+  /** Native gestures that can merge away an arriving page require its owner's confirmation. */
+  readonly moveIntents?: Pick<DockIntents, 'placeTab' | 'dropTab' | 'unfloatPane'>
+  readonly moveIntentsFor?: (groupId: SidebarRightLayoutGroupId) => Pick<DockIntents, 'placeTab' | 'dropTab' | 'unfloatPane'>
+  readonly mountView: (reference: SessionReference) => () => void
   /** Split through the same controller as keyboard commands. */
   readonly splitPane: (paneId: PaneId) => void
   /** Toggle the dock panel using its current display mode. */
@@ -111,26 +106,35 @@ export interface SidebarRightInjected {
     readonly contextMenuTarget: HostObservable<ContextMenuTarget | null>
     readonly shortcuts: HostObservable<readonly ShortcutCatalogEntry[]>
     readonly tabTypes: HostObservable<readonly SidebarRightTabDefinition[]>
-    /** This Session's latest request to make the pane holding a revealed tab glow. */
-    readonly flash: HostObservable<SidebarRightFlash | undefined>
+    readonly sources: HostObservable<readonly SidebarSessionViewSnapshot[]>
+    readonly sessionCatalog: HostObservable<SessionListState>
+    readonly contentStatus: HostObservable<ReadonlyMap<TabId, SidebarRightContentStatus>>
   }
   readonly keyedHooks: {
     readonly tabNavigation: (key: string) => HostObservable<SidebarRightTabNavigation>
+    /** This group's latest request to make the pane holding a revealed tab glow. */
+    readonly flash: (key: string) => HostObservable<SidebarRightFlash | undefined>
   }
   /** Read a committed record's lifetime; never creates an occurrence. */
   readonly occurrence: (tab: Pick<TabRecord, 'id'>) => TabOccurrence
 }
 
-/** The column seat's props: session scope, so the session arrives as a standard prop. */
+/** Root group seat props; interaction Session is distinct from each tab's source scope. */
 export type RightbarSeatProps =
-  & PropsRuntime<'rightbar.session'>
+  & PropsRuntime<'rightbar.group'>
   & Children
   & Store
   & PropsLocale<'sidebarRight'>
   & InjectFace<SidebarRightInjected>
 
-/** Everything the panel needs, already bound to one session. */
+/** Everything the panel needs, already bound to one group. */
 interface PanelProps {
+  readonly groupId: SidebarRightLayoutGroupId
+  readonly SessionProvider: Children['SessionProvider']
+  readonly useContentStatus: RightbarSeatProps['useContentStatus']
+  readonly useSources: RightbarSeatProps['useSources']
+  readonly useSessionCatalog: RightbarSeatProps['useSessionCatalog']
+  readonly mountView: SidebarRightInjected['mountView']
   readonly sessionId: SessionId
   readonly surface: SurfaceState
   readonly actions: Store['actions']
@@ -138,6 +142,8 @@ interface PanelProps {
   readonly renderSlot: Children['renderSlot']
   readonly openTab: SidebarRightInjected['openTab']
   readonly closeTab: SidebarRightInjected['closeTab']
+  readonly navigateHistory: SidebarRightInjected['navigateHistory']
+  readonly moveIntents: SidebarRightInjected['moveIntents']
   readonly getTabTriggerProps: NonNullable<DockSurfaceProps['getTabTriggerProps']>
   readonly tabMenuOpen: boolean
   readonly splitPane: SidebarRightInjected['splitPane']
@@ -145,13 +151,12 @@ interface PanelProps {
   readonly shortcuts: readonly ShortcutCatalogEntry[]
   readonly useTabTypes: RightbarSeatProps['useTabTypes']
   readonly useTabNavigation: RightbarSeatProps['useTabNavigation']
-  readonly useStore: Store['useStore']
   readonly useFlash: RightbarSeatProps['useFlash']
+  readonly useStore: Store['useStore']
   readonly occurrence: SidebarRightInjected['occurrence']
   readonly fullscreen: boolean
   readonly autoFullscreen: boolean
   readonly active: boolean
-  readonly retainTab: RightbarSeatProps['retainTab']
   /** Receives the kit's room-rule readings for the service's `split`. */
   readonly reportRoom: (fits: ReadonlyMap<PaneId, HalvesFit>) => void
 }
@@ -162,36 +167,46 @@ function guideIn(layout: LayoutState, paneId: PaneId): TabId | undefined {
 }
 
 /**
- * Build the kit's intent face for one session out of the store's actions.
- * @param sessionId - the session the seat draws; every action is bound to it.
+ * Build the kit's intent face for one group out of the store's actions.
+ * @param groupId - the group the seat draws; every action is bound to it.
  * @param actions - the seat's bound store actions.
- * @param openTab - the navigation face's `openTab`, which the strip's add control asks for a guide through.
+ * @param openTab - guide opening through the native controller.
+ * @param closeTab - optional guarded close callback.
+ * @param splitPane - optional measured native split callback.
+ * @param moveIntents - optional guarded merge and docking callbacks.
  * @returns the intents the kit reports gestures to.
  */
-export function intentsFor(sessionId: SessionId, actions: Store['actions'], openTab: PanelProps['openTab'], closeTab?: PanelProps['closeTab'], splitPane?: PanelProps['splitPane']): DockIntents {
+export function intentsFor(
+  groupId: string,
+  actions: Store['actions'],
+  openTab: PanelProps['openTab'],
+  closeTab?: PanelProps['closeTab'],
+  splitPane?: PanelProps['splitPane'],
+  moveIntents?: PanelProps['moveIntents'],
+): DockIntents {
   return {
-    focusTab: (tabId) => { actions.focusTab(sessionId, tabId) },
-    focusPane: (paneId) => { actions.focusPane(sessionId, paneId) },
-    splitPane: splitPane ?? ((paneId) => { actions.splitPane(sessionId, paneId) }),
+    focusTab: (tabId) => { actions.focusTab(groupId, tabId) },
+    focusPane: (paneId) => { actions.focusPane(groupId, paneId) },
+    splitPane: splitPane ?? ((paneId) => { actions.splitPane(groupId, paneId) }),
     // The guide is unique per pane: the control is drawn only while its pane
     // holds none (`canAddTab` below) and asks for one there without regard to
     // guides in other panes; the store settles the open on a guide the pane
     // already holds, so the ask is idempotent all the same.
     addTab: (paneId) => { openTab(GUIDE_KIND, { paneId, revealIfOpened: false }) },
-    closeTab: closeTab ?? ((tabId) => { actions.closeTab(sessionId, tabId) }),
-    duplicateTab: (tabId) => { actions.duplicateTab(sessionId, tabId) },
-    floatTab: (tabId, rect?: FloatRect) => { actions.floatTab(sessionId, tabId, rect) },
-    unfloatPane: (paneId) => { actions.unfloatPane(sessionId, paneId) },
-    placeTab: (tabId, toPaneId, index) => { actions.placeTab(sessionId, tabId, toPaneId, index) },
-    dropTab: (tabId, paneId, zone) => { actions.dropTab(sessionId, tabId, paneId, zone) },
-    moveFloat: (paneId, x, y) => { actions.moveFloat(sessionId, paneId, x, y) },
-    resizeFloat: (paneId, rect) => { actions.resizeFloat(sessionId, paneId, rect) },
-    resizeSplit: (splitId, sizes) => { actions.resizeSplit(sessionId, splitId, sizes) },
+    closeTab: closeTab ?? ((tabId) => { actions.closeTab(groupId, tabId) }),
+    duplicateTab: (tabId) => { actions.duplicateTab(groupId, tabId) },
+    floatTab: (tabId, rect?: FloatRect) => { actions.floatTab(groupId, tabId, rect) },
+    unfloatPane: moveIntents?.unfloatPane ?? ((paneId) => { actions.unfloatPane(groupId, paneId) }),
+    placeTab: moveIntents?.placeTab ?? ((tabId, toPaneId, index) => { actions.placeTab(groupId, tabId, toPaneId, index) }),
+    dropTab: moveIntents?.dropTab ?? ((tabId, paneId, zone) => { actions.dropTab(groupId, tabId, paneId, zone) }),
+    moveFloat: (paneId, x, y) => { actions.moveFloat(groupId, paneId, x, y) },
+    resizeFloat: (paneId, rect) => { actions.resizeFloat(groupId, paneId, rect) },
+    resizeSplit: (splitId, sizes) => { actions.resizeSplit(groupId, splitId, sizes) },
   }
 }
 
 /** One tab's slot dispatch: which seat, and what to render when no type registered. */
-interface TabSlotProps extends Pick<PanelProps, 'renderSlot' | 'occurrence' | 'useTabTypes' | 'useTabNavigation' | 'useStore' | 'fullscreen' | 'active' | 'retainTab' | 'shortcuts'> {
+interface TabSlotProps extends Pick<PanelProps, 'sessionId' | 'renderSlot' | 'occurrence' | 'useTabTypes' | 'useTabNavigation' | 'useStore' | 'fullscreen' | 'active' | 'shortcuts' | 'groupId' | 'SessionProvider' | 'useSources' | 'useSessionCatalog' | 'useContentStatus' | 'mountView'> {
   readonly tab: TabRecord
   readonly seat: 'sidebar.right.pane.tab' | 'sidebar.right.pane.tab.title'
   readonly fallback: ReactNode
@@ -201,13 +216,18 @@ interface TabSlotProps extends Pick<PanelProps, 'renderSlot' | 'occurrence' | 'u
  * Dispatch one tab's body or title with stable framework hooks and record lifetime.
  */
 function TabSlot({
-  renderSlot, occurrence, useTabTypes, useTabNavigation, useStore, fullscreen, shortcuts, active, retainTab, tab, seat, fallback,
+  renderSlot, occurrence, useTabTypes, useTabNavigation, useStore, fullscreen, shortcuts, active, groupId,
+  SessionProvider, useSources, useSessionCatalog, useContentStatus, mountView, tab, seat, fallback,
 }: TabSlotProps): ReactNode {
-  const { id, signal, tabActions } = occurrence(tab)
+  const { id, sessionId: source, signal, tabActions } = occurrence(tab)
+  const flags = useStore(state => state.byGroup[groupId]?.layout.tabs[tab.id])
   const definition = useTabTypes(types => types.find(definition => definition.kind === tab.kind))
-  const retained = seat === 'sidebar.right.pane.tab' && definition?.keepMounted === true
-  useLayoutEffect(() => retained ? retainTab(tab.id, signal) : undefined, [retained, retainTab, tab.id, signal])
-  const hookContext = useMemo((): TabHookContext => ({
+  const view = useSources(views => views.find(view => view.sessionId === source))
+  const ready = useContentStatus(status => (tab as SidebarRightTabRecord).metadata === undefined || status.get(tab.id) === 'ready')
+  const available = useSessionCatalog(catalog => catalog.byId[source] !== undefined)
+  useLayoutEffect(() => view === undefined ? undefined : mountView(view.reference), [view?.reference, mountView])
+  const hookContext = useMemo((): TabHookContext => ({ useTabInfo: createNativeTabInfoHook(source, {
+    groupId,
     tabId: tab.id,
     shortcuts,
     title: seat === 'sidebar.right.pane.tab.title',
@@ -217,19 +237,22 @@ function TabSlot({
     actions: tabActions,
     useStore,
     useTabNavigation,
-  }), [tab.id, seat, fullscreen, active, signal, tabActions, useStore, useTabNavigation, shortcuts])
-  const content = renderSlot(seat, {}, { entryKey: definition?.id ?? tab.kind, fallback, hookContext })
+  }) }), [source, groupId, tab.id, seat, fullscreen, active, signal, tabActions, useStore, useTabNavigation, shortcuts])
+  const content = view === undefined || !available || !ready ? fallback
+    : <SessionProvider session={view.reference}>
+      {renderSlot(seat, {}, { entryKey: definition?.id ?? tab.kind, fallback, hookContext })}
+    </SessionProvider>
   return seat === 'sidebar.right.pane.tab.title'
-    ? <span key={id} className={css.tabTitle} data-sidebar-right-tab={tab.id} data-sidebar-right-occurrence={id}>{content}</span>
+    ? <span key={id} className={css.tabTitle} data-sidebar-right-tab={tab.id}
+      data-sidebar-right-occurrence={id} data-sidebar-right-tab-title
+      data-sidebar-right-preview={flags?.preview === true && flags.pinned !== true || undefined}
+      data-sidebar-right-pinned={flags?.pinned || undefined}>
+      {flags?.pinned === true && <span className={css.pin} aria-hidden="true"><IconPinOutlineRegular /></span>}{content}</span>
     : <div key={id} className={css.tabBody} data-sidebar-right-tab={tab.id} data-sidebar-right-occurrence={id}>{content}</div>
 }
 
 /**
  * Dispatch a tab's body to its registered type.
- *
- * A kind with no registrant is a real state, not a defect: a session log can
- * carry a tab whose type shipped in a plugin that is no longer mounted. Saying so
- * is better than an empty pane.
  */
 function bodiesFor(panel: PanelProps): TabRenderer {
   const { t, ...rest } = panel
@@ -269,8 +292,8 @@ function ExitFullscreenGlyph(): ReactNode {
   )
 }
 
-/** The panel's two controls, placed by the kit at the top-right pane's strip end. */
-function PanelChrome({ sessionId, fullscreen, actions, t, shortcuts, toggleFullscreen }: Pick<PanelProps, 'sessionId' | 'actions' | 't' | 'fullscreen' | 'shortcuts' | 'toggleFullscreen'>): ReactNode {
+/** The panel's two controls in the kit's top-right chrome seat. */
+function PanelChrome({ groupId, fullscreen, actions, t, shortcuts, toggleFullscreen }: Pick<PanelProps, 'groupId' | 'actions' | 't' | 'fullscreen' | 'shortcuts' | 'toggleFullscreen'>): ReactNode {
   const next: DockMode = fullscreen ? 'push' : 'fullscreen'
   const modeLabel = fullscreen ? t('chrome.exitFullscreen') : t('chrome.toFullscreen')
   const mode = shortcuts.find(entry => entry.id === 'pane.fullscreen.toggle')
@@ -296,7 +319,7 @@ function PanelChrome({ sessionId, fullscreen, actions, t, shortcuts, toggleFulls
           aria-label={t('chrome.collapseAria')}
           aria-keyshortcuts={toggle?.aria}
           data-sidebar-right-toggle
-          onClick={() => { actions.toggleExpanded(sessionId) }}
+          onClick={() => { actions.toggleExpanded(groupId) }}
         >
           <IconPanelLeftOutlineRegular className={css.collapseGlyph} />
         </button>
@@ -306,17 +329,17 @@ function PanelChrome({ sessionId, fullscreen, actions, t, shortcuts, toggleFulls
 }
 
 /**
- * The panel: the docked surface with the two controls in its top-right strip,
+ * The panel: the docked surface with global controls in its top-right pane,
  * anchored to the frame's right edge and slid off it while collapsed.
  */
 function SidebarPanel(panel: PanelProps & { width: number; panelRef: RefObject<HTMLDivElement> }): ReactNode {
-  const { sessionId, surface, actions, t, openTab, width, reportRoom, fullscreen, panelRef } = panel
+  const { sessionId, groupId, surface, actions, t, openTab, width, reportRoom, fullscreen, panelRef } = panel
   const { expanded } = surface.layout
   const types = panel.useTabTypes(value => value)
-  const flash = panel.useFlash(value => value)
+  const flash = panel.useFlash(groupId)
   // Each request plays at most once, and only on screen: the request current
-  // when the panel mounts, or one arriving while its Session is hidden, is
-  // already past. Hiding the Session ends a glow in progress.
+  // when the panel mounts, or one arriving while its group is hidden, is
+  // already past. Hiding the group ends a glow in progress.
   const played = useRef(flash?.serial)
   // The glow is DOM-only: the docking kit owns the pane elements it marks.
   useLayoutEffect(() => {
@@ -338,6 +361,18 @@ function SidebarPanel(panel: PanelProps & { width: number; panelRef: RefObject<H
   return (
     <div
       ref={panelRef}
+      onKeyDown={(event) => {
+        if (!panel.active || event.defaultPrevented || event.nativeEvent.isComposing || event.repeat
+          || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+          || (event.code !== 'ArrowLeft' && event.code !== 'ArrowRight')
+          || event.currentTarget.ownerDocument.querySelector(modalSelector) !== null) return
+        if (panel.navigateHistory?.(event.code === 'ArrowLeft' ? 'back' : 'forward')) event.preventDefault()
+      }}
+      onMouseUp={(event) => {
+        if (!panel.active || event.defaultPrevented || (event.button !== 3 && event.button !== 4)
+          || event.currentTarget.ownerDocument.querySelector(modalSelector) !== null) return
+        if (panel.navigateHistory?.(event.button === 3 ? 'back' : 'forward')) event.preventDefault()
+      }}
       className={css.panel}
       style={{ width: fullscreen ? '100vw' : width,
         '--dsh-sidebar-width': fullscreen ? '100vw' : `${width}px` } as CSSProperties}
@@ -357,15 +392,16 @@ function SidebarPanel(panel: PanelProps & { width: number; panelRef: RefObject<H
           minPaneFraction={0.2}
           canAddTab={paneId => guideIn(surface.layout, paneId) === undefined}
           canCloseTab={tabId => canCloseTab(surface, tabId)}
-          intents={intentsFor(sessionId, actions, openTab, panel.closeTab, panel.splitPane)}
+          intents={intentsFor(groupId, actions, openTab, panel.closeTab, panel.splitPane, panel.moveIntents)}
           labels={dockLabels(t, panel.shortcuts.find(entry => entry.id === 'pane.split'), panel.shortcuts.find(entry => entry.id === 'page.close'))}
           renderTab={bodiesFor(panel)}
           renderTabTitle={titlesFor(panel)}
           active={panel.active}
           keepMounted={tab => types.find(type => type.kind === tab.kind)?.keepMounted === true}
-          getTabTriggerProps={panel.getTabTriggerProps} tabMenuOpen={panel.tabMenuOpen}
+          getTabTriggerProps={panel.getTabTriggerProps}
+          tabMenuOpen={panel.tabMenuOpen}
           chrome={<PanelChrome
-            sessionId={sessionId} fullscreen={fullscreen} actions={actions} t={t}
+            groupId={groupId} fullscreen={fullscreen} actions={actions} t={t}
             shortcuts={panel.shortcuts} toggleFullscreen={panel.toggleFullscreen}
           />}
           onRoom={reportRoom}
@@ -377,47 +413,41 @@ function SidebarPanel(panel: PanelProps & { width: number; panelRef: RefObject<H
 
 /**
  * The right column's occupant: stable tab containers, docked or floating.
- * It is also where the frame learns the panel's presentation, because this is
- * the seat that knows it. `ctx.sidebarRight` names the on-screen Session
- * itself; this seat reports only what it renders with: the room its kit
- * measured and the automatic fullscreen rule of its frame width.
  */
 export function RightbarSeat({
-  sessionId, width, viewportWidth, canShow, useStore, actions, t, renderSlot, syncPresentation, measureRoom, reportAutoFullscreen,
-  openTab, closeTab, useContextMenu, useContextMenuTarget, useTabTypes, useTabNavigation, occurrence, retainTab,
-  active, useShortcuts, splitPane, toggleFullscreen, useFlash,
+  sessionId, groupId, SessionProvider, useSources, useSessionCatalog, useContentStatus, mountView, width, viewportWidth, canShow,
+  useStore, actions, t, renderSlot, syncPresentation, measureRoom, reportAutoFullscreen,
+  openTab, closeTab, navigateHistory, moveIntents, moveIntentsFor, useContextMenu, useContextMenuTarget,
+  useTabTypes, useTabNavigation, useFlash, occurrence, active, useShortcuts, splitPane, toggleFullscreen,
 }: RightbarSeatProps): ReactNode {
   const { getTriggerProps } = useContextMenu()
   const getTabTriggerProps: PanelProps['getTabTriggerProps'] = (tab, paneId, handlers) =>
-    getTriggerProps({ kind: 'tab', value: { sessionId, tab, paneId } }, handlers)
-  // One store instance per session, so this map holds this session's surface.
-  const tabMenuOpen = useContextMenuTarget(target => target?.kind === 'tab' && target.value.sessionId === sessionId)
+    getTriggerProps({ kind: 'tab', value: { sessionId: occurrence(tab).sessionId, tab, paneId } }, handlers)
+  // The root store contains one authoritative surface per resolved layout group.
   const shortcuts = useShortcuts(entries => entries)
-  const surface = useStore(state => state.bySession[sessionId])
+  const surface = useStore(state => state.byGroup[groupId])
+  const tabMenuOpen = useContextMenuTarget(target => target?.kind === 'tab'
+    && (target.value.sessionId === sessionId || surface?.layout.tabs[target.value.tab.id] !== undefined))
   const shown = active && surface !== undefined && surface.layout.expanded
   const autoFullscreen = viewportWidth < 768
   const fullscreen = autoFullscreen || surface?.layout.mode === 'fullscreen'
   const panelRef = useRef<HTMLDivElement | null>(null)
   // A reading never re-renders anything: the service applies it when it splits.
   const reportRoom = useCallback((fits: ReadonlyMap<PaneId, HalvesFit>): void => {
-    measureRoom(paneId => fits.get(paneId)?.row !== false)
-  }, [measureRoom])
+    measureRoom(groupId, paneId => fits.get(paneId)?.row !== false)
+  }, [measureRoom, groupId])
   const track = shown && !autoFullscreen
 
   useEffect(() => {
-    if (active && surface === undefined) actions.open(sessionId)
-  }, [actions, sessionId, surface, active])
+    if (active && surface === undefined) actions.open(groupId)
+  }, [actions, groupId, surface, active])
 
   useLayoutEffect(() => {
-    if (shown && !fullscreen && !canShow) actions.setExpanded(sessionId, false)
-  }, [actions, sessionId, shown, fullscreen, canShow])
+    if (shown && !fullscreen && !canShow) actions.setExpanded(groupId, false)
+  }, [actions, groupId, shown, fullscreen, canShow])
 
   // Read only when the fullscreen command runs, after this commit has settled.
-  useLayoutEffect(() => { reportAutoFullscreen(autoFullscreen) }, [reportAutoFullscreen, autoFullscreen])
-
-  // The open/close slide needs no pulse of its own: the shell's window drag
-  // watcher (ui-web) measures the marked rows every frame the surface moves and
-  // sets the recall mark itself (electron#32341).
+  useLayoutEffect(() => { if (active) reportAutoFullscreen(autoFullscreen) }, [reportAutoFullscreen, autoFullscreen, active])
 
   // Fullscreen leaves the previous column report in force until its own slide
   // completes. Normal presentation and zero-duration transitions report before paint.
@@ -442,21 +472,18 @@ export function RightbarSeat({
     reportWhenCovered()
     return () => { disposed = true }
   }, [sessionId, shown, track, fullscreen, syncPresentation, active])
-  // Leaving is part of that report: a seat that unmounts with its session must
+  // Leaving is part of that report: a seat that unmounts with its group must
   // hand the track back rather than leave one sized for a surface nobody draws.
   useLayoutEffect(() => active
     ? () => { syncPresentation({ shown: false, track: false, fullscreen: false }) }
     : undefined, [syncPresentation, active])
 
-  // The Tab domain is not synced here: the controller adopted this session's
-  // store as the runtime minted it and reconciles on the store's own commits,
-  // on screen or not.
-
   if (surface === undefined) return null
   const panel: PanelProps = {
-    sessionId, actions, t, renderSlot, surface, openTab, closeTab, getTabTriggerProps, tabMenuOpen, useTabTypes, useTabNavigation,
-    useStore, useFlash, occurrence,
-    fullscreen, autoFullscreen, reportRoom, active, retainTab, shortcuts, splitPane, toggleFullscreen,
+    sessionId, groupId, SessionProvider, useSources, useSessionCatalog, useContentStatus, mountView, actions, t, renderSlot,
+    surface, openTab, closeTab, navigateHistory, moveIntents: moveIntentsFor?.(groupId) ?? moveIntents,
+    getTabTriggerProps, tabMenuOpen, useTabTypes, useTabNavigation, useFlash, useStore, occurrence,
+    fullscreen, autoFullscreen, reportRoom, active, shortcuts, splitPane, toggleFullscreen,
   }
   return <SidebarPanel {...panel} width={width} panelRef={panelRef} />
 }
