@@ -172,6 +172,7 @@ describe('Markdown file links', () => {
     ['file:///root/dsh/notes.md:24', '/root/dsh/notes.md', { line: 24 }],
     ['file://localhost/root/dsh/notes.md#L12', '/root/dsh/notes.md', { line: 12 }],
     ['file:///C:/Users/dev/app.ts#L10', 'C:/Users/dev/app.ts', { line: 10 }],
+    ['conversation://36ea7eed-f632-4c4d-ac09-63e8a69cc913', 'conversation://36ea7eed-f632-4c4d-ac09-63e8a69cc913', undefined],
   ])('opens local file:// destination %s through the file delegate', (target, expectedPath, expectedLocation) => {
     const openFile = vi.fn()
     const view = render(

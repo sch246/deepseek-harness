@@ -24,6 +24,11 @@ export function parseFileLink(value: string): { path: string; line?: number } | 
   const hash = value.indexOf('#')
   let destination = hash < 0 ? value : value.slice(0, hash)
   if (destination.includes('?')) return undefined
+  if (/^conversation:\/\//i.test(destination)) {
+    const convId = destination.slice('conversation://'.length).replace(/^\/+|\/+$/g, '')
+    if (!/^[0-9a-f]{8,64}(?:-[0-9a-f]{4,64})*$/i.test(convId)) return undefined
+    return { path: `conversation://${convId}` }
+  }
   if (/^file:\/\//i.test(destination)) {
     try {
       const url = new URL(destination)
