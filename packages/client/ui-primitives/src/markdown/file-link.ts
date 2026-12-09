@@ -22,8 +22,17 @@ export function isExplicitFilePath(value: string): boolean {
  */
 export function parseFileLink(value: string): { path: string; line?: number } | undefined {
   const hash = value.indexOf('#')
-  const destination = hash < 0 ? value : value.slice(0, hash)
+  let destination = hash < 0 ? value : value.slice(0, hash)
   if (destination.includes('?')) return undefined
+  if (/^file:\/\//i.test(destination)) {
+    try {
+      const url = new URL(destination)
+      if (url.protocol !== 'file:' || (url.hostname !== '' && url.hostname !== 'localhost') || url.search !== '') return undefined
+      destination = url.pathname.replace(/^\/(?=[a-z]:[\\/])/i, '')
+    } catch {
+      return undefined
+    }
+  }
   let path: string
   try {
     path = decodeURIComponent(destination)
@@ -36,7 +45,7 @@ export function parseFileLink(value: string): { path: string; line?: number } | 
   const suffix = hash < 0 ? /:(\d+)(?::\d+|-(\d+))?$/.exec(destination) : null
   if (suffix !== null) path = path.slice(0, -suffix[0].length)
   if (path.length === 0) return undefined
-  const match = suffix ?? (hash < 0 ? null : /^L(\d+)(?:-L(\d+))?$/.exec(value.slice(hash + 1)))
+  const match = suffix ?? (hash < 0 ? null : /^L(\d+)(?:C\d+)?(?:-L(\d+)(?:C\d+)?)?$/.exec(value.slice(hash + 1)))
   if (match === null) return { path }
   const line = Number(match[1])
   const end = match[2] === undefined ? line : Number(match[2])

@@ -166,9 +166,27 @@ describe('Markdown file links', () => {
   })
 
   it.each([
+    ['file:///root/dsh/notes.md', '/root/dsh/notes.md', undefined],
+    ['file:///root/dsh/notes.md#L69', '/root/dsh/notes.md', { line: 69 }],
+    ['file:///root/dsh/notes.md#L69-L80', '/root/dsh/notes.md', { line: 69 }],
+    ['file:///root/dsh/notes.md:24', '/root/dsh/notes.md', { line: 24 }],
+    ['file://localhost/root/dsh/notes.md#L12', '/root/dsh/notes.md', { line: 12 }],
+    ['file:///C:/Users/dev/app.ts#L10', 'C:/Users/dev/app.ts', { line: 10 }],
+  ])('opens local file:// destination %s through the file delegate', (target, expectedPath, expectedLocation) => {
+    const openFile = vi.fn()
+    const view = render(
+      <MarkdownDelegateProvider openFile={openFile}>
+        <MarkdownText text={`[local](${target})`} />
+      </MarkdownDelegateProvider>,
+    )
+    fireEvent.click(view.getByRole('button', { name: 'local' }))
+    expect(openFile).toHaveBeenCalledWith(expectedPath, expectedLocation)
+  })
+
+  it.each([
     'mailto:10086', 'https:123', 'http:123', 'https://example.com:8080',
     'index.ts:24', 'example.com:8080', 'localhost:3000', 'Makefile:12', 'tel:10086',
-    'vscode:open', 'file:///etc/passwd:24', 'custom.scheme:value:24', 'C:123',
+    'vscode:open', 'file://remote.example/etc/passwd:24', 'custom.scheme:value:24', 'C:123',
   ])(
     'preserves external destination %s with and without a file opener', (target) => {
       const openFile = vi.fn()
