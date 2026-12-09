@@ -649,7 +649,9 @@ export class SessionManager {
   handleSessionAdded(summary: SessionSummary): void {
     this.mergeSummary(summary)
     if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId)
-    this.sessions.get(summary.sessionId)?.handleBlank(this.effectiveBlank(summary))
+    const live = this.sessions.get(summary.sessionId)
+    live?.handleBlank(this.effectiveBlank(summary))
+    if (!summary.agentAvailable) live?.handleRunning(summary.running)
     if (summary.projections !== undefined) this.applyListBlock(summary.sessionId, summary.projections)
   }
 

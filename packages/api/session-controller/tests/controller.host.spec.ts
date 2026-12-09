@@ -302,4 +302,35 @@ describe('SessionController facade', () => {
     await disposal
     await expect(waiting).resolves.toMatchObject({ done: true })
   })
+
+  it('publishes externally observed running state for passive sessions without claiming live agents', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    const controller = await createSessionTestController(ctx, defaults)
+    const added = vi.fn()
+    ctx.on('api-session/added', added)
+
+    const sessionId = SessionId('passive-ext-child')
+    ctx.sessions.create(sessionId, { meta: { cwd: '/workspace', origin: 'subagent' } })
+    added.mockClear()
+
+    controller.setExternalObservedRunning(sessionId, true)
+    expect(added).toHaveBeenCalledTimes(1)
+    expect(added).toHaveBeenLastCalledWith(expect.objectContaining({
+      sessionId,
+      running: true,
+      agentAvailable: false,
+    }))
+
+    controller.setExternalObservedRunning(sessionId, false)
+    expect(added).toHaveBeenCalledTimes(2)
+    expect(added).toHaveBeenLastCalledWith(expect.objectContaining({
+      sessionId,
+      running: false,
+      agentAvailable: false,
+    }))
+    await ctx.fiber.dispose()
+  })
 })

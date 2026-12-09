@@ -82,7 +82,11 @@ export class ApiSessionList {
    * @param ctx - Host context carrying Session, query, persistence, and projection services.
    * @param workSliceMs - Resolved positive integral list-work budget in milliseconds.
    */
-  constructor(private readonly ctx: Context, private readonly workSliceMs: number) {}
+  constructor(
+    private readonly ctx: Context,
+    private readonly workSliceMs: number,
+    private readonly isExternallyRunning: (sessionId: SessionId) => boolean = () => false,
+  ) {}
 
   /**
    * Acquire projection readers before exposing dependent operations.
@@ -130,7 +134,7 @@ export class ApiSessionList {
       updatedAt: updatedAt(session.header, metadata),
       agentAvailable: this.ctx.agents.get(session.id)?.session === session,
       formatStatus: 'current',
-      running: this.ctx.agents.get(session.id)?.status === 'running',
+      running: this.ctx.agents.get(session.id)?.status === 'running' || this.isExternallyRunning(session.id),
       blank: metadata.blank,
       ...listFields(session.header),
       ...(projections === undefined ? {} : { projections }),
@@ -185,7 +189,7 @@ export class ApiSessionList {
       updatedAt: updatedAt(header, metadata),
       agentAvailable: false,
       ...(formatStatus === undefined ? {} : { formatStatus }),
-      running: false,
+      running: this.isExternallyRunning(header.id),
       // A large, metadata-less, or inaccessible cache miss remains unknown and visible.
       blank: metadata?.blank ?? false,
       ...listFields(header),

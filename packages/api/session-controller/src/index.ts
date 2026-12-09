@@ -169,6 +169,7 @@ export class SessionController extends TypertRemoteService {
   private readonly canOpenPath: () => boolean
   private readonly listWorkSliceMs: number
   private readonly promotions = new Set<Promise<void>>()
+  private readonly externalObservedRunning = new Set<SessionId>()
 
   /**
    * @param ctx - Host context containing the Session capability assembly.
@@ -201,6 +202,7 @@ export class SessionController extends TypertRemoteService {
     // Registered before history so reverse-order teardown closes every
     // follower before waiting for already-admitted promotions.
     ctx.effect(() => async () => {
+      this.externalObservedRunning.clear()
       await Promise.allSettled([...this.promotions])
     }, 'session-controller.promotions')
     // Assistant-stream observation must be live before the list read yields: an Agent's
@@ -208,7 +210,7 @@ export class SessionController extends TypertRemoteService {
     this.historyController = new HistoryController(ctx)
     this.stateController = new StateController(ctx, this.historyController)
     this.webController = new WebController(ctx, this.historyController, (observation) => { this.promote(observation) })
-    this.listState = new ApiSessionList(ctx, this.listWorkSliceMs)
+    this.listState = new ApiSessionList(ctx, this.listWorkSliceMs, id => this.externalObservedRunning.has(id))
     await this.commands.initialize()
     ctx.fiber.assertActive()
     await this.listState.initialize()
@@ -225,6 +227,7 @@ export class SessionController extends TypertRemoteService {
       ctx.emit('api-session/added', this.listState.summaryFor(session))
     })
     ctx.on('session/disposed', (session) => {
+      this.externalObservedRunning.delete(session.id)
       ctx.emit('api-session/removed', session.id)
     })
     const publishAgentAvailability = ({ agent }: { agent: Agent }): undefined => {
@@ -261,6 +264,23 @@ export class SessionController extends TypertRemoteService {
     })
     this.promotions.add(task)
     void task.finally(() => { this.promotions.delete(task) })
+  }
+
+  /**
+   * Report externally observed execution activity for a Host-owned passive Session
+   * without marking a local live Agent available.
+   * @param sessionId - passive Session owned by an external runtime observer.
+   * @param running - whether the external execution is currently active.
+   */
+  setExternalObservedRunning(sessionId: SessionId, running: boolean): void {
+    const had = this.externalObservedRunning.has(sessionId)
+    if (running === had) return
+    if (running) this.externalObservedRunning.add(sessionId)
+    else this.externalObservedRunning.delete(sessionId)
+    const live = this.ctx.sessions.get(sessionId)
+    if (live !== undefined) {
+      this.ctx.emit('api-session/added', this.listState.summaryFor(live))
+    }
   }
 
   /**
