@@ -177,8 +177,8 @@ const compareHeaders = (left: SessionHeader, right: SessionHeader): number =>
   right.createdAt - left.createdAt || String(left.id).localeCompare(String(right.id))
 
 /**
- * Durable workspace registry. Startup waits for `sessionPersistence`, builds
- * one canonical-cwd header index, and completes the one-time history
+ * Durable workspace registry. Startup waits for `sessionPersistence`, indexes
+ * persisted workspace membership by id, and completes the one-time history
  * bootstrap before the service becomes active. The persistence dependency is
  * mandatory so an unavailable peer can never be mistaken for an empty
  * history and commit the initialized marker.
@@ -226,7 +226,7 @@ export class WorkspaceRegistry extends Service {
       await this.replaceHeaderIndex(headers)
       await this.bootstrap(headers)
     } else if (this.table.size > 0) {
-      await this.replaceHeaderIndex(await this.listStoredHeaders())
+      await this.indexPersistedMembershipHeaders()
     }
 
     await this.indexLiveSessions()
@@ -488,16 +488,16 @@ export class WorkspaceRegistry extends Service {
   }
 
   /**
-   * Whether a session is live, header-indexed, or present in a fresh
-   * persistence listing. Only a definite miss returns false — a failing
-   * `sessionPersistence.list()` propagates so storage faults never
-   * masquerade as an unknown session.
+   * Whether a session is live or present in persistence. Only a definite miss
+   * returns false — a failing `sessionPersistence.stat()` propagates so
+   * storage faults never masquerade as an unknown session.
    */
   private async sessionKnown(id: SessionId): Promise<boolean> {
     if (this.ctx.get('sessions')?.get(id) !== undefined) return true
-    if (this.headers.has(id)) return true
-    await this.indexHeaders(await this.listStoredHeaders())
-    return this.headers.has(id)
+    const snapshot = await this.ctx.sessionPersistence.stat(id)
+    if (snapshot === undefined) return false
+    await this.indexHeader(snapshot.header)
+    return true
   }
 
   /** Request every provider's stop; a failing provider is logged, never a reason to keep the session visible. */
@@ -826,6 +826,21 @@ export class WorkspaceRegistry extends Service {
     for (const header of headers) await this.indexHeader(header)
   }
 
+  /** Index the headers needed by persisted workspace accounts without listing unrelated Sessions. */
+  private async indexPersistedMembershipHeaders(): Promise<void> {
+    const sessionIds = new Set<SessionId>()
+    for (const [, record] of this.requireTable().entries()) {
+      for (const sessionId of record.sessionIds) sessionIds.add(sessionId)
+    }
+    const ids = [...sessionIds]
+    for (let offset = 0; offset < ids.length; offset += 4) {
+      await Promise.all(ids.slice(offset, offset + 4).map(async (id) => {
+        const snapshot = await this.ctx.sessionPersistence.stat(id)
+        if (snapshot !== undefined) await this.indexHeader(snapshot.header)
+      }))
+    }
+  }
+
   private async indexHeader(header: SessionHeader): Promise<void> {
     this.headers.set(header.id, header)
     this.sessionPaths.delete(header.id)
@@ -889,13 +904,12 @@ export class WorkspaceRegistry extends Service {
     const cached = this.headers.get(id)
     if (cached !== undefined) return cached
 
-    const headers = await this.listStoredHeaders()
-    await this.indexHeaders(headers)
-    const header = this.headers.get(id)
-    if (header === undefined) {
+    const snapshot = await this.ctx.sessionPersistence.stat(id)
+    if (snapshot === undefined) {
       throw new Error(`cannot validate session '${id}': session persistence holds no such session`)
     }
-    return header
+    await this.indexHeader(snapshot.header)
+    return snapshot.header
   }
 
   private requireTable(): KvTable<WorkspaceId, WorkspaceRecord> {

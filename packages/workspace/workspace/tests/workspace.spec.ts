@@ -39,6 +39,7 @@ interface HarnessOptions {
   liveSessions?: SessionHeader[]
   sessionStore?: boolean
   backend?: StorageBackend
+  stat?: (id: SessionId) => Promise<SessionPersistenceSnapshot | undefined>
 }
 
 /** Boot the real storage/domain/registry composition over controllable header-only peers. */
@@ -55,7 +56,10 @@ async function harness(options: HarnessOptions = {}) {
   const list = vi.fn(async (): Promise<SessionPersistenceSnapshot[]> =>
     listed.map(header => ({ header, revision: SessionPersistenceRevision(`rev-${header.id}`) })))
   const open = vi.fn(() => { throw new Error('event bodies must not be opened') })
-  const stat = vi.fn(() => { throw new Error('per-session stat must not be needed') })
+  const stat = vi.fn(options.stat ?? (async (id: SessionId) => {
+    const header = listed.find(candidate => candidate.id === id)
+    return header === undefined ? undefined : { header, revision: SessionPersistenceRevision(`rev-${header.id}`) }
+  }))
   ctx.provide('sessionPersistence', { list, open, stat } as never)
 
   if (options.sessionStore === true) {
@@ -269,6 +273,57 @@ describe('WorkspaceRegistry lifecycle and bootstrap', () => {
     expect(second.list).not.toHaveBeenCalled()
     expect(second.registry.list()).toEqual([])
     expect(storedState(pool)).toEqual({ initialized: true, workspaceIds: [], archivedSessionIds: [], pinnedSessionIds: [] })
+  })
+
+  it('loads only persisted workspace membership headers during initialized startup', async () => {
+    const dir = await makeDir('lazy-header-index')
+    const id = WorkspaceId('00000000-0000-4000-8000-000000000009')
+    const pool = storedPool(
+      [[id, record(dir, ['persisted'])]],
+      { initialized: true, workspaceIds: [id] },
+    )
+    const result = await harness({
+      pool,
+      sessions: [header('persisted', dir)],
+    })
+    onTestFinished(() => result.fiber.dispose())
+
+    expect(result.registry.list()[0]!.sessionIds).toEqual(['persisted'])
+    expect(result.stat).toHaveBeenCalledWith(SessionId('persisted'))
+    expect(result.list).not.toHaveBeenCalled()
+    expect(result.open).not.toHaveBeenCalled()
+  })
+
+  it('limits concurrent persisted membership stats to four', async () => {
+    const dir = await makeDir('bounded-header-index')
+    const ids = Array.from({ length: 9 }, (_, index) => `persisted-${index}`)
+    const sessions = ids.map(id => header(id, dir))
+    const id = WorkspaceId('00000000-0000-4000-8000-00000000000a')
+    const pool = storedPool(
+      [[id, record(dir, ids)]],
+      { initialized: true, workspaceIds: [id] },
+    )
+    let active = 0
+    let maximum = 0
+    const result = await harness({
+      pool,
+      sessions,
+      stat: async (sessionId) => {
+        active += 1
+        maximum = Math.max(maximum, active)
+        await new Promise(resolve => setTimeout(resolve, 0))
+        active -= 1
+        const sessionHeader = sessions.find(candidate => candidate.id === sessionId)
+        return sessionHeader === undefined
+          ? undefined
+          : { header: sessionHeader, revision: SessionPersistenceRevision(`rev-${sessionHeader.id}`) }
+      },
+    })
+    onTestFinished(() => result.fiber.dispose())
+
+    expect(maximum).toBe(4)
+    expect(result.registry.get(id)!.sessionIds).toEqual(ids)
+    expect(result.list).not.toHaveBeenCalled()
   })
 
   it('reuses partial records after a bootstrap record write fails', async () => {
@@ -846,7 +901,7 @@ describe('header-validated membership projection', () => {
     expect(storedRecord(pool, id).sessionIds).toEqual([])
   })
 
-  it('clears the missing-path exemption when a later header index resolves elsewhere or becomes invalid', async () => {
+  it('refreshes a candidate only when that session is queried from persistence', async () => {
     const dir = await makeDir('reindexed-missing')
     const elsewhere = await makeDir('reindexed-elsewhere')
     const id = WorkspaceId('reindexed-workspace')
@@ -857,13 +912,15 @@ describe('header-validated membership projection', () => {
     const workspace = result.registry.get(id)!
     expect(workspace.sessionIds).toEqual(['kept'])
     result.setSessions([header('kept', elsewhere), header('trigger-one', elsewhere)])
-    await result.registry.pinSession(SessionId('trigger-one'))
+    await result.registry.pinSession(SessionId('kept'))
     expect(workspace.sessionIds).toEqual([])
     result.setSessions([header('kept', dir), header('trigger-two', elsewhere)])
-    await result.registry.pinSession(SessionId('trigger-two'))
+    await result.registry.unpinSession(SessionId('kept'))
+    await result.registry.pinSession(SessionId('kept'))
     expect(workspace.sessionIds).toEqual(['kept'])
     result.setSessions([header('kept'), header('trigger-three', elsewhere)])
-    await result.registry.pinSession(SessionId('trigger-three'))
+    await result.registry.unpinSession(SessionId('kept'))
+    await result.registry.pinSession(SessionId('kept'))
     expect(workspace.sessionIds).toEqual([])
     await workspace.setTitle('Pruned')
     expect(storedRecord(pool, id).sessionIds).toEqual([])
@@ -929,7 +986,7 @@ describe('header-validated membership projection', () => {
     const workspace = result.registry.list()[0]!
     expect(workspace.sessionIds).toEqual(['good'])
     expect(result.registry.list()[0]!.sessionIds).toEqual(['good'])
-    expect(result.list).toHaveBeenCalledTimes(1)
+    expect(result.list).not.toHaveBeenCalled()
     expect(storedRecord(pool, id).sessionIds).toEqual(['good', 'mismatch', 'missing'])
 
     await workspace.setTitle('pruned')
@@ -1093,9 +1150,9 @@ describe('registry-global session archive', () => {
     expect(storedState(result.pool).archivedSessionIds).toEqual(['stray', 'live-only'])
   })
 
-  it('propagates a persistence-listing failure instead of reporting an unknown session', async () => {
+  it('propagates a persistence-stat failure instead of reporting an unknown session', async () => {
     const result = await harness({ sessions: [] })
-    result.list.mockRejectedValueOnce(new Error('persistence backend down'))
+    result.stat.mockRejectedValueOnce(new Error('persistence backend down'))
     // The storage fault is the error — never WorkspaceUnknownSessionError,
     // which the API layer would misreport as session-not-found.
     await expect(result.registry.archiveSession(SessionId('unlisted')))
@@ -1304,9 +1361,9 @@ describe('registry-global session pin', () => {
     expect(storedState(result.pool).pinnedSessionIds).toEqual([])
   })
 
-  it('propagates a persistence-listing failure instead of reporting an unknown session', async () => {
+  it('propagates a persistence-stat failure instead of reporting an unknown session', async () => {
     const result = await harness({ sessions: [] })
-    result.list.mockRejectedValueOnce(new Error('persistence backend down'))
+    result.stat.mockRejectedValueOnce(new Error('persistence backend down'))
     // The storage fault is the error — never WorkspaceUnknownSessionError,
     // which the API layer would misreport as session-not-found.
     await expect(result.registry.pinSession(SessionId('unlisted')))
