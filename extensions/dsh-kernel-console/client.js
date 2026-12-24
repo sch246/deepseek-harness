@@ -52,6 +52,146 @@ window.__ModuleLoader__.load({
         .replace(/^@bananiceee\//, 'bananiceee/')
     }
 
+    function fileUrlToPath(raw) {
+      if (!raw || typeof raw !== 'string') return ''
+      if (raw.startsWith('file://')) {
+        try {
+          return decodeURIComponent(raw.slice('file://'.length))
+        } catch {
+          return raw.slice('file://'.length)
+        }
+      }
+      return raw
+    }
+
+    function cleanPendingFallbackLabel(rawTarget) {
+      const s = String(rawTarget || '').trim()
+      if (!s) return 'unknown'
+      const stripped = s.replace(/^(\.\.\/)+/, '').replace(/^\/+/, '')
+      const parts = stripped.split('/').filter(Boolean)
+      if (parts.length <= 3) return stripped || s
+      return parts.slice(-3).join('/')
+    }
+
+    function resolvePendingChangesToNodes(pendingChanges, graphNodes) {
+      const list = Array.isArray(pendingChanges) ? pendingChanges : []
+      const nodes = Array.isArray(graphNodes) ? graphNodes : []
+
+      const dirIndex = []
+      for (const n of nodes) {
+        const rawDirs = [n.dir, n.sourceDir].filter((d) => typeof d === 'string' && d.startsWith('/'))
+        const seen = new Set()
+        for (const d of rawDirs) {
+          const clean = d.replace(/\/+$/, '')
+          if (!clean || seen.has(clean)) continue
+          seen.add(clean)
+          dirIndex.push({ dir: clean, prefix: clean + '/', node: n })
+        }
+      }
+      dirIndex.sort((a, b) => b.dir.length - a.dir.length)
+
+      const matchFileToNode = (absPath) => {
+        if (!absPath) return null
+        const isClientFile =
+          /(^|\/)client(\.[cm]?[jt]sx?|\/)/.test(absPath) ||
+          /\/src\/client\//.test(absPath)
+        const desiredScope = isClientFile ? 'browser' : 'host'
+        let fallback = null
+        for (const item of dirIndex) {
+          if (absPath === item.dir || absPath.startsWith(item.prefix)) {
+            const relFile = absPath.startsWith(item.prefix) ? absPath.slice(item.prefix.length) : ''
+            if (item.node.scope === desiredScope) {
+              return { node: item.node, relFile }
+            }
+            if (!fallback) {
+              fallback = { node: item.node, relFile }
+            }
+          }
+        }
+        return fallback
+      }
+
+      const matchTargetStringToNode = (target) => {
+        const t = String(target || '').trim()
+        if (!t) return null
+        const stripped = t.replace(/^(\.\.\/)+/, '')
+        for (const n of nodes) {
+          if (n.id === t || n.packageName === t) return { node: n, relFile: '' }
+          if (Array.isArray(n.entries) && n.entries.some((e) => e.id === t || e.specifier === t)) {
+            return { node: n, relFile: '' }
+          }
+        }
+        if (stripped.includes('/')) {
+          for (const item of dirIndex) {
+            const dirTail = item.dir.replace(/^\/+/, '')
+            if (stripped === dirTail || stripped.startsWith(dirTail + '/')) {
+              return {
+                node: item.node,
+                relFile: stripped.slice(dirTail.length + 1),
+              }
+            }
+          }
+        }
+        return null
+      }
+
+      const entries = []
+      const nodeIdSet = new Set()
+      const byNodeId = new Map()
+
+      for (const chg of list) {
+        const rawFiles = Array.isArray(chg.files) ? chg.files : []
+        let matchedNode = null
+        const relFiles = []
+
+        for (const f of rawFiles) {
+          const abs = fileUrlToPath(f)
+          const hit = matchFileToNode(abs)
+          if (hit) {
+            if (!matchedNode) matchedNode = hit.node
+            if (hit.relFile && !relFiles.includes(hit.relFile)) relFiles.push(hit.relFile)
+          } else if (abs) {
+            const cleaned = cleanPendingFallbackLabel(abs)
+            if (!relFiles.includes(cleaned)) relFiles.push(cleaned)
+          }
+        }
+
+        if (!matchedNode) {
+          const hit = matchTargetStringToNode(chg.target)
+          if (hit) {
+            matchedNode = hit.node
+            if (hit.relFile && !relFiles.includes(hit.relFile)) relFiles.push(hit.relFile)
+          }
+        }
+
+        const nodeId = matchedNode?.id || null
+        const label = matchedNode
+          ? shortPkgName(matchedNode.packageName)
+          : cleanPendingFallbackLabel(chg.target)
+        const entry = {
+          change: chg,
+          node: matchedNode,
+          nodeId,
+          label,
+          relFiles,
+          matched: Boolean(matchedNode),
+        }
+        entries.push(entry)
+        if (nodeId) {
+          nodeIdSet.add(nodeId)
+          const arr = byNodeId.get(nodeId) || []
+          arr.push(entry)
+          byNodeId.set(nodeId, arr)
+        }
+      }
+
+      return {
+        entries,
+        nodeIds: [...nodeIdSet],
+        byNodeId,
+      }
+    }
+
     function shortNodeId(nodeId) {
       if (!nodeId) return ''
       const idx = String(nodeId).indexOf(':')
@@ -983,7 +1123,7 @@ window.__ModuleLoader__.load({
   position: absolute;
   top: 36px;
   right: 0;
-  width: 316px;
+  width: 372px;
   padding: 12px 14px;
   border-radius: 9px;
   background: var(--kc-elevated);
@@ -993,6 +1133,142 @@ window.__ModuleLoader__.load({
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.kc-apply-pop-targets {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 132px;
+  overflow-y: auto;
+}
+
+.kc-apply-pop-target {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--kc-blue) 7%, transparent);
+  border: 1px solid color-mix(in srgb, var(--kc-blue) 22%, transparent);
+  font-size: 11.5px;
+  cursor: pointer;
+  text-align: left;
+  color: var(--kc-text);
+}
+
+.kc-apply-pop-target:hover {
+  background: color-mix(in srgb, var(--kc-blue) 13%, transparent);
+}
+
+.kc-apply-pop-target-pkg {
+  font-family: var(--kc-font-mono);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kc-apply-pop-target-file {
+  font-family: var(--kc-font-mono);
+  font-size: 10.5px;
+  color: var(--kc-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 155px;
+}
+
+.kc-apply-pop-blast {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.kc-blast-stat {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 5px 4px;
+  border-radius: 6px;
+  background: var(--kc-surface-2, rgba(127, 127, 127, 0.06));
+  border: 1px solid var(--kc-border);
+}
+
+.kc-blast-stat-val {
+  font-family: var(--kc-font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.kc-blast-stat-lbl {
+  font-size: 10px;
+  color: var(--kc-text-3);
+  margin-top: 2px;
+}
+
+.kc-blast-stat.tone-blue .kc-blast-stat-val { color: var(--kc-blue); }
+.kc-blast-stat.tone-orange .kc-blast-stat-val { color: var(--kc-orange); }
+.kc-blast-stat.tone-green .kc-blast-stat-val { color: var(--kc-green); }
+.kc-blast-stat.tone-red {
+  border-color: color-mix(in srgb, var(--kc-red) 45%, transparent);
+  background: color-mix(in srgb, var(--kc-red) 8%, transparent);
+}
+.kc-blast-stat.tone-red .kc-blast-stat-val { color: var(--kc-red); }
+.kc-blast-stat.tone-muted .kc-blast-stat-val { color: var(--kc-text-3); }
+
+.kc-apply-pop-cascade {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 76px;
+  overflow-y: auto;
+}
+
+.kc-apply-pop-cascade-chip {
+  font-family: var(--kc-font-mono);
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--kc-border);
+  background: var(--kc-surface-2, rgba(127, 127, 127, 0.06));
+  color: var(--kc-text-2);
+}
+
+.kc-apply-pop-cascade-chip.is-danger {
+  color: var(--kc-red);
+  border-color: color-mix(in srgb, var(--kc-red) 40%, transparent);
+  background: color-mix(in srgb, var(--kc-red) 8%, transparent);
+}
+
+.kc-apply-pop-cascade-chip.is-cascade {
+  color: var(--kc-orange);
+  border-color: color-mix(in srgb, var(--kc-orange) 40%, transparent);
+  background: color-mix(in srgb, var(--kc-orange) 8%, transparent);
+}
+
+.kc-apply-pop-cascade-chip.is-protected {
+  color: var(--kc-green);
+  border-color: color-mix(in srgb, var(--kc-green) 40%, transparent);
+  background: color-mix(in srgb, var(--kc-green) 8%, transparent);
+}
+
+.kc-row.is-pending-change {
+  box-shadow: inset 2.5px 0 0 var(--kc-amber);
+  background: color-mix(in srgb, var(--kc-amber) 9%, transparent);
+}
+
+.kc-mark-pending {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 4px;
+  color: var(--kc-amber);
+  background: color-mix(in srgb, var(--kc-amber) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--kc-amber) 40%, transparent);
+  letter-spacing: 0.01em;
 }
 
 .kc-apply-pop-title {
@@ -2850,6 +3126,9 @@ window.__ModuleLoader__.load({
                       pendingChanges.map((chg) => {
                         const key = chg.id || chg.target
                         const checked = checkedPendingIds.includes(key)
+                        const resolved = resolvePendingChangesToNodes([chg], graph?.nodes || []).entries[0]
+                        const displayName = resolved?.label || cleanPendingFallbackLabel(chg.target)
+                        const relHint = resolved?.relFiles?.length ? ` (${resolved.relFiles[0]})` : ''
                         return h(
                           'label',
                           { key, className: 'kc-bs-pending-item' },
@@ -2861,7 +3140,11 @@ window.__ModuleLoader__.load({
                               checked,
                               onChange: () => togglePendingId(key),
                             }),
-                            h('span', { className: 'kc-bs-pending-target', title: chg.target }, shortPkgName(chg.target)),
+                            h(
+                              'span',
+                              { className: 'kc-bs-pending-target', title: `${chg.target}${relHint}` },
+                              `${displayName}${relHint}`,
+                            ),
                           ),
                           h(
                             'span',
@@ -3117,6 +3400,35 @@ window.__ModuleLoader__.load({
       )
       const pendingPlan = session?.pendingPlan || null
 
+      // Resolve real HMR pending file paths back to topology graph nodes
+      const pendingResolution = useMemo(
+        () => resolvePendingChangesToNodes(pendingChanges, graph?.nodes || []),
+        [pendingChanges, graph],
+      )
+      const pendingSignature = useMemo(
+        () => pendingResolution.nodeIds.join('|'),
+        [pendingResolution.nodeIds],
+      )
+      const autoProjectedPendingSigRef = useRef('')
+
+      // Automatically project real pending HMR changes onto the canvas when they appear
+      // (so the user immediately sees the blast radius without hunting through 246 modules)
+      useEffect(() => {
+        if (!graph || !pendingSignature) {
+          if (!pendingSignature) autoProjectedPendingSigRef.current = ''
+          return
+        }
+        if (autoProjectedPendingSigRef.current === pendingSignature) return
+        autoProjectedPendingSigRef.current = pendingSignature
+        const ids = pendingResolution.nodeIds
+        const hasHost = ids.some((id) => id.startsWith('host:'))
+        const hasBrowser = ids.some((id) => id.startsWith('browser:'))
+        if (hasHost && hasBrowser) setScope('all')
+        else if (hasBrowser && !hasHost) setScope('browser')
+        else if (hasHost && !hasBrowser && scope === 'browser') setScope('host')
+        setSelectedIds((prev) => (prev.length === 0 ? ids : prev))
+      }, [graph, pendingSignature, pendingResolution.nodeIds, scope])
+
       // Precompute real topological layers & exact blast radii for both Host and Browser
       const scopeModels = useMemo(() => {
         if (!graph) return { host: null, browser: null }
@@ -3308,11 +3620,34 @@ window.__ModuleLoader__.load({
           let colIdx = 0
 
           for (const rawCol of model.columns) {
-            const items =
+            const focusSet =
               focusImpactedOnly && previewMaps.impactedIds.size > 0
-                ? rawCol.items.filter((n) => previewMaps.impactedIds.has(n.id))
-                : rawCol.items
-            if (items.length === 0) continue
+                ? previewMaps.impactedIds
+                : focusImpactedOnly && activeSelectedIds.length > 0
+                  ? new Set(activeSelectedIds)
+                  : null
+            const baseItems = focusSet
+              ? rawCol.items.filter((n) => focusSet.has(n.id))
+              : rawCol.items
+            if (baseItems.length === 0) continue
+
+            // Float pending-change and actively selected/impacted nodes to the top of scrollable columns
+            // so pending hot-reloads are never buried off-screen at the bottom of a 98-row column.
+            const items =
+              pendingResolution.byNodeId.size > 0 || activeSelectedIds.length > 0
+                ? [...baseItems].sort((a, b) => {
+                    const rank = (node) => {
+                      if (pendingResolution.byNodeId.has(node.id)) return 0
+                      if (activeSelectedIds.includes(node.id)) return 1
+                      const role = previewMaps.roleById.get(node.id)
+                      if (role === 'shell-reboot') return 2
+                      if (role === 'cascade-restart' || role === 'client-reload') return 3
+                      if (role === 'cutover-protected' || role === 'soft-rebound') return 4
+                      return 5
+                    }
+                    return rank(a) - rank(b)
+                  })
+                : baseItems
 
             const isExpanded = Boolean(expandedCols[rawCol.key]) || focusImpactedOnly
             const visibleCount = isExpanded ? items.length : Math.min(items.length, MAX_COL_ROWS)
@@ -3463,7 +3798,7 @@ window.__ModuleLoader__.load({
           svgEdges,
           bounds: { minX: 16, minY: 6, maxX, maxY },
         }
-      }, [scope, scopeModels, focusImpactedOnly, previewMaps, expandedCols, colScrollTops, hoverTrace, preview, activeSelectedIds])
+      }, [scope, scopeModels, focusImpactedOnly, previewMaps, pendingResolution, expandedCols, colScrollTops, hoverTrace, preview, activeSelectedIds])
 
       // Fit world cleanly into canvas viewport
       const fitToView = useCallback(
@@ -3744,21 +4079,48 @@ window.__ModuleLoader__.load({
         (preview?.counts?.blockerPenetrationsInClosure || 0) > 0 ||
         (graph?.stats?.multiProviderServiceCount || 0) > 0
 
+      // Project pending HMR changes onto the spatial canvas to visualize exact blast radius
+      const projectPendingBlastRadius = useCallback(
+        (enableFocus = false) => {
+          const ids = pendingResolution.nodeIds
+          if (!ids.length) return
+          const hasHost = ids.some((id) => id.startsWith('host:'))
+          const hasBrowser = ids.some((id) => id.startsWith('browser:'))
+          if (hasHost && hasBrowser) setScope('all')
+          else if (hasBrowser && !hasHost) setScope('browser')
+          else if (hasHost && !hasBrowser && scope === 'browser') setScope('host')
+          setHoveredNode(null)
+          setDetailNodeId(null)
+          setSelectedIds((prev) =>
+            prev.length === ids.length && ids.every((id, i) => prev[i] === id) ? prev : ids,
+          )
+          if (enableFocus) setFocusImpactedOnly(true)
+        },
+        [pendingResolution.nodeIds, scope],
+      )
+
       // Consequence sentence for pending change confirm popover
       const confirmSentence = useMemo(() => {
         if (!pendingChanges.length) return ''
-        const targets = pendingChanges.map((c) => shortPkgName(c.target)).join('、')
-        if (pendingShellDanger) {
-          return `待生效变更（${targets}）触及壳层边界，将写入续话检查点并触发壳层重启 (233)。`
+        const previewCounts = preview?.counts || null
+        const shellN = (preview?.shellRebootTriggers || pendingPlan?.shellRebootTriggers || []).length
+        if (pendingShellDanger || shellN > 0) {
+          return `触及壳层边界（${shellN} 项 233），确认后将写入续话检查点并触发壳层重启 / 无断连切代。`
         }
-        if (pendingIsSlotCutover) {
+        if (pendingIsSlotCutover || (previewCounts && previewCounts.cutoverProtected > 0)) {
           const slots = (pendingPlan?.cutoverSlots || []).map((s) => s.service).join(' / ')
-          const kept = (pendingPlan?.protectedConsumers || []).length
-          return `待生效变更（${targets}）将走 Activation Slot（${slots || 'slot'}）原子热切，${kept} 个消费者零重启保活。`
+          const kept = previewCounts?.cutoverProtected ?? (pendingPlan?.protectedConsumers || []).length
+          return `走 Activation Slot（${slots || 'slot'}）原子热切，${kept} 个下游消费方零重启保活。`
         }
-        const restarts = (pendingPlan?.restartedEntries || []).length || pendingChanges.length
-        return `待生效变更（${targets}）将在进程内重载 ${restarts} 个受影响模块。`
-      }, [pendingChanges, pendingPlan, pendingShellDanger, pendingIsSlotCutover])
+        const restarts =
+          previewCounts?.restartClosureTotal ??
+          ((pendingPlan?.restartedEntries || []).length || pendingChanges.length)
+        const soft = previewCounts?.softRebound || 0
+        if (restarts <= pendingChanges.length && soft === 0) {
+          return `安全末端变更：仅进程内重载这 ${restarts} 个模块，零下游级联、零壳层重启。`
+        }
+        return `将在进程内重载 ${restarts} 个受影响模块${soft > 0 ? `（另有 ${soft} 处软依赖重挂）` : ''}，爆破链路已在左侧画布标出。`
+      }, [pendingChanges, pendingPlan, pendingShellDanger, pendingIsSlotCutover, preview])
 
       // Render a uniform 28px module row inside a topological column
       const renderModuleRow = useCallback(
@@ -3766,6 +4128,7 @@ window.__ModuleLoader__.load({
           const m = model.metricsById.get(node.id)
           if (!m) return null
           const isSelected = activeSelectedIds.includes(node.id)
+          const isPendingNode = pendingResolution.byNodeId.has(node.id)
           const isDetail = detailNodeId === node.id
           const overlapCount = overlapCountById.get(node.id) || 0
           const isSearchMatch = searchMatchSet && searchMatchSet.has(node.id)
@@ -3884,6 +4247,7 @@ window.__ModuleLoader__.load({
               className: [
                 'kc-row',
                 stateCls,
+                isPendingNode && !stateCls ? 'is-pending-change' : '',
                 isDimmed ? 'is-dimmed' : '',
                 isSearchMatch ? 'is-search-match' : '',
                 isDetail ? 'is-detail-open' : '',
@@ -3927,6 +4291,17 @@ window.__ModuleLoader__.load({
             h(
               'span',
               { className: 'kc-row-marks' },
+              isPendingNode &&
+                h(
+                  'span',
+                  {
+                    className: 'kc-mark-pending',
+                    title: (pendingResolution.byNodeId.get(node.id) || [])
+                      .flatMap((e) => e.relFiles)
+                      .join('\n') || '待生效热更新',
+                  },
+                  '待生效',
+                ),
               overlapCount >= 2 &&
                 !hoverTrace &&
                 h('span', { className: 'kc-mark-overlap', title: `被 ${overlapCount} 个已选源头共同波及` }, `×${overlapCount}`),
@@ -3958,7 +4333,7 @@ window.__ModuleLoader__.load({
             ),
           )
         },
-        [activeSelectedIds, detailNodeId, overlapCountById, searchMatchSet, hoverTrace, preview, previewMaps, toggleSelectNode],
+        [activeSelectedIds, pendingResolution, detailNodeId, overlapCountById, searchMatchSet, hoverTrace, preview, previewMaps, toggleSelectNode],
       )
 
       // Hovered floating summary data
@@ -4185,7 +4560,11 @@ window.__ModuleLoader__.load({
                   onClick: (e) => {
                     e.stopPropagation()
                     setApplyReceipt(null)
-                    setApplyPopOpen((prev) => !prev)
+                    setApplyPopOpen((prev) => {
+                      const next = !prev
+                      if (next) projectPendingBlastRadius(true)
+                      return next
+                    })
                   },
                 },
                 pendingShellDanger
@@ -4198,50 +4577,158 @@ window.__ModuleLoader__.load({
             Boolean(session?.applyEnabled) &&
               pendingChanges.length > 0 &&
               applyPopOpen &&
-              h(
-                'div',
-                { className: 'kc-apply-pop', onClick: (e) => e.stopPropagation() },
-                h(
+              (() => {
+                const c = preview?.counts || null
+                const changedN = pendingResolution.nodeIds.length || pendingChanges.length
+                const reloadN = c ? c.restartClosureTotal : (pendingPlan?.restartedEntries || []).length || changedN
+                const keptN = c ? c.cutoverProtected : (pendingPlan?.protectedConsumers || []).length
+                const shellN = (preview?.shellRebootTriggers || pendingPlan?.shellRebootTriggers || []).length
+                const softN = c ? c.softRebound : 0
+                const extraImpacted = (preview?.affectedNodes || [])
+                  .filter((rec) => !pendingResolution.byNodeId.has(rec.id))
+                  .map((rec) => ({
+                    id: rec.id,
+                    label: shortNodeId(rec.id),
+                    role: getVisualRole(rec),
+                  }))
+                return h(
                   'div',
-                  { className: 'kc-apply-pop-title' },
-                  pendingShellDanger
-                    ? '确认触发壳层重启 (233)？'
-                    : pendingIsSlotCutover
-                      ? '确认执行 Activation Slot 原子热切？'
-                      : '确认应用待生效变更？',
-                ),
-                h('div', { className: 'kc-apply-pop-desc' }, confirmSentence),
-                applyReceipt &&
+                  { className: 'kc-apply-pop', onClick: (e) => e.stopPropagation() },
                   h(
                     'div',
-                    { className: `kc-apply-pop-receipt ${applyReceipt.ok ? '' : 'is-err'}` },
-                    applyReceipt.text,
+                    { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 } },
+                    h(
+                      'div',
+                      { className: 'kc-apply-pop-title' },
+                      pendingShellDanger || shellN > 0
+                        ? '确认触发壳层重启 (233)？'
+                        : pendingIsSlotCutover || keptN > 0
+                          ? '确认执行 Activation Slot 原子热切？'
+                          : '确认应用待生效变更？',
+                    ),
+                    pendingResolution.nodeIds.length > 0 &&
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'kc-link-btn',
+                          onClick: () => setFocusImpactedOnly((prev) => !prev),
+                          title: '在左侧画布切换仅看爆破子图 / 全景对照',
+                        },
+                        focusImpactedOnly ? '切回全景' : '仅看爆破图',
+                      ),
                   ),
-                h(
-                  'div',
-                  { className: 'kc-apply-pop-actions' },
                   h(
-                    'button',
-                    { type: 'button', className: 'kc-action-btn', onClick: () => setApplyPopOpen(false) },
-                    applyReceipt ? '关闭' : '取消',
+                    'div',
+                    { className: 'kc-apply-pop-blast' },
+                    h(
+                      'div',
+                      { className: 'kc-blast-stat tone-blue' },
+                      h('span', { className: 'kc-blast-stat-val' }, String(changedN)),
+                      h('span', { className: 'kc-blast-stat-lbl' }, '变更源'),
+                    ),
+                    h(
+                      'div',
+                      { className: `kc-blast-stat ${reloadN > changedN ? 'tone-orange' : 'tone-green'}` },
+                      h('span', { className: 'kc-blast-stat-val' }, String(reloadN)),
+                      h('span', { className: 'kc-blast-stat-lbl' }, '重载模块'),
+                    ),
+                    h(
+                      'div',
+                      { className: `kc-blast-stat ${keptN > 0 ? 'tone-green' : 'tone-muted'}` },
+                      h('span', { className: 'kc-blast-stat-val' }, String(keptN)),
+                      h('span', { className: 'kc-blast-stat-lbl' }, softN > 0 ? `保活/软${softN}` : '槽位保活'),
+                    ),
+                    h(
+                      'div',
+                      { className: `kc-blast-stat ${shellN > 0 ? 'tone-red' : 'tone-muted'}` },
+                      h('span', { className: 'kc-blast-stat-val' }, String(shellN)),
+                      h('span', { className: 'kc-blast-stat-lbl' }, '壳层 233'),
+                    ),
                   ),
-                  !applyReceipt &&
+                  h(
+                    'div',
+                    { className: 'kc-apply-pop-targets' },
+                    pendingResolution.entries.map((entry, idx) =>
+                      h(
+                        'button',
+                        {
+                          key: entry.change.id || idx,
+                          type: 'button',
+                          className: 'kc-apply-pop-target',
+                          title: entry.nodeId ? `点击查看 ${entry.nodeId} 详情` : entry.change.target,
+                          onClick: () => {
+                            if (entry.nodeId) {
+                              setDetailNodeId(entry.nodeId)
+                              revealNode(entry.nodeId)
+                            }
+                          },
+                        },
+                        h('span', { className: 'kc-apply-pop-target-pkg' }, entry.label),
+                        entry.relFiles.length > 0 &&
+                          h('span', { className: 'kc-apply-pop-target-file' }, entry.relFiles.join(', ')),
+                      ),
+                    ),
+                  ),
+                  extraImpacted.length > 0 &&
+                    h(
+                      'div',
+                      { className: 'kc-apply-pop-cascade' },
+                      extraImpacted.slice(0, 14).map((item) =>
+                        h(
+                          'span',
+                          {
+                            key: item.id,
+                            className: `kc-apply-pop-cascade-chip ${
+                              item.role === 'shell-reboot'
+                                ? 'is-danger'
+                                : item.role === 'cutover-protected'
+                                  ? 'is-protected'
+                                  : item.role === 'cascade-restart'
+                                    ? 'is-cascade'
+                                    : ''
+                            }`,
+                            title: `${item.id} · ${ROLE_ZH[item.role] || item.role}`,
+                          },
+                          item.label,
+                        ),
+                      ),
+                      extraImpacted.length > 14 &&
+                        h('span', { className: 'kc-apply-pop-cascade-chip' }, `+${extraImpacted.length - 14} 项`),
+                    ),
+                  h('div', { className: 'kc-apply-pop-desc' }, confirmSentence),
+                  applyReceipt &&
+                    h(
+                      'div',
+                      { className: `kc-apply-pop-receipt ${applyReceipt.ok ? '' : 'is-err'}` },
+                      applyReceipt.text,
+                    ),
+                  h(
+                    'div',
+                    { className: 'kc-apply-pop-actions' },
                     h(
                       'button',
-                      {
-                        type: 'button',
-                        className: `kc-apply-btn ${pendingShellDanger ? 'is-danger' : pendingIsSlotCutover ? 'is-slot' : ''}`,
-                        disabled: applyBusy,
-                        onClick: () => submitApply(null),
-                      },
-                      applyBusy
-                        ? '执行中...'
-                        : pendingShellDanger
-                          ? '确认重启 233'
-                          : '确认应用',
+                      { type: 'button', className: 'kc-action-btn', onClick: () => setApplyPopOpen(false) },
+                      applyReceipt ? '关闭' : '取消',
                     ),
-                ),
-              ),
+                    !applyReceipt &&
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: `kc-apply-btn ${pendingShellDanger || shellN > 0 ? 'is-danger' : pendingIsSlotCutover || keptN > 0 ? 'is-slot' : ''}`,
+                          disabled: applyBusy,
+                          onClick: () => submitApply(null),
+                        },
+                        applyBusy
+                          ? '执行中...'
+                          : pendingShellDanger || shellN > 0
+                            ? '确认重启 233'
+                            : '确认应用',
+                      ),
+                  ),
+                )
+              })(),
           ),
         ),
 
