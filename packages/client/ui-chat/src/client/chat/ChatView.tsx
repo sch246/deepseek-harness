@@ -1,7 +1,7 @@
 // An enclosing `[data-conversation-scroll]` owns scrolling when present;
 // otherwise this view owns it. Each row subscribes to one stable node key.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type ReactElement, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   NodeKey, RenderEntry,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -19,6 +19,7 @@ import { TurnNavigator } from './TurnNavigator.tsx'
 import { mergeTurnRailItems } from './turn-rail-items.ts'
 import { useTextInteraction } from './text-interaction.ts'
 import { useChatScroll } from './use-chat-scroll.ts'
+import type { ChatViewExtensionInput, ChatViewExtensionOverride } from '../contract/chat-extension.ts'
 import { fileMediaUrl, resolveWorkspacePath, sessionFileAddress } from '@deepseek-ai/dsh-util-workspace-path'
 import css from './ChatView.module.css'
 
@@ -60,12 +61,42 @@ const MOTION_TAIL_MS = 800
  * The chat view slot entry: pure component over the composed props; each
  * ordered business Node crosses the keyed renderer seat.
  */
-export function ChatView({
+export function ChatView(props: ChatViewSlotProps) {
+  const extensions = props.useChatExtensions(list => list)
+  const chatSnapshot = props.useChat(snapshot => snapshot)
+  const groupedChat = props.useConversation(snapshot => snapshot.views.grouped('chat'))
+  const sessionRow = props.useSessions(snapshot => snapshot.byId[props.sessionId])
+  const projectionValues = props.useSessions(snapshot => snapshot.projectionsBySession[props.sessionId]?.values
+    ?? snapshot.byId[props.sessionId]?.projectionValues)
+  const agentPreset = projectionValues !== undefined && 'agentPreset' in projectionValues ? projectionValues.agentPreset : undefined
+  const running = props.useSession(snapshot => snapshot.running)
+  const blank = props.useSession(snapshot => snapshot.blank)
+  const entries = useMemo<readonly RenderEntry[]>(() => groupedChat?.entries
+    ?? chatSnapshot.order.map(key => ({ kind: 'node', key: key as NodeKey })), [groupedChat?.entries, chatSnapshot.order])
+  const extensionInput: ChatViewExtensionInput = {
+    sessionId: props.sessionId, running, blank, sessionRow,
+    agentPreset,
+    chatSnapshot, entries, order: chatSnapshot.order, groupedChat,
+    turnNavigationItems: chatSnapshot.navigation.items(),
+  }
+  const renderExtension = (index: number, override: ChatViewExtensionOverride | null): ReactElement => {
+    const extension = extensions[index]
+    if (extension === undefined) return <ChatViewBody {...props} override={override} />
+    return <extension.Wrapper key={extension.id} input={extensionInput} hostKit={props.chatExtensionHostKit}>
+      {nextOverride => renderExtension(index + 1, override ?? nextOverride)}
+    </extension.Wrapper>
+  }
+  return extensions.length === 0 ? <ChatViewBody {...props} override={null} /> : renderExtension(0, null)
+}
+
+/** Native viewport and interaction behavior under an optional extension projection. */
+function ChatViewBody({
   useSession, useChat, useConversation, useSessions, renderSlot,
   sessionId, openFile, resolveTextLinks, openTextLink, openExternalLink, resolveFilePath, useContextMenu,
   loadOlder, consumeOlder, loadThrough, loadImage, inspectCall, chatScroll, forkAt,
   usePresentation, useProjection, useInteractionIds, dispatchInteraction, t, fileDrag,
-}: ChatViewSlotProps) {
+  override, chatExtensionHostKit,
+}: ChatViewSlotProps & { readonly override: ChatViewExtensionOverride | null }) {
   const { getTriggerProps } = useContextMenu()
   const getMarkdownTriggerProps = useCallback((target: MarkdownMenuTarget) => getTriggerProps(() => {
     switch (target.kind) {
@@ -98,7 +129,8 @@ export function ChatView({
   )
   const inbox = useProjection('inbox') as InboxState | undefined
   // Workspace root off the session list row: path summaries display relative to it.
-  const cwd = useSessions(s => s.byId[sessionId]?.cwd)
+  const sessionRow = useSessions(s => s.byId[sessionId])
+  const cwd = sessionRow?.cwd
   const fileImages = useMemo(() => ({
     fileDrag,
     resolve: (path: string) => fileMediaUrl(document.baseURI, resolveWorkspacePath(cwd, path)),
@@ -223,42 +255,80 @@ export function ChatView({
   const deferCollapse = deferCompletedTurns
     && !pendingInputs.some(item => 'requestId' in item && item.placement === 'transcript')
 
-  const firstKey = order[0]
+  const renderFlow = override?.renderFlow
+  const scrollOverride = override?.scrollOverride
+  const filteredRawView = override?.rawFilter
+  const effectiveEntries = filteredRawView ? filteredRawView.entries : entries
+  const firstKey = filteredRawView ? filteredRawView.order[0] : order[0]
   const firstSeq = firstKey === undefined ? null : nodeStore.get(firstKey)?.anchorSeq ?? null
-  const lastKey = order.at(-1) ?? null
+  const lastKey = filteredRawView ? (filteredRawView.order.at(-1) ?? null) : (order.at(-1) ?? null)
   const latestSteering = pendingInputs.findLast(item => 'source' in item)
   const steeringId = latestSteering?.source.kind === 'user' && 'rpcId' in latestSteering.source
     ? latestSteering.source.rpcId : latestSteering?.id ?? null
+  const activeScrollOrder = scrollOverride?.order ?? filteredRawView?.order ?? order
+  const activeLastKey = scrollOverride === undefined || scrollOverride === null ? lastKey : scrollOverride.lastKey
+  const extensionTurns = scrollOverride?.turns
+  const activeRailItems = useMemo(() => extensionTurns === undefined
+    ? filteredRawView?.railItems ?? railItems
+    : mergeTurnRailItems(extensionTurns, undefined), [extensionTurns, filteredRawView?.railItems, railItems])
   const scroll = useChatScroll({
     isOpen: openState === 'open',
-    order, firstSeq, lastKey, running, loadingOlder, historyLoadStatus, hasMore, chatScroll,
-    loadOlder, consumeOlder, loadThrough, deferCompletedTurns,
-    lastIsUser: lastKey !== null && nodeStore.get(lastKey)?.kind === 'user',
+    order: activeScrollOrder,
+    firstSeq: scrollOverride?.firstSeq === undefined ? firstSeq : scrollOverride.firstSeq,
+    lastKey: activeLastKey,
+    running,
+    loadingOlder: scrollOverride?.disableHistoryPaging ? false : loadingOlder,
+    historyLoadStatus,
+    hasMore: scrollOverride?.disableHistoryPaging ? false : hasMore,
+    chatScroll,
+    loadOlder, consumeOlder, loadThrough,
+    deferCompletedTurns: scrollOverride?.disableDeferCollapse ? false : deferCompletedTurns,
+    lastIsUser: scrollOverride?.disableDeferCollapse ? false : (lastKey !== null && nodeStore.get(lastKey)?.kind === 'user'),
     steeringId,
     submissionId: visibleSubmissions.at(-1)?.requestId ?? null,
     submissionSteers: visibleSubmissions.at(-1)?.placement === 'steering',
-    loadedTurns: turnNavigationItems,
+    loadedTurns: scrollOverride?.turns ?? filteredRawView?.loadedTurns ?? turnNavigationItems,
     transcriptView,
+    releaseFollowToken: scrollOverride?.releaseFollowToken,
   })
   const interactionSurfaceRef = useRef<HTMLDivElement>(null)
   const interactionIds = useInteractionIds(ids => ids)
   const textInteraction = useTextInteraction(scroll.columnRef, interactionSurfaceRef, dispatchInteraction, interactionIds)
   const flowContext = useMemo<ChatFlowHookContext>(() => ({ motion: scroll.motion }), [scroll.motion])
 
+  const customNavigator = scroll.initialized
+    ? override?.renderNavigator?.({
+      items: activeRailItems,
+      activeTurn: scroll.activeTurn,
+      busyTurn: scroll.busyTurn,
+      initialized: scroll.initialized,
+      onNavigate: scroll.navigateToTurn,
+      scrollContainerRef: scroll.listRef,
+      flowColumnRef: scroll.columnRef,
+      t,
+    }, chatExtensionHostKit)
+    : undefined
+
   return (
     <div className={css.frame}>
+      {override?.renderFloatingBar?.()}
       {scroll.initialized && (
-        <TurnNavigator
-          items={railItems}
-          activeTurn={scroll.activeTurn}
-          busyTurn={scroll.busyTurn}
-          onNavigate={scroll.navigateToTurn}
-          t={t}
-        />
+        customNavigator !== undefined
+          ? customNavigator
+          : (
+            <TurnNavigator
+              items={activeRailItems}
+              activeTurn={scroll.activeTurn}
+              busyTurn={scroll.busyTurn}
+              onNavigate={scroll.navigateToTurn}
+              t={t}
+            />
+          )
       )}
       <div className={css.root} data-chat-following-tail={scroll.followingTail ? '' : undefined}>
         <div ref={scroll.listRef} className={css.scroll}>
           <div ref={scroll.columnRef} className={css.column} data-chat-flow=""
+            data-chat-floating-bar={override?.hasFloatingBar ? '' : undefined}
             data-chat-motion={deferCompletedTurns && scroll.initialized
               && (running || motionTail || pendingInputs.length > 0) ? '' : undefined}>
             {openState === 'loading' && <div className={css.hint}>{t('chat.loadingHistory')}</div>}
@@ -267,7 +337,7 @@ export function ChatView({
                 {t('chat.loadError', { message: openError.message, code: openError.code })}
               </div>
             )}
-            {(hasMore || historyWasPartial) && (
+            {!override?.hideLoadOlder && (hasMore || historyWasPartial) && (
               <div className={css.older} ref={scroll.historyEdgeRef} data-chat-history={historyLoadStatus}>
                 <button type="button" disabled={!hasMore}
                   onClick={scroll.loadEarlier}>
@@ -297,8 +367,16 @@ export function ChatView({
               textLinks={textLinks}
             >
               {renderSlot('conversation.chat.flow', {
-                entries, pendingInputs, lastInputTurn, deferCollapse,
+                entries: effectiveEntries, pendingInputs, lastInputTurn, deferCollapse,
                 cwd, openFile: requestOpenFile, inspectCall, forkAt, loadImage,
+                customFlowRenderer: renderFlow === undefined
+                  ? undefined : flowProps => renderFlow(flowProps, chatExtensionHostKit),
+                ...(filteredRawView
+                  ? {
+                    filteredGroups: filteredRawView.filteredGroups,
+                    filteredNodes: filteredRawView.filteredNodes,
+                  }
+                  : {}),
               }, { hookContext: flowContext })}
             </MarkdownDelegateProvider>
             <div ref={interactionSurfaceRef} className={css.textInteraction} data-text-interaction-surface=""

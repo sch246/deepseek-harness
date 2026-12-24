@@ -27,14 +27,15 @@ function lastContent(snapshot: ChatSnapshot, turn: number, skipWarning: boolean)
 /** Turn-local actions and feature tail over the Location index, independent of Assistant placement. */
 export const TurnTailNodeView = memo(function TurnTailNodeView({
   node, openFile, forkAt, renderSlot, t, useAccess, useChat, usePerformanceUsage,
+  leadingTailActions, extraTailActions, trailingTailActions, fallbackUsageAction, tailActionsReveal,
 }: TurnTailNodeViewProps) {
   const detailed = usePerformanceUsage(mode => mode) === 'detailed'
   const forkAllowed = useAccess('session/fork')
   const data = node.data
   const hasLaterChatNode = useChat(snapshot =>
-    (lastContent(snapshot, data.turn, true)?.anchorSeq ?? -1) > (data.closing?.finalNode.seq ?? data.seq))
+    data.seq > 0 && (lastContent(snapshot, data.turn, true)?.anchorSeq ?? -1) > (data.closing?.finalNode.seq ?? data.seq))
   const endsWithResponse = useChat((snapshot) => {
-    if (snapshot.timeline.turnOrder.at(-1) !== data.turn) return false
+    if (data.turn <= 0 || snapshot.timeline.turnOrder.at(-1) !== data.turn) return false
     const last = lastContent(snapshot, data.turn, false)
     const block = last?.kind === 'assistant-step' ? last.data.blocks.findLast(candidate =>
       (candidate.kind !== 'text' && candidate.kind !== 'reasoning') || candidate.text.trim() !== '') : undefined
@@ -43,10 +44,18 @@ export const TurnTailNodeView = memo(function TurnTailNodeView({
   const turn = node.location.kind === 'turn' || node.location.kind === 'step'
     ? node.location.turn
     : undefined
-  if (turn === undefined) return null
+  const isSyntheticTail = turn === undefined
+    && (leadingTailActions !== undefined || extraTailActions !== undefined || trailingTailActions !== undefined
+      || fallbackUsageAction !== undefined || tailActionsReveal !== undefined)
+  if (turn === undefined && !isSyntheticTail) return null
   const closing = data.closing
-  const owner: TurnTailOwnerProps = { turn, seq: closing?.finalNode.seq ?? data.seq, openFile }
-  const tail = renderSlot('conversation.chat.turnTail', owner)
+  const tail = turn === undefined
+    ? null
+    : renderSlot('conversation.chat.turnTail', {
+      turn,
+      seq: closing?.finalNode.seq ?? data.seq,
+      openFile,
+    } satisfies TurnTailOwnerProps)
   if (closing === null) return tail === null ? null : <div className={css.root} data-turn-tail={data.turn}>{tail}</div>
   // Interruption-frozen partials carry no messageId, so they address no
   // durable message and contribute no per-message actions.
@@ -54,11 +63,24 @@ export const TurnTailNodeView = memo(function TurnTailNodeView({
   const assistantActions = messageId === undefined
     ? null
     : renderSlot('conversation.chat.assistant-actions', { messageId })
+  const combinedExtraActions = extraTailActions === undefined
+    ? assistantActions
+    : (
+      <>
+        {extraTailActions}
+        {assistantActions}
+      </>
+    )
+  const canFork = forkAllowed && data.seq > 0
+  const reveal = tailActionsReveal ?? (endsWithResponse ? 'always' : 'hover')
+  const usageAction = detailed && data.tokenUsage !== undefined
+    ? <TurnUsagePanel usage={data.tokenUsage} t={t} />
+    : (fallbackUsageAction ?? null)
   return (
     <div
       className={css.root}
       data-turn-tail={data.turn}
-      data-actions-reveal={endsWithResponse ? 'always' : 'hover'}
+      data-actions-reveal={reveal}
     >
       {tail}
       <MessageIconActions
@@ -67,13 +89,13 @@ export const TurnTailNodeView = memo(function TurnTailNodeView({
         clock="end"
         // The branch action owns boundary resolution: it sends the real
         // turn/end seq it already has, and the Host cuts exactly there.
-        onBranch={forkAllowed ? () => { forkAt(data.seq) } : undefined}
+        onBranch={canFork ? () => { forkAt(data.seq) } : undefined}
         branchUnavailable={data.branchUnavailable || hasLaterChatNode}
         className={css.actions}
-        extraActions={assistantActions}
-        usageAction={detailed && data.tokenUsage !== undefined
-          ? <TurnUsagePanel usage={data.tokenUsage} t={t} />
-          : null}
+        leadingActions={leadingTailActions}
+        extraActions={combinedExtraActions}
+        trailingActions={trailingTailActions}
+        usageAction={usageAction}
         t={t}
       />
     </div>

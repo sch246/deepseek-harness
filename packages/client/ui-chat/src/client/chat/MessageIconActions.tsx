@@ -10,6 +10,7 @@ import { formatMessageClock } from './message-chrome.ts'
 import { useCalendarDay } from './use-calendar-day.ts'
 import css from './MessageIconActions.module.css'
 
+/** Content, placement, and localized actions for one message footer. */
 export interface MessageIconActionsProps {
   /** Plain text the copy action writes. */
   text: string
@@ -24,10 +25,19 @@ export interface MessageIconActionsProps {
   /** Parent layout class composed onto the actions row. */
   className?: string | undefined
   /**
+   * Persistent leading actions placed before clock & copy.
+   * Rendered outside hover-reveal opacity gating so they stay visible at rest.
+   */
+  leadingActions?: ReactNode
+  /**
    * Slot-rendered actions owned by independent plugins, placed between the
    * built-in copy and branch controls.
    */
   extraActions?: ReactNode
+  /**
+   * Optional trailing actions placed after endInfo.
+   */
+  trailingActions?: ReactNode
   /**
    * Icon-row Turn-usage trigger (the TurnUsagePanel pill), seated after the
    * branch control at the end of the icon cluster.
@@ -44,7 +54,7 @@ export interface MessageIconActionsProps {
  */
 export function MessageIconActions({
   text, time, clock, onBranch, branchUnavailable = false, className,
-  extraActions, usageAction, t,
+  leadingActions, extraActions, trailingActions, usageAction, t,
 }: MessageIconActionsProps) {
   const day = useCalendarDay()
   const reasonId = useId()
@@ -54,8 +64,8 @@ export function MessageIconActions({
       {formatMessageClock(time, t, day)}
     </span>
   )
-  return (
-    <div className={className === undefined ? css.actions : `${css.actions} ${className}`} data-clock={clock}>
+  const coreControls = (
+    <>
       {clock === 'start' ? clockEl : null}
       <Tooltip label={copied ? t('copied') : t('copy')} side="bottom">
         <button type="button" className={css.action} aria-label={copied ? t('copied') : t('copy')} onClick={onCopy}>
@@ -85,6 +95,24 @@ export function MessageIconActions({
       {clock === 'end'
         ? <span className={css.endInfo}>{usageAction}{clockEl}</span>
         : usageAction}
+      {trailingActions}
+    </>
+  )
+  const hasLeading = leadingActions !== undefined && leadingActions !== null && leadingActions !== false
+  return (
+    <div
+      className={className === undefined ? css.actions : `${css.actions} ${className}`}
+      data-clock={clock}
+      data-has-leading-actions={hasLeading ? '' : undefined}
+    >
+      {hasLeading ? (
+        <>
+          <span className={css.leadingActions}>{leadingActions}</span>
+          <span className={css.revealableActions}>{coreControls}</span>
+        </>
+      ) : (
+        coreControls
+      )}
     </div>
   )
 }

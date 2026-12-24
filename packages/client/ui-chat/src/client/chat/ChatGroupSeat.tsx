@@ -6,7 +6,8 @@ import {
   IconGlobeOutlineRegular, IconPlanOutlineRegular, IconQuestionOutlineRegular, IconSearchOutlineRegular, IconSparkleRegular,
   IconThinkOutlineRegular, TextShimmer,
 } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { GroupKey, NodeReference } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { ConversationGroupData, GroupKey, GroupSnapshot, NodeReference } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { ChatNode } from '../contract/chat-nodes.ts'
 import type { ProcessActivity, RunningProcessActivity } from '../contract/process-groups.ts'
 import type { ChatStoreState } from '../contract/store.ts'
 import type { ChatFlowSlotProps } from '../contract/slots.ts'
@@ -19,11 +20,13 @@ import { useDisclosure } from './use-disclosure.ts'
 import { useProcessScroll } from './use-process-scroll.ts'
 import css from './ChatGroupSeat.module.css'
 
-type SeatProps = Omit<ComponentProps<typeof ChatNodeSeat>, 'nodeKey' | 'groupPart'>
+type SeatProps = Omit<ComponentProps<typeof ChatNodeSeat>, 'nodeKey' | 'groupPart' | 'filteredNode'>
 type ChatGroupSeatProps = SeatProps & {
   readonly groupKey: GroupKey
   readonly useChatGroup: ChatFlowSlotProps['useChatGroup']
   readonly useGroupHeaderAction: ChatFlowSlotProps['useGroupHeaderAction']
+  readonly filteredGroup?: GroupSnapshot<ConversationGroupData<'chat'>> | undefined
+  readonly filteredNodes?: ReadonlyMap<string, ChatNode> | undefined
 }
 const PROCESS_TITLE_MINIMUM_MS = 150
 
@@ -83,14 +86,18 @@ function useStableLiveProcessTitle(desired: LiveProcessTitle, active: boolean): 
 }
 
 
-const GroupMembers = memo(function GroupMembers({ members, ...props }: SeatProps & {
+const GroupMembers = memo(function GroupMembers({ members, filteredNodes, ...props }: SeatProps & {
   readonly members: readonly NodeReference[]
+  readonly filteredNodes?: ReadonlyMap<string, ChatNode> | undefined
 }) {
   return members.map(member => <ChatNodeSeat {...props} key={chatRenderKey(member)} nodeKey={member.key}
+    filteredNode={filteredNodes?.get(member.key)}
     {...member.groupPart === undefined ? {} : { groupPart: member.groupPart }} />)
 })
 
-const ProcessGroupHeader = memo(function ProcessGroupHeader({ groupKey, useChatGroup, usePresentation, t, open, bodyId, toggle }: {
+const ProcessGroupHeader = memo(function ProcessGroupHeader({
+  groupKey, useChatGroup, usePresentation, t, open, bodyId, toggle, filteredGroup,
+}: {
   readonly groupKey: GroupKey
   readonly useChatGroup: ChatFlowSlotProps['useChatGroup']
   readonly usePresentation: ChatFlowSlotProps['usePresentation']
@@ -98,8 +105,10 @@ const ProcessGroupHeader = memo(function ProcessGroupHeader({ groupKey, useChatG
   readonly open: boolean
   readonly bodyId: string
   readonly toggle: () => void
+  readonly filteredGroup?: GroupSnapshot<ConversationGroupData<'chat'>> | undefined
 }) {
-  const data = useChatGroup(groupKey, group => group?.data)
+  const storeData = useChatGroup(groupKey, group => group?.data)
+  const data = filteredGroup !== undefined ? filteredGroup.data : storeData
   const detailed = usePresentation(policy => data?.closed === false && policy.liveProcessDetail)
   const live = useStableLiveProcessTitle({
     activity: data?.summary.running ?? 'thinking',
@@ -130,10 +139,15 @@ const ProcessGroupHeader = memo(function ProcessGroupHeader({ groupKey, useChatG
 })
 
 /** Render a process group with local disclosure and the existing outer-Turn visibility. */
-export const ChatGroupSeat = memo(function ChatGroupSeat({ groupKey, useChatGroup, useGroupHeaderAction, ...props }: ChatGroupSeatProps) {
-  const members = useChatGroup(groupKey, group => group?.members)
-  const turn = useChatGroup(groupKey, group => group?.data.turn)
-  const closed = useChatGroup(groupKey, group => group?.data.closed)
+export const ChatGroupSeat = memo(function ChatGroupSeat({
+  groupKey, useChatGroup, useGroupHeaderAction, filteredGroup, filteredNodes, ...props
+}: ChatGroupSeatProps) {
+  const storeMembers = useChatGroup(groupKey, group => group?.members)
+  const storeTurn = useChatGroup(groupKey, group => group?.data.turn)
+  const storeClosed = useChatGroup(groupKey, group => group?.data.closed)
+  const members = filteredGroup !== undefined ? filteredGroup.members : storeMembers
+  const turn = filteredGroup !== undefined ? filteredGroup.data.turn : storeTurn
+  const closed = filteredGroup !== undefined ? filteredGroup.data.closed : storeClosed
   const foldCompleted = props.usePresentation(policy => policy.foldCompletedTurns)
   const { expanded: open, setExpanded: setOpen } = useDisclosure()
   const firstKey = members?.[0]?.key ?? ''
@@ -194,13 +208,14 @@ export const ChatGroupSeat = memo(function ChatGroupSeat({ groupKey, useChatGrou
       data-step-process data-group-expanded-mode={!grouped || undefined}>
       <div ref={headerRef}>
         <ProcessGroupHeader groupKey={groupKey} useChatGroup={useChatGroup}
-          usePresentation={props.usePresentation} t={props.t} open={open} bodyId={bodyId} toggle={toggle} />
+          usePresentation={props.usePresentation} t={props.t} open={open} bodyId={bodyId} toggle={toggle}
+          filteredGroup={filteredGroup} />
       </div>
       <div ref={bodyRef} id={bodyId} className={classes.join(' ')} data-step-process-body
         data-scroll-up={edges.canScrollUp || undefined} data-scroll-down={edges.canScrollDown || undefined}
         {...events}>
         <div ref={contentRef} className={css.content} data-step-process-content data-chat-flow="">
-          <GroupMembers {...props} members={members} />
+          <GroupMembers {...props} members={members} filteredNodes={filteredNodes} />
         </div>
       </div>
     </div>

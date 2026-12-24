@@ -1,5 +1,5 @@
 /** Bind independent disclosure state to a Chat seat's reset source. */
-import { useCallback, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { UseDisclosure } from '../contract/slots.ts'
 
@@ -31,5 +31,66 @@ export function bindDisclosure(reset: ObservableSnapshot<number>): UseDisclosure
   return function useBoundDisclosure() {
     const version = useSyncExternalStore(subscribe, getSnapshot)
     return useDisclosure(version)
+  }
+}
+
+/**
+ * Bind an externally controlled disclosure for the root row of a rendered tool node,
+ * while nested sub-call rows fall back to independent local disclosure state.
+ * @param reset - Stable source whose version resets local nested disclosures.
+ * @param openStore - Stable source of the root disclosure state.
+ * @param onOpenChange - Request a controlled root disclosure change.
+ * @returns Hook shared by the root and its nested rows.
+ */
+export function bindControlledDisclosure(
+  reset: ObservableSnapshot<number>,
+  openStore: ObservableSnapshot<boolean>,
+  onOpenChange: (open: boolean) => void,
+): UseDisclosure {
+  let ownerToken: symbol | null = null
+  const subscribeOpen = (listener: () => void) => openStore.subscribe(listener)
+  const getOpen = () => openStore.getSnapshot()
+  const subscribeReset = (listener: () => void) => reset.subscribe(listener)
+  const getReset = () => reset.getSnapshot()
+
+  return function useControlledOrBoundDisclosure() {
+    const tokenRef = useRef<symbol | null>(null)
+    if (tokenRef.current === null) {
+      tokenRef.current = Symbol('controlled-disclosure')
+    }
+    const token = tokenRef.current
+    const [isOwner, setIsOwner] = useState<boolean>(() => {
+      if (ownerToken === null || ownerToken === token) {
+        ownerToken = token
+        return true
+      }
+      return false
+    })
+
+    useEffect(() => {
+      if (ownerToken === null || ownerToken === token) {
+        ownerToken = token
+        setIsOwner(true)
+      }
+      return () => {
+        if (ownerToken === token) ownerToken = null
+      }
+    }, [token])
+
+    const controlledOpen = useSyncExternalStore(subscribeOpen, getOpen)
+    const version = useSyncExternalStore(subscribeReset, getReset)
+    const local = useDisclosure(version)
+
+    const setExpanded = useCallback((open: boolean) => {
+      onOpenChange(open)
+    }, [])
+    const toggle = useCallback(() => {
+      onOpenChange(!openStore.getSnapshot())
+    }, [])
+
+    if (isOwner) {
+      return { expanded: controlledOpen, setExpanded, toggle }
+    }
+    return local
   }
 }

@@ -75,6 +75,10 @@
   flex-direction: column;
 }
 
+.column[data-chat-floating-bar] {
+  padding-top: 38px;
+}
+
 /* The flow slot's display:contents anchor preserves layout but not selector ancestry.
    `hidden="until-found"` retains a searchable zero-height box; hidden and empty
    Seats do not contribute spacing. The older-history control precedes the anchor;

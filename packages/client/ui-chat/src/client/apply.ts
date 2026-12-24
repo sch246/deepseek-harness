@@ -51,6 +51,33 @@ import { useTurnDataValue } from './chat/use-turn-data.ts'
 import { bindDisclosure } from './chat/use-disclosure.ts'
 import { useFlowHidden, useMotionHidden } from './chat/flow-motion.ts'
 
+import { createChatExtensionRegistry, type ChatExtensionHostKit } from './contract/chat-extension.ts'
+import { ChatNodeSeat } from './chat/ChatNodeSeat.tsx'
+import { CompactionItem } from './chat/CompactionItem.tsx'
+import { MessageIconActions } from './chat/MessageIconActions.tsx'
+import { RunningStatus } from './chat/RunningStatus.tsx'
+import { PendingSteeringBubble, PendingSubmissionBubble } from './chat/MessageItem.tsx'
+import { isRunningTool } from './contract/chat-nodes.ts'
+import { processActivity } from './conversation-nodes/process-activity.ts'
+import { contextForm, contextProducer } from './conversation-nodes/event-projection.ts'
+import { markdownLabels } from './markdown-labels.ts'
+import { formatRunDuration } from './chat/message-chrome.ts'
+import { bindControlledDisclosure } from './chat/use-disclosure.ts'
+import { PartialArguments } from '@deepseek-ai/dsh-util-values'
+import messageIconActions from './chat/MessageIconActions.module.css'
+import messageItem from './chat/MessageItem.module.css'
+import turnProcessNodeView from './chat/TurnProcessNodeView.module.css'
+
+/** Stable native rendering capabilities borrowed by registered chat view extensions. */
+export const CHAT_EXTENSION_HOST_KIT: ChatExtensionHostKit = {
+  components: { ChatNodeSeat, CompactionItem, MessageIconActions, RunningStatus, PendingSteeringBubble, PendingSubmissionBubble },
+  utils: {
+    isRunningTool, processActivity, contextForm, contextProducer, markdownLabels,
+    formatRunDuration, bindControlledDisclosure, PartialArguments,
+  },
+  styles: { messageIconActions, messageItem, turnProcessNodeView },
+}
+
 /** Bind group and header visibility to the viewport of one flow render. */
 export const CHAT_FLOW_INJECT: ChatFlowInjected = {
   hooks: {
@@ -69,7 +96,8 @@ export const CHAT_NODE_INJECT: ChatNodeInjected = {
     turnData: (_standard, { turnData }) => function useTurnData(key) {
       return useTurnDataValue(turnData, key)
     },
-    disclosure: (_standard, { disclosureReset }) => bindDisclosure(disclosureReset),
+    disclosure: (_standard, { disclosureReset, useDisclosureOverride }) =>
+      useDisclosureOverride ?? bindDisclosure(disclosureReset),
     groupAction: (_standard, { useGroupAction }) => useGroupAction,
   },
 }
@@ -85,6 +113,8 @@ export const inject = [
  * @param ctx - Client root context.
  */
 export function apply(ctx: Context): void {
+  const chatExtensions = createChatExtensionRegistry()
+  ctx.provide('uiChatExtensions', chatExtensions)
   ctx.provide('workspaceFileOpener', { open: request => openWorkspaceFile(ctx, request) })
   const quotaNotice = createSnapshotStore<QuotaNoticeState | null>(null)
   let quotaNoticeSeq = 0
@@ -254,7 +284,8 @@ export function apply(ctx: Context): void {
         return {
           ...nodeSources(binding),
           fileDrag: ctx.fileDrag.actions,
-          hooks: { presentation, interactionIds: ctx.uiConversation.interactions },
+          hooks: { presentation, interactionIds: ctx.uiConversation.interactions, chatExtensions: chatExtensions.extensions },
+          chatExtensionHostKit: CHAT_EXTENSION_HOST_KIT,
           dispatchInteraction: gesture => ctx.uiConversation.interactions.dispatch(sessionId, gesture),
           resolveTextLinks: (text, mode) => ctx.get('chatTextLinks')?.resolve(sessionId, text, mode) ?? Promise.resolve([]),
           openTextLink: async (target, signal) => {

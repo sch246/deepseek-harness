@@ -69,3 +69,9 @@ declare module './contract/chat-nodes.ts' {
 export type { ProcessActivity, ProcessActivitySummary, ProcessGroupData, RunningProcessActivity } from './contract/process-groups.ts'
 export type { ChatFileOpenRequest, ChatFileOpenTarget, ChatTextLinks, WorkspaceFileOpener, WorkspaceFileOpenPolicy } from './contract/slots.ts'
 export type { TextLink, TextLinks } from '@deepseek-ai/dsh-client-ui-primitives'
+
+export type {
+  ChatExtensionHostKit, ChatExtensionRegistry, ChatViewExtension, ChatViewExtensionInput,
+  ChatViewExtensionOverride, ChatViewExtensionRawFilter, ChatViewExtensionScrollOverride,
+  ChatViewExtensionWrapperProps, ChatViewNavigatorSlotProps,
+} from './contract/chat-extension.ts'

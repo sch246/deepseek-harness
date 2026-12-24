@@ -22,13 +22,13 @@ function isTranscriptEcho(item: PendingInput): boolean {
   return isLocalSubmission(item) && item.placement === 'transcript'
 }
 
-/** Render the flow without adding a DOM parent or changing keyed row positions. */
-export const ChatFlow = memo(function ChatFlow({
-  entries, pendingInputs, lastInputTurn, deferCollapse,
-  useSession, useChat, useChatNode, useChatNodeBottom, useChatNodeProcess, useChatGroup, usePresentation, useConnectionState,
-  useStore, actions, renderSlot, renderFactorySlot, t, useGroupAction, useGroupHeaderAction,
-  cwd, openFile, inspectCall, forkAt, loadImage,
-}: ChatFlowSlotProps) {
+const RawChatFlow = memo(function RawChatFlow(props: ChatFlowSlotProps) {
+  const {
+    entries, pendingInputs, lastInputTurn, deferCollapse,
+    useSession, useChat, useChatNode, useChatNodeBottom, useChatNodeProcess, useChatGroup, usePresentation, useConnectionState,
+    useStore, actions, renderSlot, renderFactorySlot, t, useGroupAction, useGroupHeaderAction,
+    cwd, openFile, inspectCall, forkAt, loadImage,
+  } = props
   const nodeStore = useChat(snapshot => snapshot.nodes)
   const running = useSession(snapshot => snapshot.running)
   const disconnected = useConnectionState(state => state === 'disconnected' || state === 'connecting')
@@ -53,10 +53,13 @@ export const ChatFlow = memo(function ChatFlow({
     switch (entry.kind) {
       case 'node':
         return <ChatNodeSeat {...seatProps} key={chatRenderKey(entry)} nodeKey={entry.key}
+          filteredNode={props.filteredNodes?.get(entry.key)}
           {...entry.groupPart === undefined ? {} : { groupPart: entry.groupPart }} />
       case 'group':
         return <ChatGroupSeat {...seatProps} key={chatRenderKey(entry)} groupKey={entry.key}
-          useChatGroup={useChatGroup} useGroupHeaderAction={useGroupHeaderAction} />
+          useChatGroup={useChatGroup} useGroupHeaderAction={useGroupHeaderAction}
+          filteredGroup={props.filteredGroups?.get(entry.key)}
+          filteredNodes={props.filteredNodes} />
       default:
         return assertNever(entry)
     }
@@ -97,4 +100,10 @@ export const ChatFlow = memo(function ChatFlow({
       holding={holding} t={t} />] : [],
     ...pendingRows,
   ]
+})
+
+/** Render the flow without adding a DOM parent or changing keyed row positions (zero-hook dispatcher). */
+export const ChatFlow = memo(function ChatFlow(props: ChatFlowSlotProps) {
+  if (props.customFlowRenderer !== undefined) return props.customFlowRenderer(props)
+  return <RawChatFlow {...props} />
 })

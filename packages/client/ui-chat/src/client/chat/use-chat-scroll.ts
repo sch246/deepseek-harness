@@ -24,6 +24,8 @@ export interface ChatScrollInput extends ChatNavigationInput {
   /** A changed work-details preference resets fold reservations after the layout settles. */
   readonly transcriptView: TranscriptViewMode
   readonly loadedTurns: ReturnType<ChatSnapshot['navigation']['items']>
+  /** Optional incrementing token asking the controller to release bottom-follow ownership immediately. */
+  readonly releaseFollowToken?: number | undefined
 }
 
 interface ChatScrollState extends ChatReadingState {
@@ -51,7 +53,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
   const {
     isOpen, order, firstSeq, lastKey, lastIsUser, steeringId, submissionId, submissionSteers, running,
     deferCompletedTurns, loadedTurns, chatScroll, hasMore, loadingOlder, historyLoadStatus,
-    loadOlder, consumeOlder, loadThrough, transcriptView,
+    loadOlder, consumeOlder, loadThrough, transcriptView, releaseFollowToken,
   } = input
   const { viewport, listRef, columnRef } = useChatViewport()
   const [historyInputHeld, setHistoryInputHeld] = useState(false)
@@ -153,7 +155,11 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     const previous = content.current.input
     content.current.input = {
       order, lastKey, lastIsUser, steeringId, submissionId, submissionSteers, running, loadedTurns,
-      chatScroll, deferCompletedTurns, transcriptView, ...navigationInput,
+      chatScroll, deferCompletedTurns, transcriptView, releaseFollowToken, ...navigationInput,
+    }
+    if (releaseFollowToken !== undefined && releaseFollowToken !== previous.releaseFollowToken) {
+      cancelPendingFollow()
+      reading.pauseFollowing()
     }
     if (!deferCompletedTurns) {
       cancelPendingFollow()
@@ -175,7 +181,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
   }, [
     viewport, reading, processContent, navigationInput, isOpen, order, lastKey, lastIsUser,
     steeringId, submissionId, submissionSteers, running, loadedTurns, chatScroll, deferCompletedTurns, transcriptView,
-    cancelPendingFollow,
+    releaseFollowToken, cancelPendingFollow,
   ])
 
   const previousView = useRef(transcriptView)
