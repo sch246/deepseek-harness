@@ -6,13 +6,15 @@
  * distinguish `exact-static`, `runtime-observed`, and `heuristic-policy`.
  */
 
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 export const DEFAULT_ENGINE_ROOT =
-  process.env.DSH_CHECKOUT || '/root/dsh/instances/current/engine'
-export const DEFAULT_PROFILE_PATH = process.env.DSH_HOME
-  ? join(process.env.DSH_HOME, 'profiles/web/package.json')
-  : '/root/dsh/instances/current/home/profiles/web/package.json'
+  process.env.DSH_CHECKOUT || process.cwd()
+export const DEFAULT_PROFILE_PATH = join(
+  process.env.DSH_HOME || join(homedir(), '.dsh'),
+  'profiles/web/package.json',
+)
 
 export const EVIDENCE_SOURCES = Object.freeze({
   EXACT_STATIC: 'exact-static',

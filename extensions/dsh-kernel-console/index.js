@@ -19,12 +19,15 @@ import { registerKernelConsoleTools } from './src/host/tools.js'
 export const name = 'dsh-kernel-console'
 export const inject = []
 
+const PUBLIC_URL_HINT = (process.env.DSH_PUBLIC_URL || '').trim()
+const SYNC_SCRIPT_HINT = (process.env.DSH_SYNC_FILE_PLUGINS_SCRIPT || '').trim()
+
 const LIVE_UPDATE_PROMPT =
   'Live DSH hot-update workflow (`kernel_update` tool is mounted on this instance):\n'
-  + '- Existing Host/linked plugin changes: build (for `file:` plugins also sync profile `node_modules` via `/root/dsh/bin/sync-file-plugins.mjs` first), then call `kernel_update(action="probe")` -> `preview` -> `apply` with `selectedChangeIds` targeting only the modules you changed (keeps sessions alive and avoids sweeping unrelated pending edits). Pure client-only static edits take effect on browser refresh.\n'
-  + '- Core/shell-boundary changes, failed entries, or added/removed profile Bundle plugins: use `kernel_update(action="rollout")` for a zero-disconnect blue-green generation switch (old sessions drain safely with a 30-min grace window) instead of `systemctl restart`.\n'
-  + '- Network URLs: the user accesses this GUI via `https://dsh.sch246.top/` (Nginx -> local gateway `http://127.0.0.1:3082` -> ephemeral internal generation ports `13682+`). Never hand `http://127.0.0.1:<port>` to the user; use `http://127.0.0.1:3082` for local curl checks, and load `host-network-topology` before sharing preview links or exposing host services.\n'
-  + '- Reserve `systemctl restart` (explicit user authorization only) for changes to `gateway.mjs`, systemd unit/env, or gateway faults. High-risk boot/profile changes still require isolated verification before mutating live; load `dsh-self-modify` or `dsh-manage-plugin-changes` for full guidance.'
+  + `- Existing Host/linked plugin changes: build (for \`file:\` plugins also sync profile \`node_modules\`${SYNC_SCRIPT_HINT ? ` via \`${SYNC_SCRIPT_HINT}\`` : ' via `pnpm install`'} first), then call \`kernel_update(action="probe")\` -> \`preview\` -> \`apply\` with \`selectedChangeIds\` targeting only the modules you changed (keeps sessions alive and avoids sweeping unrelated pending edits). Pure client-only static edits take effect on browser refresh.\n`
+  + '- Core/shell-boundary changes, failed entries, or added/removed profile Bundle plugins: use `kernel_update(action="rollout")` for a zero-disconnect blue-green generation switch (old sessions drain safely with a grace window) instead of restarting the host service.\n'
+  + (PUBLIC_URL_HINT ? `- Network URLs: the user accesses this GUI via \`${PUBLIC_URL_HINT}\`. Prefer the configured public URL rather than ephemeral internal generation ports.\n` : '')
+  + '- Reserve full service restarts for changes to `gateway.mjs`, service units/env, or gateway faults. High-risk boot/profile changes still require isolated verification before mutating live; load `dsh-self-modify` or `dsh-manage-plugin-changes` for full guidance.'
 
 export async function apply(ctx, config = {}) {
   const service = new KernelConsoleService({

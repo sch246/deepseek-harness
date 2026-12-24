@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Zero-dependency HTTP + WebSocket Dual-Generation Gateway for DSH isolated
- * instance (`127.0.0.1:3083` / `https://dsh-demo.sch246.top`).
+ * instance (configured via `DSH_INSTANCE_DIR`, `DSH_PORT`, `DSH_TRUSTED_HOST`).
  *
  * Features:
  * - Dynamic internal loopback port allocation per generation (`13083+`)
@@ -47,13 +47,13 @@ export function resolveCanonicalDir(dir) {
   }
 }
 
-const INSTANCE_DIR = process.env.DSH_INSTANCE_DIR || '/root/dsh/instances/demo-kernel-3084'
+const INSTANCE_DIR = process.env.DSH_INSTANCE_DIR || process.cwd()
 const ENGINE_DIR = join(INSTANCE_DIR, 'engine')
 const HOME_DIR = join(INSTANCE_DIR, 'home')
 const CANONICAL_HOME_DIR = resolveCanonicalDir(HOME_DIR)
 const LISTEN_HOST = process.env.DSH_HOST || '127.0.0.1'
 const LISTEN_PORT = Number(process.env.DSH_PORT || 3083)
-const TRUSTED_HOST = process.env.DSH_TRUSTED_HOST || 'dsh-demo.sch246.top'
+const TRUSTED_HOST = process.env.DSH_TRUSTED_HOST || ''
 const PUBLIC_URL = (
   process.env.DSH_PUBLIC_URL || (TRUSTED_HOST ? `https://${TRUSTED_HOST}/` : '')
 ).trim()
@@ -64,7 +64,7 @@ const DRAIN_PROBE_INTERVAL_MS = Number(process.env.DSH_DRAIN_PROBE_INTERVAL_MS |
 const READY_TIMEOUT_MS = Number(process.env.DSH_READY_TIMEOUT_MS || 60_000)
 const MAX_RETIRED_GENERATIONS = Number(process.env.DSH_MAX_RETIRED_GENS || 20)
 const SYNC_FILE_PLUGINS_SCRIPT =
-  process.env.DSH_SYNC_FILE_PLUGINS_SCRIPT || '/root/dsh/bin/sync-file-plugins.mjs'
+  process.env.DSH_SYNC_FILE_PLUGINS_SCRIPT || ''
 
 const GATEWAY_PID_FILE = join(INSTANCE_DIR, 'gateway.pid')
 const ACTIVE_PID_FILE = join(INSTANCE_DIR, 'demo.pid')
