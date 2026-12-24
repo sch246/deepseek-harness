@@ -178,4 +178,27 @@ describe('Agent', () => {
       expect.stringContaining('agent event "agent/status" listener threw'),
     )
   })
+
+  it('advances past externally appended complete turns instead of reusing turn numbers', async () => {
+    const ctx = await harness(new MockAdapter([textResponse('first'), textResponse('second')]))
+    const agent = await ctx.agentLoop.create(SessionId('a-ext-turn'), { provider: 'mock', model: 'mock' })
+
+    send(agent, 'hello 1')
+    await agent.whenIdle()
+
+    // Simulate a plugin (e.g. external transcript / compaction checkpoint sync)
+    // appending a complete turn directly to the session while the agent is idle.
+    agent.session.append('turn/start', { turn: 2 })
+    agent.session.append('step/start', { turn: 2, step: 1 })
+    agent.session.append('step/end', { turn: 2, step: 1 })
+    agent.session.append('turn/end', { turn: 2, reason: { kind: 'stop' } })
+
+    send(agent, 'hello 2')
+    await agent.whenIdle()
+
+    const turnStarts = agent.session.snapshotEvents()
+      .filter((event) => event.type === 'turn/start')
+      .map((event) => event.data.turn)
+    expect(turnStarts).toEqual([1, 2, 3])
+  })
 })

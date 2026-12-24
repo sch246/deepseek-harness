@@ -378,7 +378,6 @@ describe('list_subagent_models', () => {
 
   it.each([
     { args: { model: 'fast' }, expected: '`model` requires `provider`' },
-    { args: { provider: '' }, expected: '`provider` must be non-empty' },
     { args: { provider: 'missing' }, expected: 'is not allowed for this Session' },
   ])('rejects incomplete or unavailable provider requests', async ({ args, expected }) => {
     const ctx = await setupListTool()
@@ -387,12 +386,16 @@ describe('list_subagent_models', () => {
     expect(text(result)).toContain(expected)
   })
 
-  it('rejects an empty exact model after resolving the provider', async () => {
+  it('treats blank provider or model strings as omitted', async () => {
     const ctx = await setupListTool()
     ctx.llm.registerAdapter(['alpha'], new CatalogAdapter())
-    const result = await call(ctx, { provider: 'alpha', model: '' })
-    expect(result.isError).toBe(true)
-    expect(text(result)).toContain('`model` must be non-empty')
+    const blankProvider = await call(ctx, { provider: '' })
+    expect(blankProvider.isError).toBe(false)
+    expect(text(blankProvider)).toBe('alpha — ALPHA API')
+
+    const blankModel = await call(ctx, { provider: 'alpha', model: '' })
+    expect(blankModel.isError).toBe(false)
+    expect(text(blankModel)).toBe('alpha/fast — Fast: Focused work.\nalpha/plain — Plain')
   })
 
   it('reports registered alternatives for an unavailable provider', async () => {
@@ -412,5 +415,37 @@ describe('list_subagent_models', () => {
     const result = await call(ctx, { provider: 'missing' })
     expect(result.isError).toBe(true)
     expect(text(result)).toContain('available providers: (none)')
+  })
+
+  it('lists all registered providers, models, and reasoning efforts when allowAllModels is enabled', async () => {
+    const ctx = ownContext(new Context())
+    await mountAgentLoopTestDependencies(ctx)
+    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(SubagentModelSelectionConfig, { enabled: false, allowedModels: [], allowAllModels: true })
+    await mountWorkingDirectoryFixture(ctx)
+    await ctx.plugin(SubagentRuntime)
+    await ctx.plugin(tool, { provider: 'unused', modelDiscovery: true })
+    ctx.llm.registerAdapter(['alpha', 'gamma'], new CatalogAdapter())
+    const { agent } = await ctx.agents.create({ sessionId: SessionId('allow-all-discovery') })
+    callingAgents.set(ctx, agent)
+
+    const providers = await call(ctx, {})
+    expect(providers.isError).toBe(false)
+    expect(text(providers)).toBe('alpha — ALPHA API\ngamma — GAMMA API')
+
+    const gammaModels = await call(ctx, { provider: 'gamma' })
+    expect(gammaModels.isError).toBe(false)
+    expect(text(gammaModels)).toBe('gamma/fast — Fast: Focused work.\ngamma/plain — Plain')
+
+    const gammaFast = await call(ctx, { provider: 'gamma', model: 'fast' })
+    expect(gammaFast.isError).toBe(false)
+    expect(text(gammaFast)).toBe(
+      'gamma/fast — Fast: Focused work.\nReasoning efforts:\n'
+      + 'low — Low\nhigh (default) — High: Quality first.',
+    )
+
+    const missing = await call(ctx, { provider: 'unknown' })
+    expect(missing.isError).toBe(true)
+    expect(text(missing)).toContain('LLM provider "unknown" is not registered; available providers: alpha, gamma')
   })
 })

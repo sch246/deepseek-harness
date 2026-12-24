@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { en as commonEn, zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/index.ts'
-import { ContextMeter, type ContextMeterProps } from '../src/client/skeleton/ContextMeter.tsx'
+import { ContextMeter, EditorContextMeter, type ContextMeterProps } from '../src/client/skeleton/ContextMeter.tsx'
 import { contextOccupancy } from '../src/client/context-occupancy.ts'
 import css from '../src/client/skeleton/ContextMeter.module.css'
 import { en, zh } from '../src/client/locales.ts'
@@ -37,6 +37,36 @@ describe('ContextMeter', () => {
     expect(contextOccupancy({ contextWindow: 128_000 })).toBeNull()
     expect(contextOccupancy(undefined)).toBeNull()
     expect(contextOccupancy({ pressureTokens: 300_000, contextWindow: 128_000 })?.percent).toBe(100)
+  })
+
+  it('overrides settled estimates only while a live sample is present', () => {
+    const useProjection = projections({ contextPressure: { projectedTokens: 10, contextWindow: 100 } })
+    const props = { useProjection, t }
+    const view = render(<ContextMeter {...props} liveOccupancy={{ used: 20, size: 50 }} />)
+    fireEvent.click(view.getByRole('button', { name: '上下文已用 40%' }))
+    view.rerender(<ContextMeter {...props} liveOccupancy={{ used: 0 }} />)
+    expect(view.getByRole('dialog').textContent).toContain('~0 / 100')
+    view.rerender(<ContextMeter {...props} />)
+    expect(view.getByRole('dialog').textContent).toContain('~10 / 100')
+  })
+
+  it('uses the edited message budget plus tool schemas until a real sample arrives', () => {
+    const props = {
+      t,
+      useProjection: projections({
+        contextPressure: { contextWindow: 1000, projectedTokens: 940 },
+        contextBreakdown: { systemTokens: 100, toolsTokens: 50, messageTokens: 790 },
+      }),
+      useContextEstimate: () => ({ systemTokens: 40, messageTokens: 110 }),
+    }
+    const view = render(<EditorContextMeter {...props} />)
+    fireEvent.click(view.getByRole('button', { name: '上下文已用 ≈20%' }))
+    expect(view.getByRole('dialog').textContent).toContain('~200 / 1K')
+    expect(view.getByRole('dialog').textContent).toContain('对话消息~110')
+    view.rerender(<EditorContextMeter {...props} liveOccupancy={{ used: 230 }} />)
+    expect(view.getByRole('button', { name: '上下文已用 23%' })).toBeTruthy()
+    view.rerender(<EditorContextMeter {...props} useContextEstimate={() => undefined} />)
+    expect(view.getByRole('button', { name: '上下文已用 94%' })).toBeTruthy()
   })
 
   it('renders nothing until both pressure and capacity are known', () => {

@@ -200,6 +200,7 @@ describe('scope tree', () => {
       expect(binding.session.getSnapshot().openState).toBe('open')
     })
     const attemptId = LlmAttemptId('web-live-attempt')
+    const sample = { type: 'usage', usage: { inputTokens: 800, outputTokens: 2 }, contextOccupancy: { used: 42 } }
     const durableMessage = {
       type: 'event' as const,
       event: {
@@ -213,7 +214,7 @@ describe('scope tree', () => {
             source: { kind: 'model', provider: 'p', model: 'm' },
             id: 'message-1',
           },
-          stream: [{ type: 'text-chunks', time0: 1, index: 0, dt: [], texts: ['live'] }],
+          stream: [{ type: 'text-chunks', time0: 1, index: 0, dt: [], texts: ['live'] }, { type: 'chunk', time: 2, chunk: sample }],
         },
         surfaceOp: 'append' as const,
       },
@@ -243,26 +244,35 @@ describe('scope tree', () => {
     await vi.waitFor(() => {
       expect(binding.eventSource.getSnapshot().entries).toHaveLength(1)
     })
+    b.mock.streams.push(FOLLOW, { type: 'assistant-stream', frame: {
+      type: 'chunk', attemptId, revision: 3, index: 1, time: 2, chunk: sample,
+    } })
+    await vi.waitFor(() => {
+      expect(binding.session.getSnapshot().liveContextOccupancy).toEqual({ used: 42 })
+    })
     b.mock.streams.push(FOLLOW, durableMessage)
     await b.mock.streams.drained(FOLLOW)
     await Promise.resolve()
-    expect(binding.eventSource.getSnapshot().entries).toHaveLength(1)
+    expect(binding.eventSource.getSnapshot().entries).toHaveLength(2)
+    expect(binding.session.getSnapshot().liveContextOccupancy).toEqual({ used: 42 })
 
     b.mock.streams.push(FOLLOW, {
       type: 'assistant-stream',
       frame: {
-        type: 'end', attemptId, revision: 3, index: 1,
+        type: 'end', attemptId, revision: 4, index: 2,
         outcome: { kind: 'committed', eventType: 'assistant/message', seq: 0 },
       },
     })
     await b.mock.streams.drained(FOLLOW)
     await vi.waitFor(() => {
-      expect(binding.eventSource.getSnapshot().entries).toHaveLength(2)
+      expect(binding.eventSource.getSnapshot().entries).toHaveLength(3)
+      expect(binding.session.getSnapshot().liveContextOccupancy).toBeUndefined()
     })
 
     expect(publications).toEqual([
       ['assistant/live-chunk'],
-      ['assistant/live-chunk', 'assistant/message'],
+      ['assistant/live-chunk', 'assistant/live-chunk'],
+      ['assistant/live-chunk', 'assistant/live-chunk', 'assistant/message'],
     ])
     b.mock.streams.push(FOLLOW, {
       type: 'event', event: { type: 'step/end', seq: 1, time: 3, data: { turn: 1, step: 1 } },
@@ -272,6 +282,37 @@ describe('scope tree', () => {
       .toEqual(['assistant/message', 'step/end'])
     expect(binding.eventSource.getSnapshot().change).toEqual({ kind: 'settle-assistant', attemptId })
     dispose()
+  })
+
+  it('restores baseline occupancy, updates before settlement and clears on abandonment', async ({ bench }) => {
+    const b = bench()
+    const attemptId = LlmAttemptId('occupancy')
+    const chunk = { type: 'usage', usage: { inputTokens: 0, outputTokens: 0 }, contextOnly: true,
+      contextOccupancy: { used: 20, size: 100 } }
+    b.mock.stream(FOLLOW, followScript(ok({ cursor: -1, records: [], hasMore: false }), {
+      assistantStream: () => ({ revision: 2, activeAttempt: {
+        attemptId, startedAfterSeq: -1, turn: 1, step: 1, nextIndex: 1,
+        stream: [{ type: 'chunk', time: 1, chunk }],
+      } }),
+    }))
+    await feedList(b, [{ id: 's1' }])
+    using reference = b.svc.retain(sid('s1'), { source: 'controllerOperation' })
+    await reference.ready
+    const binding = b.svc.binding(sid('s1'))
+    if (binding === undefined) throw new Error('expected Session binding')
+    const read = () => binding.session.getSnapshot().liveContextOccupancy
+    await vi.waitFor(() => { expect(read()).toEqual({ used: 20, size: 100 }) })
+    const samples: Array<ReturnType<typeof read>> = []
+    const unsubscribe = binding.session.subscribe(() => { samples.push(read()) })
+    b.mock.streams.push(FOLLOW, { type: 'assistant-stream', frame: {
+      type: 'chunk', attemptId, revision: 3, index: 1, time: 2, chunk: { ...chunk, contextOccupancy: { used: 31 } },
+    } })
+    await vi.waitFor(() => { expect(samples.at(-1)).toEqual({ used: 31, size: 100 }) })
+    b.mock.streams.push(FOLLOW, { type: 'assistant-stream', frame: {
+      type: 'end', attemptId, revision: 4, index: 2, outcome: { kind: 'abandoned' },
+    } })
+    await vi.waitFor(() => { expect(samples.at(-1)).toBeUndefined() })
+    unsubscribe()
   })
 
   it('replaces an active assistant baseline on reconnect without duplicate chunks', async ({ bench }) => {

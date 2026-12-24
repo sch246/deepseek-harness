@@ -4,12 +4,16 @@
  * @module @deepseek-ai/dsh-compaction-basic
  */
 
+import { randomUUID } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { CompactionEngine, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
-import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
-import type { EpochHeader, Session, SessionSeq } from '@deepseek-ai/dsh-session'
-import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
+import { CompactionEngine, CompactionId, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
+import type { CompactionResult, CompactionTrigger, ManualCompactionResult } from '@deepseek-ai/dsh-compaction'
+import { SessionSeq } from '@deepseek-ai/dsh-session'
+import type { EpochHeader, Session } from '@deepseek-ai/dsh-session'
+// Type-only: declares the optional global context owner, without loading the loop.
+import type {} from '@deepseek-ai/dsh-agent-loop'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage, LlmError } from '@deepseek-ai/dsh-llm'
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
@@ -139,6 +143,17 @@ export class BasicCompactionEngine extends CompactionEngine {
     if (this.config.auto) this._registerAutomaticCompaction()
   }
 
+  private async compactionRoute(agent: Agent, provider: string, manual = false) {
+    const cp = this.ctx.get('contextProvider')
+    if (!cp?.resolveCompaction) return cp?.handlesSession(agent.session.id) ? 'provider' : 'native'
+    try {
+      return await cp.resolveCompaction(agent.session.id, provider, manual)
+    } catch (error: unknown) {
+      this.ctx.logger.warn('Compaction routing failed: %s', error instanceof Error ? error.message : String(error))
+      return 'unavailable'
+    }
+  }
+
   /**
    * Register between-step pressure, model-switch pressure, and request-overflow
    * recovery. Pre-step and overflow listeners dispatch through `compactIfNeeded`;
@@ -155,9 +170,13 @@ export class BasicCompactionEngine extends CompactionEngine {
     }
 
     ctx.on('agent/pre-step', async (
-      { agent, signal },
+      { agent, signal, modelSelection },
       next,
     ): Promise<PreStepDecision> => {
+      if (await this.compactionRoute(agent, modelSelection.provider) !== 'native') {
+        ctx.logger.debug('step pressure compaction handled by external contextProvider')
+        return next()
+      }
       if (!signal.aborted) {
         try {
           const result = await this.compactIfNeeded(agent, 'pressure', signal)
@@ -182,6 +201,10 @@ export class BasicCompactionEngine extends CompactionEngine {
     // committed header still identifies the model that can summarize the history.
     ctx.on('agent/request', async ({ agent, signal }, next) => {
       const config = await next()
+      if (await this.compactionRoute(agent, config.provider) !== 'native') {
+        ctx.logger.debug('model-switch compaction handled by external contextProvider')
+        return config
+      }
       const previous = agent.session.requestHeader()
       if (signal.aborted || previous === undefined || config.provider === '' || config.model === ''
         || (previous.config.provider === config.provider && previous.config.model === config.model)) return config
@@ -221,6 +244,28 @@ export class BasicCompactionEngine extends CompactionEngine {
       const policy = resolveTargetPolicy(this.config, target)
       const retries = this.overflowRetries.get(agent) ?? 0
       if (retries >= policy.maxOverflowRetries) return next()
+
+      const route = await this.compactionRoute(agent, target.provider)
+      if (signal.aborted || (route !== 'native' && route !== 'provider')) return next()
+      if (route === 'provider') {
+        const cp = this.ctx.get('contextProvider')
+        if (cp?.compactSession === undefined) return next()
+        try {
+          const delegated = await cp.compactSession({
+            sessionId: agent.session.id, trigger: 'context-overflow', signal,
+          })
+          // oxlint-disable-next-line typescript/no-unnecessary-condition -- cancellation can arrive during delegation.
+          if (!signal.aborted && delegated !== null && delegated.foldedCount > 0) {
+            this.overflowRetries.set(agent, retries + 1)
+            ctx.logger.info(`context-overflow delegated to external contextProvider: folded ${delegated.foldedCount}; retrying`)
+            return { kind: 'retry' }
+          }
+        } catch (error: unknown) {
+          const message = error instanceof Error ? error.message : String(error)
+          ctx.logger.warn(`external contextProvider compaction failed: ${message}; preserving the original request error`)
+        }
+        return next()
+      }
 
       const generation = agent.session.surface.replaceGeneration
       let result: CompactionResult | null
@@ -294,6 +339,10 @@ export class BasicCompactionEngine extends CompactionEngine {
     trigger: CompactionTrigger,
     signal: AbortSignal,
   ): Promise<CompactionResult | null> {
+    if (await this.compactionRoute(agent, routedTarget(agent.session)?.provider ?? '') !== 'native') {
+      this.ctx.logger.debug(`${trigger} compaction handled by external contextProvider`)
+      return null
+    }
     const header = agent.session.requestHeader()
     if (header === undefined || routedTarget(agent.session) === undefined) return null
     switch (trigger) {
@@ -402,19 +451,65 @@ export class BasicCompactionEngine extends CompactionEngine {
    * @param agent - idle agent whose next-turn admission this call reserves.
    * @param signal - cancellation scoped to this compaction request.
    * @param sourceCommandId - initiating command identity for presentation correlation.
-   * @returns the committed result, or `null` when no safe useful range exists.
+   * @returns a committed result, external admission status, or `null` if no safe useful range exists.
    */
   override compactNow(
     agent: Agent,
     signal: AbortSignal,
     sourceCommandId?: CommandId,
-  ): Promise<CompactionResult | null> {
+  ): Promise<ManualCompactionResult> {
     signal.throwIfAborted()
     try {
-      return agent.runMaintenance(async (agentSignal) => {
+      return agent.runMaintenance<ManualCompactionResult>(async (agentSignal) => {
         const operationSignal = AbortSignal.any([agentSignal, signal])
         try {
           operationSignal.throwIfAborted()
+          const cp = this.ctx.get('contextProvider')
+          const selected = cp?.resolveCompaction ? agent.model.current() : undefined
+          const route = await this.compactionRoute(agent, selected?.provider ?? '', true)
+          operationSignal.throwIfAborted()
+          const current = cp?.resolveCompaction ? agent.model.current() : undefined
+          if (selected?.provider !== current?.provider || selected?.model !== current?.model
+            || cp !== this.ctx.get('contextProvider')) return { disposition: 'unavailable' }
+          if (route === 'unsupported' || route === 'unavailable') return { disposition: route }
+          if (route === 'external') {
+            if (!selected || !sourceCommandId) return { disposition: 'unavailable' }
+            if (agent.inbox.nextTurn.length || agent.inbox.nextStep.length) {
+              throw new ManualCompactionError('busy', 'pending input would change the external command')
+            }
+            agent.followup(createUserMessage({ content: [{ type: 'text', text: '/compact' }], source: { kind: 'user' } }))
+            return { disposition: 'queued' }
+          }
+          if (route === 'provider') {
+            if (cp?.compactSession === undefined) return null
+            const delegated = await cp.compactSession({
+              sessionId: agent.session.id, trigger: 'manual', signal: operationSignal,
+            })
+            operationSignal.throwIfAborted()
+            if (delegated === null || delegated.foldedCount <= 0) return null
+            // Presentation-only mapping: these anchors refer to existing history;
+            // the provider persists its own folds without native surface replacements.
+            const anchorSeq = SessionSeq(Math.max(0, agent.session.seq - 1))
+            const seqs = agent.session.surface.nodes
+            const shadowedSeqs = Array.from(
+              { length: delegated.foldedCount },
+              (_, index) => seqs[index] ?? anchorSeq,
+            )
+            return {
+              compactionId: CompactionId(`external:${randomUUID()}`),
+              ...sourceCommandId === undefined ? {} : { sourceCommandId },
+              startSeq: anchorSeq,
+              summarySeq: anchorSeq,
+              endSeq: anchorSeq,
+              summary: delegated.summary ? [{ type: 'text', text: delegated.summary }] : [],
+              shadowedRange: {
+                start: shadowedSeqs[0] ?? anchorSeq,
+                end: shadowedSeqs.at(-1) ?? anchorSeq,
+              },
+              shadowedSeqs,
+              shadowedTokenCount: Math.max(0, Math.round(delegated.freedTokens ?? 0)),
+            } satisfies CompactionResult
+          }
           const range = selectCompactableRange(
             agent.session,
             this.ctx.tokenMeter.measure(agent.session),

@@ -5,7 +5,8 @@ import { mountWorkingDirectoryFixture } from '../../subagent/tests/working-direc
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { assembleContextFor } from '@deepseek-ai/dsh-agent'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { ToolCallId, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
@@ -414,6 +415,124 @@ describe('SubagentModelSelectionConfig', () => {
     expect(ctx.tools.get('another_spawn')).toBeDefined()
     expect(ctx.tools.get('list_subagent_models')).toBeUndefined()
     await ctx.fiber.dispose()
+  })
+
+  it('allows all registered routes immediately for existing and new sessions without changing session log schema', async () => {
+    const ctx = await boot(false)
+    try {
+      const capturedOptions: Array<{ provider?: string; model?: string } | undefined> = []
+      ctx.subagents.registerProvider({
+        name: 'capture-allow-all',
+        capabilities: { agentOptions: true, agentPreset: false, outputSchema: true, depthLimit: true },
+        inheritsParentContext: false,
+        start: async (request) => {
+          capturedOptions.push(request.agentOptions)
+          return {
+            id: SessionId(`allow-all-child-${capturedOptions.length}`),
+            result: Promise.resolve({ output: [], stopReason: 'completed' as const }),
+            dispose: async () => {},
+          }
+        },
+      })
+      await ctx.agentPresets.register({
+        id: 'model-selection-test',
+        plugins: [{
+          name: 'cordis:subagentTool',
+          config: { provider: 'capture-allow-all', modelSelection: true, modelDiscovery: true },
+        }],
+      })
+
+      const resolvedRoutes: Array<{ provider: string; model: string }> = []
+      class BetaAdapter extends LlmAdapter {
+        override providerInfo(provider: string) {
+          return { id: provider, name: provider.toUpperCase() }
+        }
+        override listModels(provider: string): Promise<readonly LlmModelInfo[]> {
+          return Promise.resolve([{ provider, id: 'any-model', name: 'Any Model' }])
+        }
+        override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+          resolvedRoutes.push({ provider, model })
+          return Promise.resolve({ provider, id: model, name: 'Any Model' })
+        }
+        stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
+          return (async function* () { yield { type: 'finish' as const, reason: { kind: 'stop' as const } } })()
+        }
+      }
+      ctx.llm.registerAdapter(['beta'], new BetaAdapter())
+
+      // Pre-existing session created while allowAllModels is false with a narrow allowlist.
+      await selectionConfigs.get(ctx)!.update({
+        enabled: true,
+        allowedModels: ALLOWED_MODELS,
+      })
+      const existingRestricted = await createAgent(ctx, 'existing-restricted')
+
+      // Pre-existing session created with selection disabled and no durable policy.
+      await selectionConfigs.get(ctx)!.update({ enabled: false, allowedModels: [] })
+      const existingDisabled = await createAgent(ctx, 'existing-disabled')
+
+      // Still rejected before allowAllModels is enabled.
+      const beforeEnable = await executeToolFixture(ctx, {
+        signal: new AbortController().signal,
+        callId: ToolCallId('before-allow-all'),
+        name: 'subagent',
+        arguments: { description: 'blocked', prompt: 'work', provider: 'beta', model: 'any-model' },
+        agent: existingRestricted,
+      })
+      expect(beforeEnable.isError).toBe(true)
+      expect(text(beforeEnable)).toContain('is not allowed for this Session')
+
+      // Turn on allowAllModels (even with enabled: true and allowedModels: [] it must not fail or write an invalid event).
+      await selectionConfigs.get(ctx)!.update({ enabled: true, allowedModels: [], allowAllModels: true })
+      const fresh = await createAgent(ctx, 'fresh-allow-all')
+      const policy = await ctx.sessionProjections.register(subagentModelSelectionProjectionDefinition)
+      expect(subagentModelSelectionPolicy(policy, fresh.session)).toBeUndefined()
+      expect(fresh.session.snapshotEvents().filter(event => event.type === 'subagent/model-selection-policy')).toHaveLength(0)
+
+      // Both pre-existing sessions and the fresh session can select any registered route immediately.
+      for (const [idx, agent] of [existingRestricted, existingDisabled, fresh].entries()) {
+        const res = await executeToolFixture(ctx, {
+          signal: new AbortController().signal,
+          callId: ToolCallId(`allow-all-ok-${idx}`),
+          name: 'subagent',
+          arguments: { description: 'unrestricted', prompt: 'work', provider: 'beta', model: 'any-model' },
+          agent,
+        })
+        expect(text(res)).toContain('started subagent')
+        expect(res.isError).toBe(false)
+      }
+      expect(capturedOptions).toEqual([
+        { provider: 'beta', model: 'any-model', reasoningEffort: undefined },
+        { provider: 'beta', model: 'any-model', reasoningEffort: undefined },
+        { provider: 'beta', model: 'any-model', reasoningEffort: undefined },
+      ])
+      expect(resolvedRoutes.filter(r => r.provider === 'beta' && r.model === 'any-model').length).toBeGreaterThanOrEqual(3)
+
+      // Unregistered providers are still rejected by live LLM preflight.
+      const unregistered = await executeToolFixture(ctx, {
+        signal: new AbortController().signal,
+        callId: ToolCallId('allow-all-unregistered'),
+        name: 'subagent',
+        arguments: { description: 'bad provider', prompt: 'work', provider: 'no-such-provider', model: 'any-model' },
+        agent: fresh,
+      })
+      expect(unregistered.isError).toBe(true)
+      expect(text(unregistered)).toContain('no adapter registered for provider "no-such-provider"')
+
+      // Toggling allowAllModels back off restores existing restrictions immediately.
+      await selectionConfigs.get(ctx)!.update({ allowAllModels: false })
+      const afterDisable = await executeToolFixture(ctx, {
+        signal: new AbortController().signal,
+        callId: ToolCallId('after-allow-all-off'),
+        name: 'subagent',
+        arguments: { description: 'blocked again', prompt: 'work', provider: 'beta', model: 'any-model' },
+        agent: existingRestricted,
+      })
+      expect(afterDisable.isError).toBe(true)
+      expect(text(afterDisable)).toContain('is not allowed for this Session')
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 })
 

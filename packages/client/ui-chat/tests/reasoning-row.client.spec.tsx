@@ -20,6 +20,22 @@ afterEach(() => {
 
 const t = makeTranslate(zh, commonZh)
 
+it('routes a native reasoning handle through AssistantMarkdown without replacing its type icon', () => {
+  const click = vi.fn<(event: import('react').MouseEvent<HTMLButtonElement>) => void>()
+  const view = render(<AssistantMarkdown renderSlot={renderSlot} useDisclosure={useDisclosure}
+    useGroupAction={useSearchableHidden} usePresentation={useDetailedPresentation} loadImage={unusedImageLoader}
+    t={t} blocks={[{ kind: 'reasoning', text: 'Thought\n\nDetails' }]} streaming={false}
+    leadingHandle={{ label: 'Reasoning handle', pinned: true, buttonProps: { onClick: click } }} />)
+  const handle = view.getByRole('button', { name: 'Reasoning handle' })
+  const icon = handle.querySelector('svg')?.outerHTML
+  fireEvent.click(handle, { shiftKey: true })
+  expect(click.mock.calls[0]?.[0].shiftKey).toBe(true)
+  expect(view.queryByText('Details')).toBeNull()
+  fireEvent.click(view.container.querySelector('[data-disclosure-row]')!)
+  expect(view.getByText('Details')).toBeTruthy()
+  expect(handle.querySelector('svg')?.outerHTML).toBe(icon)
+})
+
 describe('AssistantMarkdown reasoning blocks', () => {
   const props = {
     renderSlot, useDisclosure, useGroupAction: useSearchableHidden,

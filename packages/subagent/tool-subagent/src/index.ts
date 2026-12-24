@@ -26,7 +26,8 @@ import {
   preflightChildLlmRoute,
   requestedAgentOptions,
 } from './model-selection.ts'
-import type { DelegationModelRequest } from './model-selection.ts'
+import type { DelegationModelRequest, ModelSelectionPolicy } from './model-selection.ts'
+import type {} from './model-selection-settings.ts'
 import { registerListSubagentModels } from './list-models.ts'
 import { SubagentPresetSelection, type PresetSelectionConfig, type PresetSelectionRequest } from './preset-selection.ts'
 import {
@@ -118,24 +119,27 @@ function providerWording(inheritsConversation: boolean): { description: string; 
     return {
       description:
         'Delegate a task to a subagent that inherits this conversation: a child agent seeded with all '
-        + 'completed turns so far (it does not see the current in-flight turn). Use this when the subtask '
-        + 'builds on this conversation\'s context — a follow-up analysis, '
-        + 'a review, a continuation — without consuming this conversation\'s context for the work itself. '
-        + 'You receive its result, not its intermediate steps.',
+        + 'completed turns so far (it does not see the current in-flight turn). Use only when the subtask '
+        + 'genuinely needs to continue from this conversation\'s prior reasoning without expanding this '
+        + 'context. Do NOT use for independent review, blind testing, or escaping your own biases — a '
+        + 'forked child inherits all your assumptions and history (and long histories risk context bloat); '
+        + 'use a fresh `subagent` instead. You receive its result, not its intermediate steps.',
       promptDescription:
-        'The task for the subagent. It already sees this conversation\'s completed turns, so build on them '
-        + 'freely and state only what is new.',
+        'What is new for this continuation. It already sees this conversation\'s completed turns, so '
+        + 'state the goal and boundaries concisely without repeating history.',
     }
   }
   return {
     description:
-      'Delegate a self-contained task to a subagent (a separate agent that works in its own context) '
-      + 'to offload focused, independent work — research, a scoped '
-      + 'implementation, an analysis — so it does not consume this conversation\'s context. The subagent '
-      + 'returns its result, not its intermediate steps.',
+      'Delegate a task to a subagent (an autonomous agent that works in its own fresh context) for '
+      + 'independent work — research, implementation, review, or breaking out of your own assumptions — '
+      + 'without consuming this conversation\'s context. The subagent can inspect files, search, and '
+      + 'decide how to investigate on its own; it returns its result, not its intermediate steps.',
     promptDescription:
-      'The complete, self-contained task for the subagent. It does not share this '
-      + 'conversation\'s context, so include everything it needs.',
+      'Clear intent, core tension, necessary hard boundaries (e.g. write ownership, safety constraints), '
+      + 'and entry-point paths or original user wording. Do not micromanage steps, pre-bake conclusions '
+      + 'under the guise of background context, or restrict what the subagent may read/check — trust it '
+      + 'to gather what it needs.',
   }
 }
 
@@ -278,8 +282,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           throw new Error('subagent tool requires a calling agent (exec.agent was undefined)')
         }
 
-        const routes = subagentModelSelectionPolicy(subagentModelSelectionProjectionHandle, parent.session)
-        const modelSelectionPolicy = routes === undefined ? undefined : { routes }
+        const allowAllModels = ctx.get('subagentModelSelection')?.allowsAllModels() === true
+        const routes = allowAllModels
+          ? undefined
+          : subagentModelSelectionPolicy(subagentModelSelectionProjectionHandle, parent.session)
+        const modelSelectionPolicy: ModelSelectionPolicy | undefined = allowAllModels
+          ? { allowAll: true }
+          : routes === undefined ? undefined : { routes }
         const agentPreset = presets.resolve(args as PresetSelectionRequest)
         const modelRequest = args as DelegationModelRequest
         const parentOptions = parentAgentOptionsForDelegation(parent)

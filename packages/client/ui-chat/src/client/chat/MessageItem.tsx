@@ -361,15 +361,20 @@ export const UserMessageNodeView = memo(function UserMessageNodeView({
 })
 
 /** Injected-context keyed Chat renderer. */
-export const ContextMessageNodeView = memo(function ContextMessageNodeView({ node, t }: ChatNodeViewProps<'context'>) {
+export const ContextMessageNodeView = memo(function ContextMessageNodeView({
+  node, t, disclosureOpen, onDisclosureOpenChange, leadingHandle,
+}: ChatNodeViewProps<'context'>) {
   const data = node.data
   return (
     <ContextInjectionRow
+      leadingHandle={leadingHandle}
       content={data.content}
       source={data.source}
       producer={data.producer}
       form={data.form}
       t={t}
+      {...(disclosureOpen !== undefined ? { open: disclosureOpen } : {})}
+      {...(onDisclosureOpenChange !== undefined ? { onOpenChange: onDisclosureOpenChange } : {})}
     />
   )
 })

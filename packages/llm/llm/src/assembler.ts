@@ -83,7 +83,7 @@ export class BlockAssembler {
         return
       }
       case 'usage': {
-        this._usage = chunk.usage
+        if (!('contextOnly' in chunk && chunk.contextOnly === true)) this._usage = chunk.usage
         return
       }
       case 'finish': {

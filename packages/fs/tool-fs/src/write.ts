@@ -5,8 +5,9 @@
  * @module @deepseek-ai/dsh-tool-fs/src/write
  */
 
+import { fileFields, filePathOf } from './file-path.ts'
 import type { Context } from '@deepseek-ai/cordis'
-import { ToolArgsError, defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { DiffCallView, DiffResultView, ToolResult } from '@deepseek-ai/dsh-tools'
 import type { FsWriteOutcome } from '@deepseek-ai/dsh-fs'
 import type {} from '@deepseek-ai/dsh-fs'
@@ -22,9 +23,9 @@ import type { FsSandboxController } from './sandbox.ts'
  * @param args - the schema-validated raw tool arguments.
  * @returns the camelCased input; `content` passes through untouched.
  */
-export function parseWriteArgs(args: { file_path: string; content: string }): { filePath: string; content: string } {
-  if (args.file_path.trim().length === 0) throw new ToolArgsError(['file_path must be a non-empty string'])
-  return { filePath: args.file_path, content: args.content }
+export function parseWriteArgs(args: { path?: string; file_path?: string; content: string }): { filePath: string; content: string } {
+  const filePath = filePathOf(args)
+  return { filePath, content: args.content }
 }
 
 /**
@@ -48,7 +49,8 @@ ${verb} file
  * from the schema otherwise, so the validator rejects them before `execute`).
  */
 interface WriteToolArgs {
-  file_path: string
+  path?: string
+  file_path?: string
   content: string
   sandbox_permissions?: string
   justification?: string
@@ -74,11 +76,7 @@ export function applyWriteTool(ctx: Context, sandbox: FsSandboxController): void
     name: 'write',
     description: 'Create or fully replace a UTF-8 text file.',
     parameters: {
-      file_path: {
-        type: 'string', required: true,
-        description: 'Path to write, resolved by the filesystem backend. '
-          + 'Provide `file_path` before `content` in the arguments.',
-      },
+      ...fileFields,
       content: { type: 'string', required: true, description: 'Full UTF-8 text content to write.' },
       ...sandbox.escalationModes.length > 0 ? sandbox.schemaFields() : {},
     },
@@ -135,9 +133,9 @@ export function applyWriteTool(ctx: Context, sandbox: FsSandboxController): void
     presentCall(args): DiffCallView {
       return {
         card: 'diff',
-        title: `Write ${args.file_path}`,
-        diffs: [{ path: args.file_path, oldText: null, newText: args.content }],
-        locations: [{ path: args.file_path }],
+        title: `Write ${(args.path ?? args.file_path ?? '')}`,
+        diffs: [{ path: (args.path ?? args.file_path ?? ''), oldText: null, newText: args.content }],
+        locations: [{ path: (args.path ?? args.file_path ?? '') }],
       }
     },
     // Result-time display repeats the diff because completed views replace the
@@ -146,8 +144,8 @@ export function applyWriteTool(ctx: Context, sandbox: FsSandboxController): void
     presentResult(args, result: ToolResult): DiffResultView | undefined {
       if (result.isError) return undefined
       const diffs = diffsFromMeta(result.meta)
-        ?? [{ path: pathFromMeta(result.meta) ?? args.file_path, oldText: null, newText: args.content }]
-      return { card: 'diff', title: `Write ${args.file_path}`, diffs }
+        ?? [{ path: pathFromMeta(result.meta) ?? (args.path ?? args.file_path ?? ''), oldText: null, newText: args.content }]
+      return { card: 'diff', title: `Write ${(args.path ?? args.file_path ?? '')}`, diffs }
     },
   }))
 }

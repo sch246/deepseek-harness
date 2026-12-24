@@ -3,6 +3,8 @@ import {
   AssistantStreamAccumulator,
   BlockAssembler,
   ToolCallId,
+  assistantStreamUsage,
+  readContextOccupancy,
   assembleAssistantStream,
   assistantStreamChunks,
   assistantStreamFirstTokenTime,
@@ -20,6 +22,23 @@ import {
 import type { AssistantStreamRecord, AssistantStreamRun, StreamChunk, TimedStreamChunk } from '@deepseek-ai/dsh-llm'
 
 describe('AssistantStreamAccumulator', () => {
+  it('keeps occupancy-only samples out of billing even on an unfinished stream', () => {
+    const usage = { inputTokens: 0, outputTokens: 0 }
+    const sample = { type: 'usage' as const, usage, contextOnly: true, contextOccupancy: { used: 0, size: 512 } }
+    const stream = new AssistantStreamAccumulator()
+    const assembler = new BlockAssembler()
+    assembler.push(stream.push({ time: 1, chunk: sample }).chunk)
+    expect(assembler.usage).toBeUndefined()
+    expect(assistantStreamUsage(stream.snapshot())).toBeUndefined()
+    expect(readContextOccupancy(expandAssistantStream(stream.snapshot())[0]?.chunk)).toEqual({ used: 0, size: 512 })
+    assembler.push(stream.push({ time: 2, chunk: { type: 'usage', usage } }).chunk)
+    expect(assembler.usage).toEqual(usage)
+    expect(assistantStreamUsage(stream.snapshot())).toEqual(usage)
+    expect(readContextOccupancy({ ...sample, contextOccupancy: { used: -1 } })).toBeUndefined()
+    expect(readContextOccupancy({ ...sample, contextOccupancy: null })).toBeUndefined()
+    expect(readContextOccupancy({ ...sample, contextOccupancy: { used: 5, size: 0 } })).toEqual({ used: 5 })
+  })
+
   it('keeps delta boundaries and timestamps while compacting one attempt', () => {
     const chunks: readonly TimedStreamChunk[] = [
       { time: 1_000, chunk: { type: 'text-delta', index: 0, text: 'hel' } },

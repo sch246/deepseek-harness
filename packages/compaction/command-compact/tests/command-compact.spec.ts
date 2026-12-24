@@ -11,6 +11,7 @@ import {
   type CompactionResult,
   type CompactionTrigger,
   type ManualCompactAgentContext,
+  type ManualCompactionResult,
 } from '@deepseek-ai/dsh-compaction'
 import { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import * as commandCompact from '@deepseek-ai/dsh-command-compact'
@@ -31,7 +32,7 @@ const RESULT: CompactionResult = {
 class StubCompactionEngine extends CompactionEngine {
   result: CompactionResult | null = RESULT
   failure: unknown
-  operation: (() => Promise<CompactionResult | null>) | undefined
+  operation: (() => Promise<ManualCompactionResult>) | undefined
   calls: { agent: ManualCompactAgentContext; signal: AbortSignal }[] = []
 
   override compactIfNeeded(
@@ -50,7 +51,7 @@ class StubCompactionEngine extends CompactionEngine {
     agent: ManualCompactAgentContext,
     signal: AbortSignal,
     sourceCommandId?: Parameters<CompactionEngine['compactNow']>[2],
-  ): Promise<CompactionResult | null> {
+  ): Promise<ManualCompactionResult> {
     this.calls.push({ agent, signal })
     if (this.operation !== undefined) return this.operation()
     return this.failure === undefined
@@ -278,4 +279,14 @@ describe('/compact human command', () => {
     await disposal
     expect(disposed).toBe(true)
   })
+})
+
+it.each(['queued', 'unsupported', 'unavailable'] as const)('reports external %s without claiming a local summary', async disposition => {
+  const test = await harness()
+  test.compact.operation = async () => ({ disposition })
+  const { result } = await run(test)
+  expect(result.kind).toBe(disposition === 'queued' ? 'success' : 'error')
+  expect(result.text).toContain(disposition === 'queued' ? '队列' : disposition === 'unsupported' ? '不支持' : '无法确认')
+  expectLastLifecycle(test, '', result)
+  await test.ctx.fiber.dispose()
 })

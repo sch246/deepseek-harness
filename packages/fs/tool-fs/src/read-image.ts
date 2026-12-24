@@ -11,12 +11,13 @@
  * @module @deepseek-ai/dsh-tool-fs/src/read-image
  */
 
+import { fileFields, filePathOf } from './file-path.ts'
 import { basename, extname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { AttachmentError, AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type { AttachmentStore, ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import { defineTool, ToolArgsError, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools'
 import type { GenericCallView, ToolExecution } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-fs'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
@@ -289,7 +290,7 @@ export function applyReadImageTool(ctx: Context): void {
     description: 'Read a PNG/JPEG/WebP/GIF file and return the image itself. '
       + 'Large images are downscaled automatically; do not install image libraries or create thumbnails to inspect an image.',
     parameters: {
-      file_path: { type: 'string', required: true, description: 'Path to the image file, resolved by the filesystem backend.' },
+      ...fileFields,
     },
     output: {
       schema: {
@@ -315,28 +316,28 @@ export function applyReadImageTool(ctx: Context): void {
     // of the same file cannot conflict.
     isConcurrencySafe: () => true,
     async execute(args, exec) {
-      if (args.file_path.trim().length === 0) throw new ToolArgsError(['file_path must be a non-empty string'])
+      const filePath = filePathOf(args)
 
       // Every pre-read gate runs before any filesystem I/O so a refusal never
       // leaks partial reads or attachment writes. An extension-less path
       // declares no format, so only its format and deployment media-type
       // checks wait for the bytes.
-      const extension = extname(args.file_path).toLowerCase()
-      const declared = imageMediaTypeForPath(args.file_path)
+      const extension = extname(filePath).toLowerCase()
+      const declared = imageMediaTypeForPath(filePath)
       if (declared === undefined && extension !== '') {
         throw new ImageInputError(
-          `cannot read "${args.file_path}": the ${extension} extension does not declare a supported image format; read_image accepts PNG/JPEG/WebP/GIF files, including extension-less files in those formats`,
+          `cannot read "${filePath}": the ${extension} extension does not declare a supported image format; read_image accepts PNG/JPEG/WebP/GIF files, including extension-less files in those formats`,
           'IMAGE_UNSUPPORTED_FORMAT',
         )
       }
       const attachments = ctx.get('attachments')
       if (attachments === undefined) {
-        throw new ToolContextUnavailableError(`cannot read "${args.file_path}" as an image: no attachment service is mounted`)
+        throw new ToolContextUnavailableError(`cannot read "${filePath}" as an image: no attachment service is mounted`)
       }
-      if (declared !== undefined) assertDeploymentAccepts(attachments, declared, args.file_path)
-      await assertImageCapableRoute(ctx, exec, args.file_path)
+      if (declared !== undefined) assertDeploymentAccepts(attachments, declared, filePath)
+      await assertImageCapableRoute(ctx, exec, filePath)
 
-      const { target, info } = await resolveRegularReadTarget(ctx, exec, args.file_path)
+      const { target, info } = await resolveRegularReadTarget(ctx, exec, filePath)
 
       // The tool result is one message carrying one image, so the per-message
       // aggregate bound applies beside the per-image bound.
@@ -382,9 +383,9 @@ export function applyReadImageTool(ctx: Context): void {
     presentCall(args): GenericCallView {
       return {
         card: 'generic',
-        title: `Read image ${args.file_path}`,
+        title: `Read image ${(args.path ?? args.file_path ?? '')}`,
         kind: 'read',
-        locations: [{ path: args.file_path }],
+        locations: [{ path: (args.path ?? args.file_path ?? '') }],
       }
     },
   }))

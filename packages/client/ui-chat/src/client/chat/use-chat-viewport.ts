@@ -740,7 +740,17 @@ export class ChatViewport {
     if (elements === null || metrics === null || first === undefined) return null
     const line = elements.scroller.getBoundingClientRect().top + Math.min(96, metrics.height * 0.2)
     // Slot anchors use display:contents: measure their rows, not the anchor's empty box.
-    const rows = (elements.column.querySelector(':scope > [data-slot="conversation.chat.flow"]') ?? elements.column).children
+    // A chat view extension may supply ordered reading anchors so floating overlays
+    // never perturb the vertical binary search.
+    const flowContainer = elements.column.querySelector(':scope > [data-slot="conversation.chat.flow"]') ?? elements.column
+    let readContainer: Element = flowContainer
+    if (flowContainer.children.length === 1) {
+      const onlyChild = flowContainer.children.item(0)
+      if (onlyChild !== null && !onlyChild.hasAttribute('data-chat-turn')) {
+        readContainer = onlyChild.querySelector(':scope > [data-chat-read-anchors="true"]') ?? flowContainer
+      }
+    }
+    const rows = readContainer.children
     let low = 0
     let high = rows.length
     let reading = first.turn
@@ -750,10 +760,17 @@ export class ChatViewport {
       if (row.getBoundingClientRect().top > line) high = middle
       else {
         const value = row.getAttribute('data-chat-turn')
-        const turn = value === null ? NaN : Number(value)
+        const turn = value == null ? NaN : Number(value)
         if (Number.isSafeInteger(turn)) reading = turn
         low = middle + 1
       }
+    }
+    // Resolve the immediate predecessor's turn if the row at `low - 1` lacks data-chat-turn
+    // (e.g. a trailing running indicator or pending echo) without any extra layout reads.
+    for (let i = low - 1; i >= 0; i -= 1) {
+      const value = rows.item(i)?.getAttribute('data-chat-turn')
+      const turn = value == null ? NaN : Number(value)
+      if (Number.isSafeInteger(turn)) return turn
     }
     return reading
   }

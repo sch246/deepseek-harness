@@ -141,7 +141,13 @@ describe('keyed toolview hole through the real machinery', () => {
       expect(opened).toHaveBeenLastCalledWith({ kind: 'file', value: { sessionId: SID, path: '/w/src/a.ts', line: 42 } }, { x: 0, y: 0 })
       expect(props.openFile).not.toHaveBeenCalled()
       expect(view.container.querySelector('[aria-expanded="true"]')).toBeNull()
-      view.rerender(<WebRow {...props} phase="result" toolName="web_fetch" block={toolResult(4, 'url', 'web_fetch', '{"url":"https://example.com/file"}')} />)
+      view.rerender(<WebRow {...props} phase="result" toolName="web_fetch"
+        leadingHandle={{ label: 'Web handle', pinned: true }}
+        block={toolResult(4, 'url', 'web_fetch', '{"url":"https://example.com/file"}')} />)
+      const handle = view.getByRole('button', { name: 'Web handle' })
+      expect(handle.querySelector('svg')).toBeTruthy()
+      fireEvent.click(handle, { shiftKey: true })
+      expect(view.container.querySelector('[aria-expanded="true"]')).toBeNull()
       const url = view.getByRole('link')
       fireEvent.contextMenu(url, { clientX: 56, clientY: 78 })
       fireEvent.keyDown(url, { key: 'F10', shiftKey: true })

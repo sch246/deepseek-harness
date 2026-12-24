@@ -93,6 +93,14 @@ The destination must have a registered adapter, declared context capacity, and a
 
 With `dsh-command-compact` mounted, type `/compact` in a chat UI to condense immediately, even below the pressure threshold. The command reports how many history items were condensed and the estimated tokens saved. While the agent is mid-turn or condensation is already running, `/compact` reports that condensation is unavailable; prompts you send while it runs are accepted and start after it finishes.
 
+### External context ownership
+
+When supplied, `resolveCompaction` takes precedence over `handlesSession`. Automatic pressure, pruning and overflow recovery leave external history alone. An explicit external command queues one user turn after checking the selected model and pending input. Unsupported or unavailable routes leave history intact.
+
+The optional global `contextProvider` can claim individual sessions through `handlesSession`. For those sessions, this backend skips native pressure and model-switch compaction, including tool-result pruning. Overflow recovery delegates to `compactSession` with `context-overflow` and retries only after a positive `foldedCount`, within the configured retry limit and while cancellation permits. Missing methods, no progress, and delegated failures preserve the original overflow error. Direct `compactIfNeeded` calls also leave claimed sessions untouched.
+
+`compactNow` reserves idle maintenance and delegates with `manual`. Its successful return maps the provider's fold count, freed tokens, and optional summary for command presentation, using existing native event seqs as read-only anchors. These seqs do not identify native compaction events or replaced items; the mapping appends no events and changes no native surface. Unclaimed sessions retain the standard backend behavior.
+
 ### Trimming oversized tool outputs
 
 Mount `dsh-compaction-tool-result-pruner` before this package to trim oversized tool results as part of condensation. Trimming makes no model call and can remove the need to summarize at all: when the trimmed conversation fits within the threshold, condensation skips the summary. Trimming only runs after a condensation trigger qualifies — a below-pressure conversation is never touched.

@@ -67,6 +67,8 @@ export interface PromptError {
 
 /** Immutable Session lifecycle and control snapshot. */
 export interface SessionSnapshot {
+  /** Provider occupancy reported by this Session's open Assistant attempt. */
+  readonly liveContextOccupancy?: { readonly used: number; readonly size?: number }
   readonly sessionId: SessionId
   /** Local prompt-submission echoes the Host accepted and that are not yet observed as durable events or queue occurrences. */
   readonly pendingSubmissions: readonly PendingSubmission[]

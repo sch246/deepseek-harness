@@ -1,0 +1,78 @@
+/* The owning row establishes the containing block across header and body. */
+:global([data-leading-handle-root]) {
+  position: relative;
+}
+
+.rail {
+  position: absolute;
+  inset-block: 0;
+  left: var(--dsh-leading-handle-left, -28px);
+  width: var(--dsh-leading-handle-rail-width, 28px);
+  box-sizing: border-box;
+  pointer-events: none;
+  z-index: var(--dsh-leading-handle-z-index, 4);
+}
+
+.sticky {
+  position: sticky;
+  top: var(--dsh-leading-handle-sticky-top, 0px);
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding-top: 1px;
+  padding-right: 6px;
+  box-sizing: border-box;
+  pointer-events: auto;
+}
+
+.button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: var(--dsh-leading-handle-size, 22px);
+  height: var(--dsh-leading-handle-size, 22px);
+  padding: 0;
+  border: 0.5px solid transparent;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: grab;
+  user-select: none;
+  opacity: 1;
+}
+
+.button > span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.button svg {
+  width: var(--dsh-leading-handle-icon-size, 14px);
+  height: var(--dsh-leading-handle-icon-size, 14px);
+}
+
+.button[data-pinned] {
+  color: var(--dsh-leading-handle-pinned-color, var(--dsw-alias-state-success-primary));
+}
+
+.button:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.button:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+/* Keep the handle reachable when the extension's outer rail moves into its grid. */
+@media (max-width: 439px) {
+  :global([data-leading-handle-root]) {
+    padding-left: var(--dsh-leading-handle-narrow-inset, 28px);
+  }
+
+  .rail {
+    left: var(--dsh-leading-handle-narrow-left, 0px);
+  }
+}

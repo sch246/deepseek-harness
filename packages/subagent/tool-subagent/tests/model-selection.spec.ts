@@ -67,6 +67,9 @@ describe('dsh-tool-subagent model selection', () => {
     expect(() => {
       assertAllowedModelSelection(undefined, parent, { provider: 'alpha', model: 'other-model' })
     }).toThrow('explicit selection is limited to the parent route')
+    expect(() => {
+      assertAllowedModelSelection({ allowAll: true }, parent, { provider: 'other-provider', model: 'any-model' })
+    }).not.toThrow()
   })
 
   it('leaves deployment or parent defaults outside the allowlist usable when the call selects nothing', async () => {
@@ -424,14 +427,19 @@ describe('dsh-tool-subagent model selection', () => {
   })
 
   it.each([
-    { provider: '', model: 'fast-model', expected: '`provider` must be non-empty' },
-    { provider: 'alpha', model: '', expected: '`model` must be non-empty' },
-    { reasoning_effort: '', expected: '`reasoning_effort` must be non-empty' },
-  ])('rejects empty model-facing values', async ({ expected, ...selection }) => {
+    { provider: '', model: 'fast-model', expected: '`provider` and `model` must be supplied together' },
+    { provider: 'alpha', model: '', expected: '`provider` and `model` must be supplied together' },
+  ])('treats blank model-facing fields as omitted during pairing checks', async ({ expected, ...selection }) => {
     const ctx = await setup({ provider: 'mock', withModelSelection: true })
     const result = await callSubagent(ctx, { description: 'empty route', prompt: 'do it', ...selection })
     expect(result.isError).toBe(true)
     expect(text(result)).toContain(expected)
+  })
+
+  it('treats blank reasoning_effort alone as omitted and falls back to defaults', async () => {
+    const ctx = await setup({ provider: 'mock', withModelSelection: true })
+    const result = await callSubagent(ctx, { description: 'empty effort', prompt: 'do it', reasoning_effort: '' })
+    expect(result.isError).toBe(false)
   })
 
   it('uses the LLM runtime for provider and reasoning-effort validation before child creation', async () => {

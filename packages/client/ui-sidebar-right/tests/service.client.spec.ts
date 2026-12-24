@@ -12,8 +12,11 @@ import { describe, expect, it, vi } from 'vitest'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { PaneId, TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
 import { dockPaneIds, findTabPane, getPane } from '@deepseek-ai/dsh-client-ui-dockkit'
-import type { SidebarRightCloseHandler } from '../src/client/service.ts'
+import { Context } from '@deepseek-ai/cordis'
+import { createSidebarRightController, type SidebarRightCloseHandler } from '../src/client/service.ts'
 import { createSidebarRightStore } from '../src/client/stores.ts'
+import { SidebarRightTabRegistry } from '../src/client/tab-registry.ts'
+import { guideDefinition } from '../src/client/tabs/guide/definition.ts'
 import { controllerHarness as harness, SESSION } from './controller-harness.client.ts'
 
 describe('SidebarRightController — opening', () => {
@@ -970,5 +973,60 @@ describe('SidebarRightController — page uniqueness for a floating replacement'
     expect(findTabPane(h.layout(), floating.id)).toMatchObject({ id: panel.id, host: 'float' })
     expect(Object.keys(h.layout().tabs)).toHaveLength(tabs)
     expect(h.controller.flashOf(SESSION).getSnapshot()).toBe(flashed)
+  })
+})
+
+describe('SidebarRightController — async retainSource guide open + close', () => {
+  function asyncHarness() {
+    const tabs = new SidebarRightTabRegistry(new Context())
+    tabs.register(guideDefinition(((key: string) => key) as Parameters<typeof guideDefinition>[0]))
+    tabs.register({ id: 'test/browser', kind: 'browser', multiple: true, title: () => 'Browser' })
+    tabs.register({ id: 'test/files', kind: 'files', title: () => 'Files' })
+    const pin = vi.fn<(address: string, signal: AbortSignal) => void>()
+    const seed = () => ({ kind: 'guide', title: 'seed' })
+    const { controller, adopt, show, measure } = createSidebarRightController(tabs, pin, {
+      autoFullscreen: () => false,
+      seed,
+      retainSource: async () => {
+        await Promise.resolve()
+        return () => {}
+      },
+      openWithFocus: (_sessionId, open) => { open() },
+      closeWithFocus: (_sessionId, _paneId, close) => { close() },
+    })
+    const instance = createSidebarRightStore(seed).create()
+    adopt(SESSION, instance)
+    show(SESSION)
+    measure(SESSION, () => true)
+    instance.actions.setExpanded(SESSION, true)
+    const layout = () => instance.getSnapshot().byGroup[SESSION]!.layout
+    return { controller, instance, layout }
+  }
+
+  it('does not abort a pending replaceTab open when the guide immediately calls close()', async () => {
+    const h = asyncHarness()
+    const guide = Object.values(h.layout().tabs).find(tab => tab.kind === 'guide')!.id
+    const actions = h.controller.tabDomain.occurrence(SESSION, { id: guide }).tabActions
+    actions.openTab('browser', { replaceTab: true })
+    actions.close()
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const tabs = Object.values(h.layout().tabs)
+    expect(tabs.some(tab => tab.kind === 'browser')).toBe(true)
+    expect(tabs.some(tab => tab.id === guide)).toBe(false)
+  })
+
+  it('closes the guide after an async replaceTab open reveals an existing page in the same pane', async () => {
+    const h = asyncHarness()
+    h.controller.openTab('files')
+    await new Promise(resolve => setTimeout(resolve, 10))
+    h.controller.openTab('guide', { revealIfOpened: false })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const guide = Object.values(h.layout().tabs).find(tab => tab.kind === 'guide')!.id
+    const actions = h.controller.tabDomain.occurrence(SESSION, { id: guide }).tabActions
+    actions.openTab('files', { replaceTab: true })
+    actions.close()
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const tabs = Object.values(h.layout().tabs)
+    expect(tabs.map(tab => tab.kind)).toEqual(['files'])
   })
 })

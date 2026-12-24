@@ -9,6 +9,8 @@ kind: "package-library"
 
 ## 概述
 
+`DisclosureRow.leadingHandle` 可将原有类型图标变成始终可见的把手。`LeadingHandleOptions` 提供本地化 `label`、`pinned`、`buttonRef`、标准事件 `buttonProps`，以及 `style` 中的外轨 CSS 变量。展开后仍显示类型图标；把手点击不会自动触发 disclosure。全高外轨输出 `data-leading-handle-rail`，其中 22px sticky 按钮输出 `data-leading-handle`，钉住时增加 `data-pinned`。`--dsh-leading-handle-` 前缀变量包括 `left`（−28px）、`rail-width`（28px）、`size`（22px）、`icon-size`（14px）、`sticky-top`（0px）、`z-index`（4）和 `pinned-color`（success token）。440px 以下，`narrow-left` 默认 0px，`narrow-inset` 默认 28px；已预留外轨的属主需覆盖这两个窄屏变量。单独使用 `LeadingHandle` 时，父容器标记 `data-leading-handle-root`，让定位覆盖整个正文。省略配置时保留原图标、悬停箭头和 disclosure 交互。
+
 使用 `dsh-client-ui-primitives`，通过共享 React UI 构建 Web 客户端控件并渲染 agent 输出。它提供标准控件、图标、锚定浮层，以及用于带 TeX 公式的 Markdown、终端输出、文件读取、差异、搜索、网页检索和 JSON 的渲染器。这些渲染器会丢弃原始 HTML、限制链接并解析 ANSI 转义序列，以处理不受信任的模型输出。组件不 import Cordis 运行时；调用方提供本地化 label，主题相关颜色使用 `--dsw-*` 设计 token。
 
 ## 目录

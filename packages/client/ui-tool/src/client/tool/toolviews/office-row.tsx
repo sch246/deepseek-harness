@@ -19,7 +19,7 @@ export type OfficeRowProps = ReadFamilyRowProps
  * @returns the Office result row.
  */
 export function OfficeRow({
-  toolName, block, cwd, home, openFile, resolveFilePath, sessionId, inspect, useDisclosure, useContextMenu, t,
+  toolName, block, cwd, home, openFile, resolveFilePath, sessionId, inspect, leadingHandle, useDisclosure, useContextMenu, t,
 }: OfficeRowProps) {
   const { getTriggerProps } = useContextMenu()
   const office = officeRowModel(toolName, block, cwd, home)
@@ -34,7 +34,7 @@ export function OfficeRow({
       fileContextMenuProps={getTriggerProps(path === undefined ? undefined : () => ({
         kind: 'file', value: { sessionId, path: resolveFilePath(path) },
       }))}
-      useDisclosure={useDisclosure}
+      useDisclosure={useDisclosure} leadingHandle={leadingHandle}
       t={t}
       variant="read"
       toolName={toolName}

@@ -835,4 +835,19 @@ export class AgentLoop extends Service implements AgentFactory {
   }
 }
 
+export type {
+  ContextCompactionTrigger,
+  ContextCompactSessionInput,
+  ContextCompactSessionOutput,
+  ContextMaterializeInput,
+  ContextMaterializeOutput,
+  ContextPrepareStepInput,
+  ContextPrepareStepOutput,
+  ContextPrepareStepReceipt,
+  ContextProvider,
+  ContextStepCommitInput,
+  ContextStepCommitOutput,
+  ContextToolEventMeta,
+  ContextTurnEndInput,
+} from './context-provider.ts'
 export default AgentLoop

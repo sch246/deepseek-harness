@@ -8,6 +8,7 @@ import { parentAgentOptionsForDelegation } from '@deepseek-ai/dsh-subagent'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type { AllowedModelRoute, ModelSelectionPolicy } from './model-selection.ts'
+import type {} from './model-selection-settings.ts'
 import { subagentModelSelectionPolicy } from './model-selection-state.ts'
 
 interface ListSubagentModelsRequest {
@@ -24,8 +25,9 @@ function registeredProvider(
   const providers = llm.listProviders()
   const provider = providers.find(candidate => candidate.id === providerId)
   if (provider !== undefined) return provider
-  const available = providers
-    .filter(candidate => policy.routes.some(route => route.provider === candidate.id))
+  const available = (policy.allowAll === true
+    ? providers
+    : providers.filter(candidate => policy.routes.some(route => route.provider === candidate.id)))
     .map(candidate => candidate.id)
     .join(', ') || '(none)'
   throw new Error(`LLM provider "${providerId}" is not registered; available providers: ${available}`)
@@ -51,15 +53,24 @@ async function listSubagentModels(
   exec: ToolRunContext,
 ): Promise<string> {
   if (exec.agent === undefined) throw new Error('list_subagent_models requires a calling agent')
-  const routes = subagentModelSelectionPolicy(policyHandle, exec.agent.session)
-  let policy = routes === undefined ? undefined : { routes }
-  const selectionEnabled = policy !== undefined
-  if (policy === undefined) {
-    const { provider, model } = parentAgentOptionsForDelegation(exec.agent)
-    if (provider === undefined || model === undefined) {
-      throw new Error('cannot discover child LLM routes without a parent provider and model')
+  const allowAllModels = ctx.get('subagentModelSelection')?.allowsAllModels() === true
+  let policy: ModelSelectionPolicy
+  let selectionEnabled: boolean
+  if (allowAllModels) {
+    policy = { allowAll: true }
+    selectionEnabled = true
+  } else {
+    const routes = subagentModelSelectionPolicy(policyHandle, exec.agent.session)
+    selectionEnabled = routes !== undefined
+    if (routes !== undefined) {
+      policy = { routes }
+    } else {
+      const { provider, model } = parentAgentOptionsForDelegation(exec.agent)
+      if (provider === undefined || model === undefined) {
+        throw new Error('cannot discover child LLM routes without a parent provider and model')
+      }
+      policy = { routes: [{ provider, model }] }
     }
-    policy = { routes: [{ provider, model }] }
   }
   const { signal } = exec
   const llm = ctx.get('llm')
@@ -72,28 +83,32 @@ async function listSubagentModels(
     throw new Error('`model` requires `provider`')
   }
   if (providerId === undefined) {
-    const providers = llm.listProviders()
-      .filter(provider => policy.routes.some(route => route.provider === provider.id))
+    const providers = policy.allowAll === true
+      ? llm.listProviders()
+      : llm.listProviders().filter(provider => policy.routes.some(route => route.provider === provider.id))
     return providers.length === 0
       ? '(no LLM providers)'
       : providers.map(provider => `${provider.id} — ${provider.name}`).join('\n')
   }
-  const allowedRoutes = policy.routes.filter(route => route.provider === providerId)
-  const [firstRoute] = allowedRoutes
-  if (firstRoute === undefined) {
+  const allowedRoutes = policy.allowAll === true
+    ? undefined
+    : policy.routes.filter(route => route.provider === providerId)
+  if (allowedRoutes !== undefined && allowedRoutes.length === 0) {
     throw new Error(`LLM provider "${providerId}" is not allowed for this Session`)
   }
   const provider = registeredProvider(llm, policy, providerId)
   if (modelId === undefined) {
-    const models = selectionEnabled
-      ? (await llm.listModels(provider.id)).filter(model => allowedRoutes.some(route => route.model === model.id))
-      : [await llm.resolveModelInfo(provider.id, firstRoute.model, signal)]
+    const models = policy.allowAll === true
+      ? await llm.listModels(provider.id)
+      : selectionEnabled
+        ? (await llm.listModels(provider.id)).filter(model => allowedRoutes!.some(route => route.model === model.id))
+        : [await llm.resolveModelInfo(provider.id, allowedRoutes![0]!.model, signal)]
     signal.throwIfAborted()
     return models.length === 0
       ? `(no advertised models for ${provider.id})`
       : models.map(model => modelLine(provider.id, model)).join('\n')
   }
-  if (!allowedRoutes.some(route => route.model === modelId)) {
+  if (allowedRoutes !== undefined && !allowedRoutes.some(route => route.model === modelId)) {
     throw new Error(`child LLM route "${provider.id}/${modelId}" is not allowed for this Session`)
   }
   const model = await llm.resolveModelInfo(provider.id, modelId, signal)

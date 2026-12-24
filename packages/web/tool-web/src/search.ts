@@ -35,7 +35,13 @@ const SUMMARY_ELLIPSIS = '…'
 
 /** Model-facing `web_search` arguments. */
 interface WebSearchArgs {
-  queries: string[]
+  query?: string
+  queries?: string[]
+}
+
+function searchTerms(args: WebSearchArgs): string[] {
+  const terms = args.queries ?? []
+  return args.query === undefined || terms.includes(args.query) ? terms : [args.query, ...terms]
 }
 
 /**
@@ -52,7 +58,7 @@ export function parseSearchArgs(
   args: WebSearchArgs,
   maxQueries: number,
 ): string[] {
-  const queries = args.queries
+  const queries = searchTerms(args)
   if (queries.length === 0) throw new Error('queries must contain at least one query')
   if (queries.length > maxQueries) {
     const noun = maxQueries === 1 ? 'query' : 'queries'
@@ -113,7 +119,7 @@ export function formatSearchOutput(result: WebSearchResult): string {
  * @returns the generic card view (`kind: 'search'`) shown while the call runs.
  */
 export function presentSearchCall(args: WebSearchArgs): GenericCallView {
-  const title = args.queries.join(', ')
+  const title = searchTerms(args).join(', ')
   return { card: 'generic', title, kind: 'search', rawInput: title }
 }
 
@@ -241,7 +247,7 @@ export function presentSearchResult(args: WebSearchArgs, result: ToolResult): We
   return {
     card: 'web',
     kind: 'search',
-    title: args.queries.join(', '),
+    title: searchTerms(args).join(', '),
     sources: meta.sources,
     truncated: meta.truncated,
     ...meta.answer !== undefined ? { answer: meta.answer } : {},
@@ -366,9 +372,9 @@ export function applyWebSearchTool(
     name: 'web_search',
     description: 'Search the web for current information. Returns an optional summary answer and a list of source URLs.',
     parameters: {
+      query: { type: 'string', description: 'Single search query.' },
       queries: {
         type: 'array',
-        required: true,
         items: { type: 'string' },
         description: `1–${maxQueries} search queries; their results are merged.`,
       },

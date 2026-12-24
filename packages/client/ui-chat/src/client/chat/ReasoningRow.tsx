@@ -1,6 +1,6 @@
 /** Assistant reasoning disclosure, independent of Tool-call presentation. */
 import { memo, useMemo } from 'react'
-import { DisclosureRow, IconThinkOutlineRegular, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives'
+import { DisclosureRow, type LeadingHandleOptions, IconThinkOutlineRegular, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ChatViewSlotProps, UseDisclosure, UsePresentation } from '../contract/slots.ts'
 import { reasoningText } from '../reasoning-text.ts'
@@ -47,8 +47,9 @@ function latestCompletedParagraphFirstLine(text: string): string {
  * @returns the reasoning disclosure.
  */
 export const ReasoningRow = memo(function ReasoningRow({
-  text: rawText, running, textInteractionSource = false, usePresentation, useDisclosure, renderSlot, t,
+  text: rawText, running, leadingHandle, textInteractionSource = false, usePresentation, useDisclosure, renderSlot, t,
 }: {
+  leadingHandle?: LeadingHandleOptions | undefined
   text: string
   running: boolean
   textInteractionSource?: boolean
@@ -93,6 +94,7 @@ export const ReasoningRow = memo(function ReasoningRow({
     >
       {running && <span className={a11yCss.visuallyHidden}>{t('row.running')}</span>}
       <DisclosureRow
+        leadingHandle={leadingHandle}
         rowClassName={css.row}
         leadingClassName={css.leading}
         titleClassName={css.title}

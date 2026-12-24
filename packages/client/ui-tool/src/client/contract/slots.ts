@@ -2,6 +2,7 @@
 import type {
   HostObservable, InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime, SessionIdOf,
 } from '@deepseek-ai/dsh-client-ui-slots'
+import type { LeadingHandleOptions } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { RemoteHostFacts } from '@deepseek-ai/dsh-api-remotes/client'
 import type {
   OpenFileOptions, PreparingToolCall, StartedToolCall,
@@ -54,6 +55,8 @@ export interface ToolImagesOwnerProps {
 
 /** Standard owner currency supplied to every atomic Tool view. */
 export interface ToolCallCommonProps {
+  /** Optional handle of the owning root call; nested calls keep their native icons. */
+  leadingHandle?: LeadingHandleOptions | undefined
   /** Stable Hook; each invocation owns its open state and subscribes to enclosing-Turn resets. */
   useDisclosure: UseDisclosure
   /** Call identity, stable across all stages. */

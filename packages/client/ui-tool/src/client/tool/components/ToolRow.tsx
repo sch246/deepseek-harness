@@ -3,7 +3,7 @@ import clsx from 'clsx'
 import {
   CodeBlock, DiffBlock, DisclosureRow, IconInspectOutlineRegular, ReadBlock, SearchBlock,
   TerminalBlock, TextShimmer, WebBlock,
-  diffTotals,
+  diffTotals, type LeadingHandleOptions,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ContextMenuTriggerProps } from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type { PropsRenderSlots, TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
@@ -30,6 +30,8 @@ import { ExitCodeBadge } from './ExitCodeBadge.tsx'
 import css from './ToolRow.module.css'
 
 export interface ToolRowProps {
+  /** Optional native type-icon handle. */
+  leadingHandle?: LeadingHandleOptions | undefined
   /** Subscribe here, where the row owns its expanded body. */
   useDisclosure: UseDisclosure
   t: TranslateNS<'conversation'>
@@ -192,6 +194,7 @@ export const ToolRow = memo(function ToolRow({
   href,
   inspect,
   useDisclosure,
+  leadingHandle,
 }: ToolRowProps) {
   const { expanded, toggle: toggleExpand } = useDisclosure()
   const terminalLabels = useMemo(() => terminalBlockLabels(t), [t])
@@ -460,6 +463,7 @@ export const ToolRow = memo(function ToolRow({
     <div className={css.root} data-variant={variant} data-tool={toolName} data-state={state}>
       {status !== null && <span className={css.visuallyHidden}>{status}</span>}
       <DisclosureRow
+        leadingHandle={leadingHandle}
         rowClassName={css.row}
         leadingClassName={css.leading}
         titleClassName={css.title}

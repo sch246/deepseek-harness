@@ -4,7 +4,7 @@ import type {
   SessionAssistantStreamBaseline,
   SessionAssistantStreamFrame,
 } from '../../types.ts'
-import { expandAssistantStream } from '@deepseek-ai/dsh-llm/assistant-stream'
+import { expandAssistantStream, readContextOccupancy } from '@deepseek-ai/dsh-llm/assistant-stream'
 import type { AssistantStreamRecord } from '@deepseek-ai/dsh-llm/assistant-stream'
 import type { LlmAttemptId } from '@deepseek-ai/dsh-llm/brand'
 import type {
@@ -20,6 +20,7 @@ interface ActiveAttempt {
   readonly turn: number
   readonly step: number
   nextIndex: number
+  occupancy?: { used: number; size?: number }
 }
 
 /** One Web publication decision from the assistant stream fold. */
@@ -48,6 +49,19 @@ export class ClientAssistantStream {
   private publishedSeqs = new Set<number>()
   private durableCursor = -1
   private transientInGap = 0
+
+  /** Only a currently accepted attempt may override the settled meter. */
+  get liveContextOccupancy(): ActiveAttempt['occupancy'] {
+    return this.activeAttempt?.occupancy
+  }
+
+  private observeOccupancy(chunk: unknown): void {
+    const attempt = this.activeAttempt
+    const sample = readContextOccupancy(chunk)
+    if (attempt === undefined || sample === undefined) return
+    const size = sample.size ?? attempt.occupancy?.size
+    attempt.occupancy = size === undefined ? sample : { used: sample.used, size }
+  }
 
   /**
    * Replace the durable Web window and adopt an optional reconnect baseline.
@@ -81,6 +95,7 @@ export class ClientAssistantStream {
         opening.stream as unknown as readonly AssistantStreamRecord[],
       ).entries()) {
         this.transientInGap += 1
+        this.observeOccupancy(member.chunk)
         visible.push({
           type: 'transient',
           event: {
@@ -148,6 +163,7 @@ export class ClientAssistantStream {
         if (attempt === undefined || attempt.attemptId !== frame.attemptId) return undefined
         if (frame.index !== attempt.nextIndex) return { type: 'rebaseline' }
         attempt.nextIndex += 1
+        this.observeOccupancy(frame.chunk)
         this.transientInGap += 1
         return {
           type: 'transient',

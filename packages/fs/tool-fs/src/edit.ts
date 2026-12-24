@@ -5,6 +5,7 @@
  * @module @deepseek-ai/dsh-tool-fs/src/edit
  */
 
+import { fileFields, filePathOf } from './file-path.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { ToolArgsError, defineTool } from '@deepseek-ai/dsh-tools'
 import type { DiffCallView, DiffResultView, ToolResult } from '@deepseek-ai/dsh-tools'
@@ -29,7 +30,8 @@ interface EditInput {
  * the schema otherwise, so the validator rejects them before `execute`).
  */
 interface EditToolArgs {
-  file_path: string
+  path?: string
+  file_path?: string
   old_string: string
   new_string: string
   replace_all?: boolean
@@ -44,12 +46,12 @@ interface EditToolArgs {
  * @param args - the schema-validated raw tool arguments.
  * @returns the camelCased input with `replace_all` defaulted to false.
  */
-export function parseEditArgs(args: { file_path: string; old_string: string; new_string: string; replace_all?: boolean }): EditInput {
-  if (args.file_path.trim().length === 0) throw new ToolArgsError(['file_path must be a non-empty string'])
+export function parseEditArgs(args: { path?: string; file_path?: string; old_string: string; new_string: string; replace_all?: boolean }): EditInput {
+  const filePath = filePathOf(args)
   if (args.old_string.length === 0) throw new ToolArgsError(['old_string must be a non-empty string'])
   if (args.old_string === args.new_string) throw new ToolArgsError(['old_string and new_string must differ'])
   return {
-    filePath: args.file_path,
+    filePath,
     oldString: args.old_string,
     newString: args.new_string,
     replaceAll: args.replace_all ?? false,
@@ -86,11 +88,7 @@ export function applyEditTool(ctx: Context, sandbox: FsSandboxController): void 
     name: 'edit',
     description: 'Edit an existing UTF-8 text file by replacing literal text.',
     parameters: {
-      file_path: {
-        type: 'string', required: true,
-        description: 'Path to edit, resolved by the filesystem backend. '
-          + 'Provide `file_path` before `old_string` and `new_string` in the arguments.',
-      },
+      ...fileFields,
       old_string: { type: 'string', required: true, description: 'Literal text to replace.' },
       new_string: { type: 'string', required: true, description: 'Literal replacement text. Use an empty string to delete the match.' },
       replace_all: { type: 'boolean', description: 'Replace all matches. Defaults to false; when false, old_string must appear exactly once.' },
@@ -152,9 +150,9 @@ export function applyEditTool(ctx: Context, sandbox: FsSandboxController): void 
     presentCall(args): DiffCallView {
       return {
         card: 'diff',
-        title: `Edit ${args.file_path}`,
-        diffs: [{ path: args.file_path, oldText: args.old_string || null, newText: args.new_string }],
-        locations: [{ path: args.file_path }],
+        title: `Edit ${(args.path ?? args.file_path ?? '')}`,
+        diffs: [{ path: (args.path ?? args.file_path ?? ''), oldText: args.old_string || null, newText: args.new_string }],
+        locations: [{ path: (args.path ?? args.file_path ?? '') }],
       }
     },
     // Applied metadata replaces the call-time snippet; errors or malformed replay metadata use
@@ -163,7 +161,7 @@ export function applyEditTool(ctx: Context, sandbox: FsSandboxController): void 
       if (result.isError) return undefined
       const diffs = diffsFromMeta(result.meta)
       if (diffs === undefined) return undefined
-      return { card: 'diff', title: `Edit ${args.file_path}`, diffs }
+      return { card: 'diff', title: `Edit ${(args.path ?? args.file_path ?? '')}`, diffs }
     },
   }))
 }

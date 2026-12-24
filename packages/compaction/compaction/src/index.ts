@@ -31,6 +31,12 @@ declare module '@deepseek-ai/dsh-llm' {
 /** Why automatic policy is asking a backend to consider compaction. */
 export type CompactionTrigger = 'pressure' | 'context-overflow'
 
+// A queued command has no local summary or replacement span.
+/** Outcome of manual compaction, including an external agent's admission status. */
+export type ManualCompactionResult = CompactionResult | null | {
+  readonly disposition: 'queued' | 'unsupported' | 'unavailable'
+}
+
 /** Expected failure classes for an explicit idle-session compaction request. */
 export type ManualCompactionErrorCode =
   | 'busy'
@@ -153,7 +159,7 @@ export abstract class CompactionEngine extends Service {
    * @param agent - idle agent whose durable history should be compacted.
    * @param signal - cancellation scoped to this compaction request.
    * @param sourceCommandId - initiating command identity for a manual compaction.
-   * @returns the compaction result, or `null` when no safe useful range exists.
+   * @returns a local result, external admission status, or `null` when no safe useful range exists.
    * @throws {@link ManualCompactionError} for expected busy, agent-cancellation,
    * changed-span, summarization/shrink, commit-stage, or persistence failures;
    * an aborted request preserves its exact abort reason. Failed attempts remain
@@ -163,7 +169,7 @@ export abstract class CompactionEngine extends Service {
     agent: ManualCompactAgentContext,
     signal: AbortSignal,
     sourceCommandId?: CommandId,
-  ): Promise<CompactionResult | null>
+  ): Promise<ManualCompactionResult>
 
   /**
    * Forcibly compact a range of surface nodes into a single summary node.

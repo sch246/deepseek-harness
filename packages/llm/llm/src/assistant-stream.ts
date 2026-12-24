@@ -8,7 +8,23 @@
 import { assertNever, deepFreeze, snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
 import { BlockAssembler } from './assembler.ts'
 import type { ToolCallId } from './brand.ts'
-import type { ContentBlock, StreamChunk } from './types.ts'
+import type { ContentBlock, StreamChunk, TokenUsage } from './types.ts'
+
+/**
+ * Read an adapter's optional absolute occupancy sample independently of billing.
+ * @param chunk - raw Assistant chunk from a live frame or compact stream.
+ * @returns Valid token counts, omitting invalid or unknown capacity.
+ */
+export function readContextOccupancy(chunk: unknown): { used: number; size?: number } | undefined {
+  if (typeof chunk !== 'object' || chunk === null || !('type' in chunk) || chunk.type !== 'usage'
+    || !('contextOccupancy' in chunk)) return undefined
+  const sample = chunk.contextOccupancy
+  if (typeof sample !== 'object' || sample === null || !('used' in sample)) return undefined
+  const { used } = sample
+  if (typeof used !== 'number' || !Number.isSafeInteger(used) || used < 0) return undefined
+  const size = 'size' in sample ? sample.size : undefined
+  return typeof size === 'number' && Number.isSafeInteger(size) && size > 0 ? { used, size } : { used }
+}
 
 /** One model chunk paired with its original Session timestamp. */
 export interface TimedStreamChunk {
@@ -377,6 +393,20 @@ export function lastAssistantStreamChunk<T extends RawStreamChunkType>(
   for (let index = stream.length - 1; index >= 0; index -= 1) {
     const record = stream[index] as AssistantStreamRecord
     if (record.type === 'chunk' && record.chunk.type === type) return record.chunk as Extract<StreamChunk, { type: T }>
+  }
+  return undefined
+}
+
+/**
+ * Read the last billing sample, ignoring occupancy-only placeholders.
+ * @param stream - records from a single Assistant attempt.
+ * @returns Real usage, including zero usage, or undefined if none was reported.
+ */
+export function assistantStreamUsage(stream: readonly AssistantStreamRecord[]): TokenUsage | undefined {
+  for (let index = stream.length - 1; index >= 0; index -= 1) {
+    const record = stream[index]
+    if (record?.type !== 'chunk' || record.chunk.type !== 'usage') continue
+    if (!('contextOnly' in record.chunk && record.chunk.contextOnly === true)) return record.chunk.usage
   }
   return undefined
 }

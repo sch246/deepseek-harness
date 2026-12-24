@@ -31,9 +31,8 @@ export interface TokenUsageProjection {
  */
 export interface ContextPressureProjection {
   /**
-   * Provider-reported prompt size of the most recent request: uncached input
-   * plus cache reads and writes. Response output is excluded, so this does not
-   * grow as the current turn streams. Absent until a provider reports usage.
+   * Latest settled absolute occupancy, or uncached input plus cache reads and
+   * writes for adapters reporting only prompt usage. Absent before the first sample.
    */
   pressureTokens?: number
   /**

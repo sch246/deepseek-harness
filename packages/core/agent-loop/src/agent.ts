@@ -19,7 +19,7 @@ import type {
   RequestErrorAction,
 } from '@deepseek-ai/dsh-agent'
 import { AgentModel, agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
-import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall, ToolResultMessage } from '@deepseek-ai/dsh-llm'
 import {
   LlmError,
   createAssistantMessage,
@@ -36,11 +36,13 @@ import { renderContextSections, renderPrompt } from '@deepseek-ai/dsh-system-pro
 import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
 import { ToolActivationError, ToolBatchExecutionError } from '@deepseek-ai/dsh-tools'
 import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
+import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { ReactLoopInbox } from './inbox.ts'
 import { RuntimeContextProjection } from './runtime-context.ts'
 import { AssistantStreamAttempt } from './assistant-stream.ts'
 import { SystemPromptProjection } from './runtime-context.ts'
+import type { ContextMaterializeOutput, ContextToolEventMeta } from './context-provider.ts'
 
 /** Projected facts consumed by this driver; registration stays with the factory. */
 interface LoopProjections {
@@ -72,6 +74,8 @@ type PreparedStep =
     selection: Readonly<ModelSelection>
     /** Admission shared by the step's declarations and dispatch; the turn disposes it after the step. */
     toolSet: ResolvedToolSet
+    /** Non-human inbox message IDs claimed to wake Step 1 (native turn-trigger classification). */
+    wakingMessageIds: readonly string[]
   }
 
 /** Remove adapter-derived values before plugins propose the next request config. */
@@ -201,13 +205,19 @@ export class ReactLoopAgent implements Agent {
     }
   }
 
+  /** Reconcile cached turn count with any complete turns appended directly to the Session. */
+  private syncLastTurn(candidate: number): number {
+    const committed = this.loopCtx.agents?.turnBoundaryOf?.(this.session)?.lastTurn ?? 0
+    return Math.max(candidate, committed)
+  }
+
   runMaintenance<T>(job: (signal: AbortSignal) => Promise<T>): Promise<T> {
     if (this.phase.kind !== 'idle') throw new Error(`agent "${this.id}" already has active work`)
     const done = Promise.withResolvers<void>()
     const maintenance: Phase = {
       kind: 'maintenance',
       abort: new AbortController(),
-      lastTurn: this.phase.lastTurn,
+      lastTurn: this.syncLastTurn(this.phase.lastTurn),
       wakeRequested: false,
     }
     this.setPhase(maintenance)
@@ -216,7 +226,7 @@ export class ReactLoopAgent implements Agent {
       try {
         return await job(maintenance.abort.signal)
       } finally {
-        this.setPhase({ kind: 'idle', lastTurn: maintenance.lastTurn })
+        this.setPhase({ kind: 'idle', lastTurn: this.syncLastTurn(maintenance.lastTurn) })
         const cause = abortedCancelCause(maintenance.abort.signal)
         if (cause?.kind !== 'disposed' && maintenance.wakeRequested && this.inbox.hasPending) this.wakeDriver()
         done.resolve()
@@ -249,7 +259,7 @@ export class ReactLoopAgent implements Agent {
     this.setPhase({
       kind: 'running',
       abort: new AbortController(),
-      turn: this.phase.lastTurn,
+      turn: this.syncLastTurn(this.phase.lastTurn),
       step: 0,
       wakeRequested: false,
     })
@@ -280,7 +290,7 @@ export class ReactLoopAgent implements Agent {
       /* v8 ignore next -- kick owns a running phase until this driver boundary */
       if (this.phase.kind === 'running') {
         const { turn, wakeRequested } = this.phase
-        this.setPhase({ kind: 'idle', lastTurn: turn })
+        this.setPhase({ kind: 'idle', lastTurn: this.syncLastTurn(turn) })
         if (wakeRequested && this.inbox.hasPending) this.wakeDriver()
       }
     }
@@ -291,6 +301,10 @@ export class ReactLoopAgent implements Agent {
     if (this.phase.kind !== 'running') throw new Error(`agent "${this.id}": pre-step outside running phase`)
     const signal = this.phase.abort.signal
     const claimed = this.inbox.claim(target, position.turn)
+    const hasClaimedHuman = claimed.some(message => message.source.kind === 'user')
+    const wakingMessageIds: string[] = position.step === 1 && (target === 'next-turn' || !hasClaimedHuman)
+      ? claimed.filter(message => message.source.kind !== 'user').map(message => String(message.id))
+      : []
     const selection = this.model.current()
     if (selection === undefined) {
       throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`)
@@ -315,7 +329,7 @@ export class ReactLoopAgent implements Agent {
         toolSet.dispose()
         return decision
       }
-      return { ...decision, assembly, selection, toolSet }
+      return { ...decision, assembly, selection, toolSet, wakingMessageIds }
     } catch (error: unknown) {
       toolSet.dispose()
       throw error
@@ -337,15 +351,18 @@ export class ReactLoopAgent implements Agent {
     const phase = this.phase
     const { signal } = phase.abort
     signal.throwIfAborted()
-    const turn = phase.turn + 1
+    const turn = this.syncLastTurn(phase.turn) + 1
     try {
       this.session.append('turn/start', { turn })
     } catch (error: unknown) {
       this.throwError(error)
     }
     phase.turn = turn
+    const turnStartedAt = Date.now()
+    const turnRunId = `${this.session.id}:t${turn}:${randomUUID().slice(0, 8)}`
     let turnEnds: TurnEndReason | null = null
     let target: InboxTarget = 'next-turn'
+    const turnCursor: { id?: string } = {}
     try {
       while (true) {
         signal.throwIfAborted()
@@ -373,7 +390,11 @@ export class ReactLoopAgent implements Agent {
           try {
             // max-tokens is sticky: once any step hits the ceiling, later steps
             // that complete normally must not downgrade the turn outcome.
-            const stepEnd = await this.step(decision)
+            const stepOutcome = await this.step(decision, turnRunId, turnCursor)
+            if (stepOutcome.nextCursorId !== undefined) {
+              turnCursor.id = stepOutcome.nextCursorId
+            }
+            const stepEnd = stepOutcome.end
             // max-tokens stays sticky: a later completed step must not
             // downgrade the turn outcome.
             if (turnEnds === null || turnEnds.kind !== 'max-tokens') turnEnds = stepEnd
@@ -429,6 +450,23 @@ export class ReactLoopAgent implements Agent {
       } catch (error: unknown) {
         this.throwError(error)
       }
+      const rawContextProvider = this.loopCtx.get('contextProvider')
+      const contextProvider = rawContextProvider?.handlesSession(this.session.id)
+        ? rawContextProvider
+        : undefined
+      if (contextProvider?.onTurnEnded !== undefined && turnEnds !== null) {
+        await Promise.resolve(
+          contextProvider.onTurnEnded({
+            sessionId: this.session.id,
+            runId: turnRunId,
+            turn,
+            reason: turnEnds,
+            ...turnCursor.id === undefined ? {} : { cursorId: turnCursor.id },
+            startedAt: turnStartedAt,
+            finishedAt: Date.now(),
+          }),
+        ).catch(() => {})
+      }
     }
     if (!this.inbox.hasPending) return false
     phase.abort = new AbortController()
@@ -438,7 +476,11 @@ export class ReactLoopAgent implements Agent {
     return true
   }
 
-  private async step(decision: Extract<PreparedStep, { kind: 'enter' }>): Promise<StepEndReason | null> {
+  private async step(
+    decision: Extract<PreparedStep, { kind: 'enter' }>,
+    turnRunId: string,
+    turnCursor: { id?: string },
+  ): Promise<{ end: StepEndReason | null; nextCursorId?: string }> {
     /* v8 ignore next -- private callers establish the running phase before executing a step */
     if (this.phase.kind !== 'running') throw new Error(`agent "${this.id}": step outside running phase`)
     const { turn, step, abort: { signal } } = this.phase
@@ -446,8 +488,14 @@ export class ReactLoopAgent implements Agent {
 
     const { assembly } = decision
     const renderedPrompt = renderPrompt(assembly)
+    const rawContextProvider = this.loopCtx.get('contextProvider')
+    const contextProvider = rawContextProvider?.handlesSession(this.session.id)
+      ? rawContextProvider
+      : undefined
+    let stepCursorId = turnCursor.id
     let firstAttempt = true
     while (true) {
+      const attemptStartedAt = Date.now()
       const { config, preparedCall } = await this.prepareRequest(turn, step, decision.selection, signal)
       const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, {
         ...assembleContextFor(this, signal), modelSelection: decision.selection,
@@ -455,6 +503,8 @@ export class ReactLoopAgent implements Agent {
       const sections = renderContextSections(currentContext)
       const context = this.runtimeContext.project(sections)
       signal.throwIfAborted()
+      const priorSessionMessages =
+        firstAttempt && contextProvider !== undefined ? this.session.deriveMessages() : undefined
       const startsRequestSeries = firstAttempt && decision.startsRequestSeries === true
       const commits = this.systemPrompt.project(renderedPrompt, {
         inHistory: preparedCall?.systemPromptUpdate === 'in-history',
@@ -466,23 +516,89 @@ export class ReactLoopAgent implements Agent {
         this.session.append('system/message', { turn, step, message }, intent)
       }
       let contextAdmitted = false
+      const admittedMessages: Message[] = []
+      const newUserMessages: UserMessage[] = []
       if (firstAttempt) {
         for (const message of decision.messages) {
           if (message.source.kind === 'runtime-context') {
             if (context !== undefined && !contextAdmitted) {
               this.session.append('user/message', context, { surfaceOp: 'append' })
+              admittedMessages.push(context)
               contextAdmitted = true
             }
           } else {
             this.session.append('user/message', message, { surfaceOp: 'append' })
+            admittedMessages.push(message)
+            newUserMessages.push(message)
           }
         }
       }
       if (context !== undefined && !contextAdmitted) {
         this.session.append('user/message', context, { surfaceOp: 'append' })
+        if (firstAttempt) {
+          admittedMessages.push(context)
+        }
+      }
+      if (firstAttempt && contextProvider !== undefined) {
+        const lineage =
+          this.session.header.parentSession !== undefined || this.session.header.isSeeded
+            ? {
+                ...(this.session.header.parentSession !== undefined
+                  ? { parentSessionId: this.session.header.parentSession }
+                  : {}),
+                ...(this.session.header.isSeeded ? { isSeeded: true } : {}),
+              }
+            : undefined
+        const prepared = await contextProvider.prepareStep({
+          sessionId: this.session.id,
+          runId: turnRunId,
+          ...stepCursorId !== undefined ? { cursorId: stepCursorId } : {},
+          prepareKey: `${turnRunId}:s${step}`,
+          ...this.session.header.cwd === undefined ? {} : { cwd: this.session.header.cwd },
+          turn,
+          step,
+          renderedSystemPrompt: renderedPrompt,
+          ...context === undefined ? {} : { runtimeContext: context },
+          newUserMessages,
+          admittedMessages,
+          ...decision.wakingMessageIds.length > 0 ? { wakingMessageIds: decision.wakingMessageIds } : {},
+          ...priorSessionMessages !== undefined && priorSessionMessages.length > 0
+            ? { seedMessages: priorSessionMessages }
+            : {},
+          ...lineage !== undefined ? { lineage } : {},
+        })
+        if (prepared?.cursorId !== undefined) {
+          stepCursorId = prepared.cursorId
+          turnCursor.id = prepared.cursorId
+        }
       }
       firstAttempt = false
-      const request = this.buildRequest(config, preparedCall, assembly.tools, { turn, step }, startsRequestSeries, signal)
+      let materialized: ContextMaterializeOutput | undefined
+      if (contextProvider !== undefined) {
+        materialized = await contextProvider.materialize({
+          sessionId: this.session.id,
+          runId: turnRunId,
+          turn,
+          step,
+          ...stepCursorId !== undefined ? { cursorId: stepCursorId } : {},
+          renderedSystemPrompt: renderedPrompt,
+          ...context === undefined ? {} : { runtimeContext: context },
+          provider: config.provider,
+          model: config.model,
+        })
+        stepCursorId = materialized.cursorId
+        turnCursor.id = materialized.cursorId
+        signal.throwIfAborted()
+      }
+      const request = this.buildRequest(
+        config,
+        preparedCall,
+        assembly.tools,
+        { turn, step },
+        startsRequestSeries,
+        signal,
+        materialized?.messages,
+      )
       const live = new AssistantStreamAttempt(
         this.session.id,
         ++this.assistantAttemptCounter,
@@ -508,21 +624,59 @@ export class ReactLoopAgent implements Agent {
           if (signal.aborted) {
             const content = live.interruptedBlocks()
             if (content.length > 0) {
-              live.settle('assistant/message', () => this.session.append('assistant/message', {
-                turn,
-                step,
-                message: createAssistantMessage({
-                  content,
-                  source: {
+              const interruptedMessage = createAssistantMessage({
+                content,
+                source: {
+                  provider: request.provider,
+                  model: request.model,
+                  ...live.replayState === undefined ? {} : { replayState: live.replayState },
+                },
+              })
+              let interruptedSeq: number | undefined
+              live.settle('assistant/message', () => {
+                const seq = this.session.append('assistant/message', {
+                  turn,
+                  step,
+                  message: interruptedMessage,
+                  interrupted: true,
+                  ...live.usage === undefined ? {} : { usage: live.usage },
+                  stream: live.stream,
+                }, { surfaceOp: 'append' }).seq
+                interruptedSeq = seq
+                return seq
+              })
+              if (contextProvider !== undefined && materialized !== undefined) {
+                let abortedCommit: Awaited<ReturnType<typeof contextProvider.onStepCommitted>> | undefined
+                try {
+                  abortedCommit = await contextProvider.onStepCommitted({
+                    sessionId: this.session.id,
+                    runId: turnRunId,
+                    turn,
+                    step,
+                    cursorId: materialized.cursorId,
+                    commitKey: `${this.session.id}:t${turn}:s${step}:seq${interruptedSeq ?? live.attemptId}:aborted`,
+                    attemptId: String(live.attemptId),
                     provider: request.provider,
                     model: request.model,
-                    ...live.replayState === undefined ? {} : { replayState: live.replayState },
-                  },
-                }),
-                interrupted: true,
-                ...live.usage === undefined ? {} : { usage: live.usage },
-                stream: live.stream,
-              }, { surfaceOp: 'append' }).seq)
+                    requestMessages: materialized.messages,
+                    prefixHashes: materialized.prefixHashes,
+                    toolNames: assembly.tools.map(t => t.name),
+                    assistant: interruptedMessage,
+                    toolResults: [],
+                    ...live.usage === undefined ? {} : { usage: live.usage },
+                    finishReason: 'aborted',
+                    interrupted: true,
+                    startedAt: attemptStartedAt,
+                    finishedAt: Date.now(),
+                  })
+                } catch {
+                  abortedCommit = undefined
+                }
+                if (abortedCommit?.nextCursorId !== undefined) {
+                  stepCursorId = abortedCommit.nextCursorId
+                  turnCursor.id = abortedCommit.nextCursorId
+                }
+              }
             } else {
               live.settle(
                 'assistant/attempt',
@@ -577,36 +731,128 @@ export class ReactLoopAgent implements Agent {
             ...live.replayState !== undefined ? { replayState: live.replayState } : {},
           },
         })
+        let settledAssistantSeq: number | undefined
         live.settle(
           'assistant/message',
-          () => this.session.append('assistant/message', {
+          () => {
+            const seq = this.session.append('assistant/message', {
+              turn,
+              step,
+              message,
+              ...live.usage === undefined ? {} : { usage: live.usage },
+              stream: live.stream,
+            }, { surfaceOp: 'append' }).seq
+            settledAssistantSeq = seq
+            return seq
+          },
+        )
+        const commitKey = `${this.session.id}:t${turn}:s${step}:seq${settledAssistantSeq ?? live.attemptId}`
+        const commitStepToContext = async (
+          toolResults: readonly ToolResultMessage[],
+          finishReason: string,
+          toolEventMeta?: Readonly<Record<string, ContextToolEventMeta>>,
+        ): Promise<string | undefined> => {
+          if (contextProvider === undefined || materialized === undefined) return stepCursorId
+          const res = await contextProvider.onStepCommitted({
+            sessionId: this.session.id,
+            runId: turnRunId,
             turn,
             step,
-            message,
+            cursorId: materialized.cursorId,
+            commitKey,
+            attemptId: String(live.attemptId),
+            provider: request.provider,
+            model: request.model,
+            requestMessages: materialized.messages,
+            prefixHashes: materialized.prefixHashes,
+            toolNames: assembly.tools.map(t => t.name),
+            assistant: message,
+            toolResults,
+            ...toolEventMeta !== undefined && Object.keys(toolEventMeta).length > 0 ? { toolEventMeta } : {},
             ...live.usage === undefined ? {} : { usage: live.usage },
-            stream: live.stream,
-          }, { surfaceOp: 'append' }).seq,
-        )
-        if (finish.kind === 'max-tokens') return { kind: 'max-tokens' }
+            finishReason,
+            startedAt: attemptStartedAt,
+            finishedAt: Date.now(),
+          })
+          const nextId = res?.nextCursorId ?? stepCursorId
+          if (nextId !== undefined) {
+            stepCursorId = nextId
+            turnCursor.id = nextId
+          }
+          return nextId
+        }
+
+        if (finish.kind === 'max-tokens') {
+          const nextCursorId = await commitStepToContext([], 'max-tokens')
+          return {
+            end: { kind: 'max-tokens' },
+            ...(nextCursorId !== undefined ? { nextCursorId } : {}),
+          }
+        }
 
         const toolCalls = message.content.filter(block => block.type === 'tool-call')
-        if (toolCalls.length === 0) return { kind: 'completed' }
+        if (toolCalls.length === 0) {
+          const nextCursorId = await commitStepToContext([], 'completed')
+          return {
+            end: { kind: 'completed' },
+            ...(nextCursorId !== undefined ? { nextCursorId } : {}),
+          }
+        }
         const maxParallelToolCalls = this.loopCtx.agentLoop.config.maxParallelToolCalls.get()
+        const seqBeforeTools = this.session.seq
+        const collectNewToolResults = (): {
+          toolResults: ToolResultMessage[]
+          toolEventMeta: Record<string, ContextToolEventMeta>
+        } => {
+          const toolResults: ToolResultMessage[] = []
+          const toolEventMeta: Record<string, ContextToolEventMeta> = {}
+          for (const event of this.session.snapshotEvents(seqBeforeTools)) {
+            if (event.type !== 'tool/result') continue
+            const toolMsg = event.data.message
+            toolResults.push(toolMsg)
+            const callId = String(toolMsg.toolCallId)
+            if (callId.length > 0) {
+              const entry: { meta?: unknown; error?: unknown; content?: readonly unknown[] } = {}
+              if (event.data.meta !== undefined) entry.meta = event.data.meta
+              if (event.data.error !== undefined) entry.error = event.data.error
+              if (toolMsg.content.length > 0) entry.content = toolMsg.content
+              if (entry.meta !== undefined || entry.error !== undefined || entry.content !== undefined) {
+                toolEventMeta[callId] = entry
+              }
+            }
+          }
+          return { toolResults, toolEventMeta }
+        }
+        let toolExecResult: Awaited<ReturnType<typeof this.loopCtx.tools.execute>>
         try {
-          const result = await this.loopCtx.tools.execute({
+          toolExecResult = await this.loopCtx.tools.execute({
             calls: toolCalls, signal, agent: this, log: { turn, step },
             maxParallelToolCalls, toolSet: decision.toolSet,
           })
-          for (const context of result.additionalContexts) {
-            this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context])
-          }
-          return result.concluded ? { kind: 'completed' } : null
         } catch (error: unknown) {
+          const { toolResults: partialResults, toolEventMeta: partialMeta } = collectNewToolResults()
+          if (partialResults.length > 0) {
+            await commitStepToContext(partialResults, 'tool-error', partialMeta).catch(() => {})
+          }
           if (!(error instanceof ToolBatchExecutionError)) throw error
           for (const context of error.partial.additionalContexts) {
             this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context])
           }
           throw error.cause
+        }
+        // Keep context commit outside tool execution catch so a trace/commit failure never double-commits tool results.
+        const { toolResults, toolEventMeta } = collectNewToolResults()
+        const nextCursorId = await commitStepToContext(
+          toolResults,
+          toolExecResult.concluded ? 'completed' : 'tool-calls',
+          toolEventMeta,
+        )
+        for (const context of toolExecResult.additionalContexts) {
+          this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context])
+        }
+        return {
+          end: toolExecResult.concluded ? { kind: 'completed' } : null,
+          ...(nextCursorId !== undefined ? { nextCursorId } : {}),
         }
       } catch (error: unknown) {
         if (!live.ended) live.abandon()
@@ -666,6 +912,7 @@ export class ReactLoopAgent implements Agent {
     position: { turn: number; step: number },
     startsRequestSeries: boolean,
     signal: AbortSignal,
+    overrideMessages?: readonly Message[],
   ): GenerateOptions {
     const { session } = this
     const surfaceGeneration = session.surface.contentGeneration
@@ -731,7 +978,7 @@ export class ReactLoopAgent implements Agent {
 
     // canonicalHeader is shallow; append logs a detached snapshot, not these local values.
     deepFreeze(header)
-    const boundaryMessages = session.deriveMessages()
+    const boundaryMessages = overrideMessages !== undefined ? [...overrideMessages] : session.deriveMessages()
     for (const message of boundaryMessages) {
       if (this.frozenMessages.has(message)) continue
       deepFreeze(message)

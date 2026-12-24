@@ -38,7 +38,7 @@ export type ReadFamilyCard = Pick<ToolRowProps, 'read' | 'image' | 'renderSlot' 
  * @returns the assembled ToolRow.
  */
 export function readFamilyRow(
-  { toolName, block, cwd, home, openFile, resolveFilePath, sessionId, inspect, useDisclosure, t }: ReadFamilyRowProps,
+  { toolName, block, cwd, home, openFile, resolveFilePath, sessionId, inspect, leadingHandle, useDisclosure, t }: ReadFamilyRowProps,
   card: ReadFamilyCard,
   getTriggerProps: ContextMenuBindings['getTriggerProps'],
 ): ReactNode {
@@ -50,7 +50,7 @@ export function readFamilyRow(
         kind: 'file', value: { sessionId, path: resolveFilePath(path),
           ...(card.filePathLine === undefined ? {} : { line: card.filePathLine }) },
       }))}
-      useDisclosure={useDisclosure}
+      useDisclosure={useDisclosure} leadingHandle={leadingHandle}
       t={t}
       variant={model.variant}
       toolName={toolName}

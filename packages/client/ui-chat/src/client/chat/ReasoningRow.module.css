@@ -3,7 +3,7 @@
   flex-direction: column;
 }
 
-.root:not([data-expanded]) {
+.root:not([data-expanded]):not(:has([data-leading-handle-root])) {
   contain: size layout;
   height: calc(24px + var(--dsh-content-font-delta, 0px));
 }

@@ -62,6 +62,18 @@ function props(
   return fixture as ToolTreeProps
 }
 
+it('forwards a block handle only to its root keyed view and generic fallback', () => {
+  const block = { ...root('parent', { name: 'custom', argsRaw: '{}' }),
+    subCalls: [root('child', { name: 'custom', argsRaw: '{}' })] }
+  const owners: ToolCallOwnerProps[] = []
+  const leadingHandle = { label: 'Root handle', pinned: true }
+  const view = render(<ToolCallTree {...props(block, undefined, owners)} leadingHandle={leadingHandle} />)
+  expect(owners[0]?.leadingHandle).toBe(leadingHandle)
+  expect(owners[1]?.leadingHandle).toBeUndefined()
+  expect(view.container.querySelectorAll('[data-leading-handle]')).toHaveLength(1)
+  expect(view.getByRole('button', { name: 'Root handle' }).querySelector('svg')).toBeTruthy()
+})
+
 describe('ToolCallTree', () => {
   it('binds root and nested fallback files without a Markdown provider', () => {
     const block = { ...root('parent', { name: 'read', argsRaw: '{"file_path":"parent.ts"}' }),

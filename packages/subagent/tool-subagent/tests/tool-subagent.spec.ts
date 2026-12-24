@@ -437,7 +437,7 @@ describe('dsh-tool-subagent', () => {
     await ctx.plugin(SubagentRuntime)
     const backend = await mock.mountScriptedProvider(ctx, { name: 'mock' }) // fresh conversation (descriptor: false)
     await ctx.plugin(tool, { provider: 'mock' })
-    expect(ctx.tools.schemas().find(s => s.name === 'subagent')!.description).toContain('works in its own context')
+    expect(ctx.tools.schemas().find(s => s.name === 'subagent')!.description).toContain('works in its own fresh context')
 
     // Backend unloads (HMR shape): the tool must not outlive its provider.
     await backend.dispose()
@@ -493,7 +493,7 @@ describe('dsh-tool-subagent', () => {
     // unregistering (removed-event with another name) must not touch the tool.
     const other = await mock.mountScriptedProvider(ctx, { name: 'other', inheritsParentContext: true })
     expect(ctx.tools.schemas().filter(s => s.name === 'subagent')).toHaveLength(1)
-    expect(ctx.tools.schemas().find(s => s.name === 'subagent')!.description).toContain('works in its own context')
+    expect(ctx.tools.schemas().find(s => s.name === 'subagent')!.description).toContain('works in its own fresh context')
     await other.dispose()
     expect(ctx.tools.schemas().some(s => s.name === 'subagent')).toBe(true)
   })
@@ -501,9 +501,10 @@ describe('dsh-tool-subagent', () => {
   it('derives spawn-shaped wording from a fresh-conversation provider (default mock)', async () => {
     const ctx = await setup({ provider: 'mock' })
     const schema = ctx.tools.schemas().find(s => s.name === 'subagent')!
-    expect(schema.description).toContain('works in its own context')
+    expect(schema.description).toContain('works in its own fresh context')
     const props = (schema.parameters as { properties: Record<string, { description: string }> }).properties
-    expect(props['prompt']!.description).toContain('include everything it needs')
+    expect(props['prompt']!.description).toContain('trust it to gather what it needs')
+    expect(props['prompt']!.description).not.toContain('include everything it needs')
   })
 
   it('derives inherited-context wording from a seeded-conversation provider', async () => {
@@ -513,6 +514,7 @@ describe('dsh-tool-subagent', () => {
     }, { inheritsParentContext: true })
     const schema = ctx.tools.schemas().find(s => s.name === 'subagent')!
     expect(schema.description).toContain('inherits this conversation')
+    expect(schema.description).toContain('Do NOT use for independent review')
     expect(schema.description).not.toContain('does not see this conversation')
     expect(schema.description).not.toContain('Inspect options with `list_subagent_models`')
     const props = (schema.parameters as { properties: Record<string, { description: string }> }).properties

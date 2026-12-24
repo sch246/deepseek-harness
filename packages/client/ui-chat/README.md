@@ -10,6 +10,8 @@ Desktop product events use the optional [product analytics service](../product-a
 
 ## Summary
 
+Chat extensions may pass optional `leadingHandle` in the owner of `conversation.chat.node` or to the borrowed `ChatNodeSeat`. Native reasoning, context injections, and both Turn-trigger presentations forward it to the [shared handle](../ui-primitives/README.md#use-this-package). Tool-call nodes forward it to their root tool view. Extensions own pin state, menu, selection and drag callbacks; native rows own the icon and full-height rail layout. Custom tool views must explicitly support the optional handle.
+
 Use this package to render a browser chat from recorded Session conversations, including historical images, localized actions, and restored scroll position. Work-details modes control reasoning previews and process visibility without hiding Assistant replies; Verbose keeps completed-turn process rows visible. Local transcript and steering submissions appear immediately, remain in their original surface, and disappear atomically when authoritative Session records arrive, while queued submissions stay outside Chat. The package does not assemble or modify model requests.
 
 File-mention providers receive the viewed Session ID with the closing-turn owner, so links into inherited history can address the fork itself.
@@ -23,6 +25,7 @@ File-mention providers receive the viewed Session ID with the closing-turn owner
 - [Completed-turn footer](#completed-turn-footer)
 - [Turn Process Folding](#turn-process-folding)
 - [Grouped rendering](#grouped-rendering)
+- [Chat view extensions](#chat-view-extensions)
 - [Scroll ownership](#scroll-ownership)
 - [Model Experience](#model-experience)
 - [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
@@ -142,6 +145,13 @@ The Chat-node slot injects a reset-bound `useDisclosure` Hook for reasoning and 
 Process rows share one text and icon color in every Work details mode: tertiary at rest and secondary on hover, while error and warning text keeps its semantic color. Leading icons, disclosure chevrons, and their boxes scale with the content font-size delta.
 
 -----
+
+<a id="chat-view-extensions"></a>
+## Chat view extensions
+
+Client plugins inject `uiChatExtensions` and register a stable `ChatViewExtension.Wrapper` through `ctx.effect(() => ctx.uiChatExtensions.register(extension))`. Wrappers run in ascending priority order, with registration order breaking ties. Replacing an id keeps its position; an old registration's disposer cannot remove its replacement. Disposal publishes the new roster immediately and restores native rendering when no extension remains.
+
+Each wrapper receives the live Session and Chat inputs plus a stable host kit containing native row components, formatting helpers, and styles. It calls `children(null)` while inactive or supplies a view override; the first non-null override wins. Overrides can supply floating controls, a custom flow, a custom turn navigator, filtered native nodes and groups, reading anchors, and explicit history/folding policies. Optional fields preserve native behavior. Registration changes remount the wrapped viewport; top-level view hooks retain their order. Extensions borrow these primitives through injection and import only the public contract types from this package.
 
 <a id="scroll-ownership"></a>
 ## Scroll ownership

@@ -1,5 +1,5 @@
 /** Chat-owned Slot declarations and composed component props. */
-import type { RefObject } from 'react'
+import type { ReactNode, RefObject } from 'react'
 import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -8,7 +8,7 @@ import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import type {
   CommandNode, CompactionSummaryNode, ConversationLocationDataStore, ConversationTurnDataMap,
   TextInteractionGesture, TextInteractionSurface,
-  ConversationGroupData, GroupSnapshot,
+  ConversationGroupData, GroupKey, GroupSnapshot,
   MessageImageLoader, MessageImageSource, MessageImagesOwnerProps, RenderEntry, TurnLocation, UserTextFacts, UserTextInput,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {
@@ -17,7 +17,7 @@ import type {
 } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { ConnectionStateSource } from '@deepseek-ai/dsh-client-connection/client'
-import type { FileDragActions, MarkdownDelegateFenceInfo, MarkdownFileMentions, MarkdownLabels, TextLink, TextLinks } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { LeadingHandleOptions, FileDragActions, MarkdownDelegateFenceInfo, MarkdownFileMentions, MarkdownLabels, TextLink, TextLinks } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ContextMenuTriggerProps } from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type { ChatKey } from '../locale.ts'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
@@ -33,6 +33,7 @@ import type {
 } from './snapshot.ts'
 import type { TurnProcessSpec } from './turn-process.ts'
 import type { PerformanceUsageMode } from '../../chat-settings.ts'
+import type { ChatExtensionHostKit, ChatViewExtension } from './chat-extension.ts'
 
 /** Selector hook over the current Conversation binding's Chat target. */
 export type UseChat = SnapshotSelectorHook<ChatSnapshot>
@@ -276,6 +277,8 @@ export interface ChatNodeHookContext {
   readonly turnData: ConversationLocationDataStore<ConversationTurnDataMap> | undefined
   readonly disclosureReset: ObservableSnapshot<number>
   readonly useGroupAction: UseGroupAction
+  /** Optional controlled disclosure hook override. */
+  readonly useDisclosureOverride?: UseDisclosure | undefined
 }
 
 /** Slot-level Hook factories for keyed Chat renderers. */
@@ -303,6 +306,8 @@ export interface UserBeforeOwnerProps {
 
 /** Stable owner currency delivered to a keyed Chat renderer. */
 export interface ChatNodeOwnerProps {
+  /** Optional native type-icon handle, forwarded to reasoning/context/tool/trigger rows. */
+  leadingHandle?: LeadingHandleOptions | undefined
   /** Renderer-owned Node portion selected by the grouping Definition. */
   groupPart?: string
   cwd?: string | undefined
@@ -313,6 +318,20 @@ export interface ChatNodeOwnerProps {
   loadImage: MessageImageLoader
   /** Turn-process state when this Node belongs to a projected Turn. */
   turnProcess?: TurnProcessOwnerProps | undefined
+  /** Optional leading actions placed before time/copy in turn-tail's MessageIconActions. */
+  leadingTailActions?: ReactNode
+  /** Optional extra icon actions spliced into turn-tail's MessageIconActions. */
+  extraTailActions?: ReactNode
+  /** Optional trailing actions placed after endInfo in turn-tail's MessageIconActions. */
+  trailingTailActions?: ReactNode
+  /** Optional fallback usage indicator when native TurnTokenUsage is absent. */
+  fallbackUsageAction?: ReactNode
+  /** Optional override for turn-tail's data-actions-reveal behavior. */
+  tailActionsReveal?: 'always' | 'hover'
+  /** Optional controlled disclosure state for context / turn-trigger rows. */
+  disclosureOpen?: boolean
+  /** Optional controlled disclosure change callback for context / turn-trigger rows. */
+  onDisclosureOpenChange?: (open: boolean) => void
 }
 
 /** One attachment in the original user-message display order. */
@@ -389,6 +408,8 @@ export interface PerformanceUsageInjected {
 
 /** Business callbacks injected into the Chat view. */
 export interface ChatViewInjected {
+  /** Stable native presentation capabilities supplied to registered wrappers. */
+  readonly chatExtensionHostKit: ChatExtensionHostKit
   resolveTextLinks: TextLinks['resolve']
   openTextLink: (target: string, signal?: AbortSignal) => Promise<void>
   /** File preparation and failure callbacks owned by the file-drag plugin. */
@@ -400,6 +421,8 @@ export interface ChatViewInjected {
   hooks: {
     /** Live plugin IDs; removed plugins dismiss their active surface. */
     interactionIds: ObservableSnapshot<readonly string[]>
+    /** Registered view wrappers, published on registration and disposal. */
+    chatExtensions: ObservableSnapshot<readonly ChatViewExtension[]>
     /** Live presentation policy derived from the accepted work-details mode. */
     presentation: ObservableSnapshot<ChatPresentationPolicy>
   }
@@ -445,6 +468,12 @@ export interface ChatFlowOwnerProps extends Pick<ChatNodeOwnerProps,
   readonly pendingInputs: readonly (PendingSubmission | InboxState['next-step'][number])[]
   readonly lastInputTurn: number | undefined
   readonly deferCollapse: boolean
+  /** Optional flow replacement; omission renders native rows. */
+  readonly customFlowRenderer?: ((flowProps: ChatFlowSlotProps) => ReactNode) | undefined
+  /** Optional active-branch filtered group snapshots for raw mode projection. */
+  readonly filteredGroups?: ReadonlyMap<GroupKey, GroupSnapshot<ConversationGroupData<'chat'>>> | undefined
+  /** Optional active-branch filtered node overrides (e.g. partial assistant-step blocks) for raw mode projection. */
+  readonly filteredNodes?: ReadonlyMap<string, ChatNode> | undefined
 }
 
 /** Full props of the Chat-owned flow renderer. */

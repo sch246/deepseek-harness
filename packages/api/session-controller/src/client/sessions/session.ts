@@ -822,7 +822,9 @@ export class Session implements SessionFace {
     if (result?.type === 'publish') {
       const changed = this.appendLive(result.entry)
       if (result.retireAttemptId !== undefined) this.eventSource.settleAssistant(result.retireAttemptId)
-      if (changed || result.retireAttemptId !== undefined) this.notifier.markDirty()
+      if (changed || result.retireAttemptId !== undefined || result.entry.event.type === 'assistant/message') {
+        this.notifier.markDirty()
+      }
     } else if (result?.type === 'transient') {
       this.eventSource.append(result.entry)
       this.notifier.markDirty()
@@ -999,7 +1001,10 @@ export class Session implements SessionFace {
 
   private buildSnapshot(): SessionSnapshot {
     const identity = this.projections.values().subagent
+    const liveContextOccupancy = this.openState === 'open' && !this.removed
+      ? this.assistantStream.liveContextOccupancy : undefined
     return {
+      ...(liveContextOccupancy === undefined ? {} : { liveContextOccupancy }),
       sessionId: this.sessionId,
       pendingSubmissions: this.acceptedSubmissions,
       running: this.running,

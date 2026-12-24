@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import clsx from 'clsx'
 import {
   IconApiOutlineRegular, IconChevronDownOutlineRegular, IconChevronUpOutlineRegular, IconInspectOutlineRegular,
-  CommandText, TerminalBlock, TextShimmer,
+  CommandText, TerminalBlock, TextShimmer, LeadingHandle,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ToolCallViewProps } from '../../contract/slots.ts'
@@ -43,7 +43,9 @@ function stateStatus(state: ToolRowState, t: BashRowProps['t']): string | null {
  * @param props - tool call, Session sources, locale, and inspection callback.
  * @returns the Bash output row.
  */
-export const BashRow = memo(function BashRow({ toolName, block, sessionId, useSessions, inspect, useDisclosure, t }: BashRowProps) {
+export const BashRow = memo(function BashRow({
+  toolName, block, sessionId, useSessions, inspect, leadingHandle, useDisclosure, t,
+}: BashRowProps) {
   const model = useMemo(() => toolRowModel(toolName, block), [toolName, block])
   // An omitted shell workdir is the session workspace; relative values resolve
   // against it before reaching the terminal primitive.
@@ -93,7 +95,9 @@ export const BashRow = memo(function BashRow({ toolName, block, sessionId, useSe
       )
       : BASH_ICON
   return (
-    <div className={css.card}>
+    <div className={css.card} style={leadingHandle?.style}
+      data-leading-handle-root={leadingHandle !== undefined ? '' : undefined}>
+      {leadingHandle !== undefined && <LeadingHandle icon={BASH_ICON} handle={leadingHandle} />}
       <div
         className={css.root}
         data-sample="bash"
@@ -106,7 +110,7 @@ export const BashRow = memo(function BashRow({ toolName, block, sessionId, useSe
         onClick={expandable ? toggleExpand : undefined}
         onKeyDown={expandable ? toggleFromKeyboard : undefined}
       >
-        <span className={css.leading}>{leading}</span>
+        {leadingHandle === undefined && <span className={css.leading}>{leading}</span>}
         {status !== null && <span className={css.visuallyHidden}>{status}</span>}
         <TextShimmer active={running}>
           <TextShimmer className={css.title}>{t(model.titleKey)}</TextShimmer>

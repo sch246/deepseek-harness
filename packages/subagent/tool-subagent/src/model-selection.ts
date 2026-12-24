@@ -19,11 +19,14 @@ export const AllowedModelRouteSchema: z<AllowedModelRoute> = z.object({
   model: z.string().min(1).required(),
 })
 
-/** Exact routes authorized for one Session. */
-export interface ModelSelectionPolicy {
-  /** Exact provider/model routes authorized for explicit selection. */
-  readonly routes: readonly AllowedModelRoute[]
-}
+/** Exact routes authorized for one Session, or unrestricted selection across all registered routes. */
+export type ModelSelectionPolicy =
+  | { readonly allowAll: true }
+  | {
+      /** Exact provider/model routes authorized for explicit selection. */
+      readonly routes: readonly AllowedModelRoute[]
+      readonly allowAll?: false
+    }
 
 /**
  * Stable identity for one provider/model pair.
@@ -140,10 +143,11 @@ export function assertAllowedModelSelection(
   parentOptions: AgentOptions,
   route: AllowedModelRoute,
 ): void {
+  if (policy?.allowAll === true) return
   const { provider, model } = route
   const allowed = policy === undefined
     ? provider === parentOptions.provider && model === parentOptions.model
-    : policy.routes.some(route => route.provider === provider && route.model === model)
+    : policy.routes.some(candidate => candidate.provider === provider && candidate.model === model)
   if (allowed) return
   throw new Error(`child LLM route "${provider}/${model}" is not allowed for this Session`
     + (policy === undefined

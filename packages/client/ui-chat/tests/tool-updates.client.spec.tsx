@@ -33,6 +33,19 @@ describe.each([
   })
 })
 
+it('exposes an independent native context handle while retaining title disclosure', () => {
+  const view = render(<ContextInjectionRow content={[{ type: 'text', text: 'Context body' }]}
+    source={{ kind: 'custom' }} producer={{ role: 'inject', label: 'custom' }} form={null}
+    t={makeTranslate(en, commonEn)} leadingHandle={{ label: 'Context handle' }} />)
+  const handle = view.getByRole('button', { name: 'Context handle' })
+  const icon = handle.querySelector('svg')?.outerHTML
+  fireEvent.click(handle)
+  expect(view.queryByText('Context body')).toBeNull()
+  fireEvent.click(view.container.querySelector('[data-disclosure-row]')!)
+  expect(view.getByText('Context body')).toBeTruthy()
+  expect(handle.querySelector('svg')?.outerHTML).toBe(icon)
+})
+
 it.each([
   ['tool-addition', 'Tool added: last_tool'],
   ['tool-removal', 'Tool removed: last_tool'],

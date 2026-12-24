@@ -510,6 +510,20 @@ describe('BashRow terminal card', () => {
     t,
   } as BashRowProps)
 
+  it('keeps its Bash type icon in the external handle while the terminal expands', () => {
+    const click = vi.fn<(event: import('react').MouseEvent<HTMLButtonElement>) => void>()
+    const view = render(<BashRow {...rowProps(settled())}
+      leadingHandle={{ label: 'Bash handle', buttonProps: { onClick: click } }} />)
+    const handle = view.getByRole('button', { name: 'Bash handle' })
+    const icon = handle.querySelector('svg')?.outerHTML
+    fireEvent.click(handle, { shiftKey: true })
+    expect(click.mock.calls[0]?.[0].shiftKey).toBe(true)
+    expect(view.queryByText(/a\.ts/)).toBeNull()
+    fireEvent.click(view.container.querySelector('[data-expandable]')!)
+    expect(view.getByText('a.ts  b.ts', RAW)).toBeTruthy()
+    expect(handle.querySelector('svg')?.outerHTML).toBe(icon)
+  })
+
   it('collapses to the summary row; the whole row toggles the command output', () => {
     const view = render(<BashRow {...rowProps(settled())} />)
     expect(view.getByText('List files')).toBeTruthy()

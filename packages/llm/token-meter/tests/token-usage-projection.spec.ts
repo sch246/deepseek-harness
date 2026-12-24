@@ -439,6 +439,31 @@ describe('contextPressure session projection', () => {
     expect(changed).toContain('contextPressure')
   })
 
+  it('anchors absolute occupancy after the answer without replacing cumulative billing', async () => {
+    const { ctx, session } = await harness()
+    startStep(session, 1, 1)
+    recordContext(session, 'small', 64_000)
+    const usage = { inputTokens: 900_000, cacheReadTokens: 7_000, outputTokens: 10 }
+    const chunk = { type: 'usage' as const, usage, contextOccupancy: { used: 321, size: 1000 } }
+    session.append('assistant/message', {
+      stream: [{ type: 'chunk', time: 0, chunk }], turn: 1, step: 1, usage,
+      message: createMessage({ role: 'assistant', content: [{ type: 'text', text: 'An answer' }],
+        source: { kind: 'model', provider: 'mock', model: 'mock' } }),
+    }, { surfaceOp: 'append' })
+    const expected = { pressureTokens: 321, projectedTokens: 321, contextWindow: 1000 }
+    expect(pressure(ctx, session)).toEqual(expected)
+    expect(ctx.sessionProjections.viewCheckpoint(ctx.sessionProjections.checkpoint(session)).contextPressure).toEqual(expected)
+    const totals = projected(ctx, session)
+    expect(totals).toEqual({ ...ZERO, uncachedInputTokens: 900_000, cacheReadTokens: 7_000, outputTokens: 10 })
+    const placeholder = { ...chunk, contextOnly: true, usage: { inputTokens: 0, outputTokens: 0 },
+      contextOccupancy: { used: 0 } }
+    session.append('assistant/attempt', { turn: 1, step: 1, stream: [{ type: 'chunk', time: 1, chunk: placeholder }] })
+    expect(pressure(ctx, session)).toEqual({ pressureTokens: 0, projectedTokens: 0, contextWindow: 1000 })
+    expect(projected(ctx, session)).toEqual(totals)
+    usageChunk(session, { inputTokens: 30, outputTokens: 1 }, 1, 2)
+    expect(pressure(ctx, session).pressureTokens).toBe(30)
+  })
+
   it('restores from a JSON checkpoint and unregisters with the token-meter fiber', async () => {
     const { ctx, session, meterFiber } = await harness()
     startStep(session, 1, 1)
@@ -447,7 +472,7 @@ describe('contextPressure session projection', () => {
     const checkpoint = JSON.parse(JSON.stringify(
       ctx.sessionProjections.checkpoint(session),
     )) as ReturnType<typeof ctx.sessionProjections.checkpoint>
-    expect(checkpoint.contextPressure?.ver).toBe(5)
+    expect(checkpoint.contextPressure?.ver).toBe(6)
 
     await meterFiber.dispose()
     expect(ctx.sessionProjections.snapshot(session).values).not.toHaveProperty('contextPressure')

@@ -66,10 +66,19 @@ async function executeCompact(
   try {
     const result = await ctx.compaction.compactNow(invocation.agent, invocation.signal, invocation.commandId)
     if (result === null) return { kind: 'success', text: 'No compactable history yet.' }
+    if ('disposition' in result) {
+      switch (result.disposition) {
+        case 'queued': return { kind: 'success', text: '已将 /compact 加入外部代理的队列，请查看代理回复确认结果。' }
+        case 'unsupported': return { kind: 'error', text: '当前外部代理不支持 /compact。' }
+        case 'unavailable': return { kind: 'error', text: '无法确认当前模型的压缩能力，请确认模型后重试。' }
+      }
+    }
     return {
       kind: 'success',
       text: `Compacted ${result.shadowedSeqs.length} history items (~${result.shadowedTokenCount} tokens).`,
-      sourceEventSeq: result.summarySeq,
+      // External folds have no native compaction/summary event. Their display
+      // anchor can be command/run, which cannot be a command result source.
+      ...result.compactionId.startsWith('external:') ? {} : { sourceEventSeq: result.summarySeq },
     }
   } catch (error: unknown) {
     if (invocation.signal.aborted) return { kind: 'error', text: 'Compaction cancelled.' }

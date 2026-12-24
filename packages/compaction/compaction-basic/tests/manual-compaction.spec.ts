@@ -428,6 +428,7 @@ describe('compactNow transaction and failure classification', () => {
     const result = await compact.compactNow(agent, SIGNAL, commandId)
 
     expect(result).not.toBeNull()
+    if (result && 'disposition' in result) throw new Error('expected a local summary')
     expect(result?.sourceCommandId).toBe(commandId)
     expect(flushes()).toBe(1)
     expect(session.snapshotEvents().filter(event => event.type === 'turn/start').at(-1)?.data.turn).toBe(7)
@@ -732,6 +733,7 @@ describe('compactNow transaction and failure classification', () => {
     const result = await compact.compactNow(agent, SIGNAL)
 
     expect(result).not.toBeNull()
+    if (result && 'disposition' in result) throw new Error('expected a local summary')
     expect(session.snapshotEvents().some(event => event.type === 'turn/start')).toBe(false)
     expect(session.snapshotEvents().find(event => event.type === 'compaction/start')?.data)
       .toEqual({ compactionId: result?.compactionId, turn: null })
@@ -938,4 +940,30 @@ describe('compactNow transaction and failure classification', () => {
     compact.gate = undefined
     await expect(region).resolves.toMatchObject({ shadowedSeqs: nodes.slice(0, 2) })
   })
+})
+
+it('runs an external compact command as a separate user turn and accepts the next normal prompt', async () => {
+  const { ctx, agent, compact, adapter } = await loopHarness()
+  try {
+    ctx.provide('contextProvider', {
+      handlesSession: () => false,
+      resolveCompaction: async () => 'external',
+      prepareStep: () => undefined,
+      materialize: () => { throw new Error('unexpected projection') },
+      onStepCommitted: () => undefined,
+    })
+    await seedHistory({ ctx, agent, compact, adapter, log: [] })
+    const outcome = await compact.compactNow(agent, SIGNAL, CommandId('forward'))
+    expect(outcome).toEqual({ disposition: 'queued' })
+    await agent.whenIdle()
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+    expect(adapter.requests).toHaveLength(3)
+    expect(adapter.requests[1]?.at(-1)).toMatchObject({ role: 'user', content: [{ type: 'text', text: '/compact' }] })
+    expect(adapter.requests[2]?.at(-1)).toMatchObject({ role: 'user', content: [{ type: 'text', text: 'hello' }] })
+    expect(agent.session.snapshotEvents().filter(e => e.type === 'assistant/message')).toHaveLength(3)
+    expect(compact.calls).toHaveLength(0)
+  } finally {
+    await ctx.fiber.dispose()
+  }
 })

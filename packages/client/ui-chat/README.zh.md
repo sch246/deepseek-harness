@@ -10,6 +10,8 @@ kind: "package-reference"
 
 ## 概述
 
+Chat 扩展可在 `conversation.chat.node` 的 owner 或借用的 `ChatNodeSeat` 上传可选 `leadingHandle`。原生思考、上下文注入和两种轮次触发通知展示均将其传给[共用把手](../ui-primitives/README.zh.md#use-this-package)，工具调用节点则传给根工具视图。扩展负责钉住状态、菜单、选区与拖拽回调；宿主行负责类型图标及全高外轨布局。自定义工具视图需要显式支持此可选配置。
+
 使用本包可在浏览器中渲染已记录的 Session 对话，包括历史图片、本地化操作和滚动位置恢复。工作步骤展示模式控制思考预览与过程显隐，不隐藏 Assistant 回复；完全展开模式保持已完成轮次的过程行可见。本地 transcript（文本记录）与 steering（中途引导）提交会立即显示并保留在原区域，在权威会话记录到达时原子地消失，而排队中的提交始终不进入 Chat。本包不组装或修改模型请求。
 
 文件提及提供方同时接收当前查看的会话 ID 与收尾轮次的属主信息，因此继承历史中的链接可以指向 fork 自身。
@@ -23,6 +25,7 @@ kind: "package-reference"
 - [已完成轮次的页脚](#completed-turn-footer)
 - [轮次过程折叠](#turn-process-folding)
 - [分组渲染](#grouped-rendering)
+- [聊天视图扩展](#chat-view-extensions)
 - [滚动归属](#scroll-ownership)
 - [模型体验](#model-experience)
 - [已知限制与暂缓事项](#known-limitations-and-deferred-work)
@@ -142,6 +145,13 @@ Chat 节点 slot 为推理与工具注入绑定重置来源的 `useDisclosure` �
 过程行的文字与图标在所有工作过程展示模式下共用一种颜色：默认 tertiary、悬停 secondary，错误与警告文字保留语义色。前置图标、折叠箭头及其容器随正文字号增量缩放。
 
 -----
+
+<a id="chat-view-extensions"></a>
+## 聊天视图扩展
+
+客户端插件注入 `uiChatExtensions`，并通过 `ctx.effect(() => ctx.uiChatExtensions.register(extension))` 注册稳定的 `ChatViewExtension.Wrapper`。包装器按优先级升序执行，同优先级保留注册顺序。同 id 替换不移动原位置，旧注册的 disposer 不会移除替代注册。注销会立即发布新列表；所有扩展移除后恢复原生渲染。
+
+每个包装器接收实时 Session 与 Chat 数据，以及包含原生行组件、格式化函数和样式的稳定 host kit。不激活时调用 `children(null)`，激活时提供视图覆盖；按顺序首个非 null 覆盖生效。覆盖可以提供浮动控件、自定义消息流、自定义导航轨、过滤后的原生节点与分组、阅读锚点，以及显式的历史分页和折叠策略。省略的字段保留原生行为。注册变化会重新挂载被包装的视口，但顶层视图 hooks 顺序保持不变。扩展通过注入借用这些原语，仅从本包导入公开契约类型。
 
 <a id="scroll-ownership"></a>
 ## 滚动归属

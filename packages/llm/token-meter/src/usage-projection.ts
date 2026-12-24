@@ -3,7 +3,7 @@
  */
 
 import { z } from 'zod'
-import { lastAssistantStreamChunk, type TokenUsage } from '@deepseek-ai/dsh-llm'
+import { assistantStreamUsage, lastAssistantStreamChunk, readContextOccupancy, type TokenUsage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-llm-retry/types'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -82,7 +82,7 @@ const pressureFrom = (usage: TokenUsage): number =>
 function usageOf(event: SessionEvent): TokenUsage | undefined {
   if (event.type === 'assistant/message' && event.data.usage !== undefined) return event.data.usage
   if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') return undefined
-  return lastAssistantStreamChunk(event.data.stream, 'usage')?.usage
+  return assistantStreamUsage(event.data.stream)
 }
 
 /** The context-pressure state schema and source of its inferred type. */
@@ -110,7 +110,7 @@ export type ContextPressureState = z.infer<typeof contextPressureStateSchema>
  */
 export const tokenUsageProjectionDefinition = {
   key: 'tokenUsage',
-  stateVersion: 2,
+  stateVersion: 3,
   stateSchema: tokenUsageStateSchema,
   init: () => ({ totals: zeroBuckets(), last: null }),
   apply: (state, event) => {
@@ -146,13 +146,9 @@ export const tokenUsageProjectionDefinition = {
 /**
  * Token-meter's context-occupancy projection unit.
  *
- * Independent last-wins slots: the newest usage sample supplies the provider
- * numerator, the newest `request/context` record the denominator. Both are
- * whole values, so replay order alone decides the result and no cross-field
- * consistency is claimed — the pair is explicitly not one atomic request
- * observation (see {@link ContextPressureProjection}).
- *
- * `pressureTokens` is prompt-side only, so it holds still while a turn streams
+ * An absolute occupancy sample overrides prompt usage and optionally capacity.
+ * Otherwise the last request capacity and prompt usage are independent.
+ * Prompt-side pressure holds still while a turn streams
  * and steps forward once the next request reports its usage. Because nothing
  * but a request reports usage, it also cannot see a compaction: the fold
  * therefore carries a running surface total alongside it and publishes
@@ -166,7 +162,7 @@ export const tokenUsageProjectionDefinition = {
  */
 export const contextPressureProjectionDefinition = {
   key: 'contextPressure',
-  stateVersion: 5,
+  stateVersion: 6,
   stateSchema: contextPressureStateSchema,
   init: () => ({ surfaceTokens: 0 }),
   apply: (state, event) => {
@@ -183,8 +179,19 @@ export const contextPressureProjectionDefinition = {
         }
       }
     }
-    const usage = usageOf(event)
-    if (usage !== undefined) {
+    const sample = event.type === 'assistant/message' || event.type === 'assistant/attempt'
+      ? readContextOccupancy(lastAssistantStreamChunk(event.data.stream, 'usage'))
+      : undefined
+    const usage = sample === undefined ? usageOf(event) : undefined
+    if (sample !== undefined) {
+      // Absolute occupancy already includes this response. Only later surface changes adjust it.
+      next = {
+        ...next,
+        pressureTokens: sample.used,
+        sampledSurfaceTokens: next.surfaceTokens + fold.deltaTokens,
+        ...(sample.size === undefined ? {} : { contextWindow: sample.size }),
+      }
+    } else if (usage !== undefined) {
       const pressureTokens = pressureFrom(usage)
       if (pressureTokens !== next.pressureTokens || next.sampledSurfaceTokens !== next.surfaceTokens) {
         next = { ...next, pressureTokens, sampledSurfaceTokens: next.surfaceTokens }

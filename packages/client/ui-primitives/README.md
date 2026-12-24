@@ -9,6 +9,8 @@ English | [中文](README.zh.md)
 
 ## Summary
 
+`DisclosureRow.leadingHandle` opts into an always-visible native type-icon handle. `LeadingHandleOptions` supplies a localized `label`, `pinned`, `buttonRef`, standard gesture `buttonProps`, and rail CSS variables through `style`. The icon remains visible while expanded; handle clicks never implicitly toggle disclosure. The full-height rail emits `data-leading-handle-rail`; its sticky 22px button emits `data-leading-handle` and `data-pinned` when pinned. Variables under `--dsh-leading-handle-` are `left` (−28px), `rail-width` (28px), `size` (22px), `icon-size` (14px), `sticky-top` (0px), `z-index` (4), and `pinned-color` (success token). Below 440px, `narrow-left` defaults to 0px and `narrow-inset` to 28px. An owner that already reserves a rail overrides both narrow variables. Standalone `LeadingHandle` parents carry `data-leading-handle-root` to establish positioning across the entire body. Omission preserves native icons, hover chevrons, and disclosure gestures.
+
 Use `dsh-client-ui-primitives` to build web-client controls and render agent output with shared React UI. It includes standard controls, icons, anchored overlays, and renderers for Markdown with TeX, terminal output, file reads, diffs, search, web retrieval, and JSON. The renderers handle untrusted model output by dropping raw HTML, restricting links, and parsing ANSI escape sequences. The components import no Cordis runtime; callers supply localized labels, and theme-facing colors use `--dsw-*` design tokens.
 
 ## Table of Contents

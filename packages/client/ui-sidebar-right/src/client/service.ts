@@ -577,6 +577,7 @@ export class SidebarRightController implements ISidebarRight, ISidebarRightClien
   private disposed = false
   private readonly requestEntries = new WeakMap<object, { source: SessionId; entry: Promise<SidebarRightNavigation> }>()
   private readonly pendingCallbacks = new Map<TabId, SidebarRightContentCallbacks>()
+  private readonly pendingReplaceOpens = new Map<TabId, Promise<SidebarRightOpenResult>>()
   private readonly contentCallbacks = new WeakMap<TabOccurrence, SidebarRightContentCallbacks>()
   private readonly status = createSnapshotStore<ReadonlyMap<TabId, SidebarRightContentStatus>>(new Map())
   readonly contentStatus: ObservableSnapshot<ReadonlyMap<TabId, SidebarRightContentStatus>> = this.status
@@ -1006,6 +1007,7 @@ export class SidebarRightController implements ISidebarRight, ISidebarRightClien
     this.disposed = true
     this.invalidateRequests()
     this.operations.clear()
+    this.pendingReplaceOpens.clear()
     for (const release of this.lifecycleReleases) release()
     for (const attempt of this.restoring.values()) attempt.controller.abort(STALE_REQUEST)
     this.restoring.clear()
@@ -1179,15 +1181,26 @@ export class SidebarRightController implements ISidebarRight, ISidebarRightClien
    */
   closeIn(sessionId: SessionId, tabId: TabId): void {
     if (this.publishing) throw new Error('Sidebar prepared publication cannot reenter the native writer')
-    const target = this.targetForTabId(tabId)
-    if (target !== undefined) {
-      if (target.occurrence?.sessionId !== sessionId) return
-      this.consume(this.closeCaptured(target, false, this.mounted.getSnapshot() === target.sessionId))
+    const closeNow = (): void => {
+      const target = this.targetForTabId(tabId)
+      if (target !== undefined) {
+        if (target.occurrence?.sessionId !== sessionId) return
+        this.consume(this.closeCaptured(target, false, this.mounted.getSnapshot() === target.sessionId))
+        return
+      }
+      const surface = this.surfaceFor(sessionId)
+      if (surface === undefined || surface.layout.tabs[tabId] === undefined || !canCloseTab(surface, tabId)) return
+      this.consume(this.closeCaptured(this.capture(sessionId, tabId), false, false))
+    }
+    const pendingOpen = this.pendingReplaceOpens.get(tabId)
+    if (pendingOpen !== undefined) {
+      this.consume(pendingOpen.then((outcome) => {
+        if (this.disposed || outcome.status !== 'opened' || outcome.tabId === tabId) return
+        closeNow()
+      }))
       return
     }
-    const surface = this.surfaceFor(sessionId)
-    if (surface === undefined || surface.layout.tabs[tabId] === undefined || !canCloseTab(surface, tabId)) return
-    this.consume(this.closeCaptured(this.capture(sessionId, tabId), false, false))
+    closeNow()
   }
 
   private capture(sessionId: SessionId, tabId: TabId): SidebarRightTarget {
@@ -1339,7 +1352,7 @@ export class SidebarRightController implements ISidebarRight, ISidebarRightClien
     if (finalReplaced !== undefined && revealed === undefined) approvals.push(this.approval(sessionId, finalReplaced, 'replace'))
     const destination = revealed === undefined ? undefined : layout?.tabs[revealed]
     if (destination !== undefined) approvals.push(this.approval(sessionId, destination, 'navigate'))
-    return this.perform(sessionId, foreground, { ...request, sourceSessionId }, approvals, (operation) => {
+    const result = this.perform(sessionId, foreground, { ...request, sourceSessionId }, approvals, (operation) => {
       const apply = () => this.approve(operation, sessionId, approvals, { address, params }, () => operation.commit(() => {
         let result: SidebarRightOpenResult = { status: 'stale' }
         if (focus) this.host.openWithFocus(sessionId, () => { result = commit(); return result.status === 'opened' ? result.paneId : undefined })
@@ -1350,6 +1363,18 @@ export class SidebarRightController implements ISidebarRight, ISidebarRightClien
       const ready = this.retainOperationSource(sourceSessionId, operation)
       return ready instanceof Promise ? ready.then(apply) : apply()
     }, target, existingOperation)
+    if (finalReplaced !== undefined && result instanceof Promise) {
+      const replacedId = finalReplaced.id
+      const settled: Promise<SidebarRightOpenResult> = result.then(
+        outcome => outcome,
+        () => ({ status: 'stale' as const }),
+      )
+      this.pendingReplaceOpens.set(replacedId, settled)
+      void settled.finally(() => {
+        if (this.pendingReplaceOpens.get(replacedId) === settled) this.pendingReplaceOpens.delete(replacedId)
+      })
+    }
+    return result
   }
 
   /**

@@ -25,6 +25,8 @@ English | [中文](README.zh.md)
 <a id="use-this-package"></a>
 ## Use this package
 
+For an external agent that supports `/compact`, the backend queues the command as a user turn. Read the external reply to confirm completion. An unsupported command or failed capability lookup leaves history intact.
+
 Type `/compact` in a chat UI when the conversation has grown long and you want to condense it immediately. The shipped `dsh` base mounts the command next to the default backend, so it is usually already available.
 
 ### Using the command

@@ -7,6 +7,7 @@
 
 import { Context, FiberState, getTraceable, Service, symbols } from '@deepseek-ai/cordis'
 import type { Fiber } from '@deepseek-ai/cordis'
+import { z } from 'zod'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { isPromise } from 'node:util/types'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
@@ -245,6 +246,12 @@ interface FactorySlot {
  */
 export class AgentRegistry extends Service {
   static inject = ['sessionProjections']
+  static Config = z.object({
+    modelSwitchNotice: z.enum(['last-request', 'previous-assistant', 'off']).default('last-request'),
+  }).prefault({})
+
+  /** History used by scoped model-switch listeners. */
+  readonly modelSwitchNotice: z.output<typeof AgentRegistry.Config>['modelSwitchNotice']
 
   private turnBoundaryProjectionHandle!: ProjectionHandle<TurnBoundaryProjection>
   private store = new Map<SessionId, AgentEntry>()
@@ -256,8 +263,9 @@ export class AgentRegistry extends Service {
   private initiatorDrain: PromiseWithResolvers<void> | undefined
   private initiatorDisposal: Promise<void> | undefined
 
-  constructor(ctx: Context) {
+  constructor(ctx: Context, config = AgentRegistry.Config.parse({})) {
     super(ctx, 'agents')
+    this.modelSwitchNotice = config.modelSwitchNotice
     ctx.inject(['typert'], (typeCtx) => {
       typeCtx.typert.lookups.register('agent', {
         parameter: 'agent',

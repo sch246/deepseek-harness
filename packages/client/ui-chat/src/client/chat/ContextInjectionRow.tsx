@@ -1,12 +1,14 @@
 import { useState } from 'react'
 import type { ChatViewSlotProps } from '../contract/slots.ts'
-import { DisclosureRow, IconBrowseOutlineRegular, IconContextInjectionOutlineRegular, ReferenceIconRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { DisclosureRow, type LeadingHandleOptions, IconBrowseOutlineRegular, IconContextInjectionOutlineRegular, ReferenceIconRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ContextMessageNode } from '../contract/snapshot.ts'
 import { contextBody } from './ContextBody.tsx'
 import css from './ContextInjectionRow.module.css'
 
 /** Props for the logged non-user message presentation. */
 export interface ContextInjectionRowProps {
+  /** External type-icon handle supplied by a chat extension. */
+  leadingHandle?: LeadingHandleOptions | undefined
   content: ContextMessageNode['content']
   source: ContextMessageNode['source']
   /** Role and producer name projected from the durable source. */
@@ -15,6 +17,10 @@ export interface ContextInjectionRowProps {
   form: ContextMessageNode['form']
   /** The owning view's locale seat, passed down as a plain prop. */
   t: ChatViewSlotProps['t']
+  /** Optional controlled disclosure open state (defaults to local state when omitted). */
+  open?: boolean | undefined
+  /** Optional controlled disclosure change callback. */
+  onOpenChange?: ((open: boolean) => void) | undefined
 }
 
 /**
@@ -28,8 +34,12 @@ export interface ContextInjectionRowProps {
  * @param props - Durable content, its projected producer role/name and form, and the locale seat.
  * @returns A collapsed context row with a bounded, form-specific body.
  */
-export function ContextInjectionRow({ content, source, producer, form, t }: ContextInjectionRowProps) {
-  const [open, setOpen] = useState(false)
+export function ContextInjectionRow({
+  content, source, producer, form, t, leadingHandle, open: controlledOpen, onOpenChange,
+}: ContextInjectionRowProps) {
+  const [localOpen, setLocalOpen] = useState(false)
+  const isControlled = controlledOpen !== undefined
+  const open = isControlled ? controlledOpen : localOpen
   // Resolved rather than declared: a form whose fields are unreadable renders
   // the opaque body, and the marker must say what the row actually shows.
   const { rendered, summary, body } = contextBody(form, { content, source, t })
@@ -49,6 +59,7 @@ export function ContextInjectionRow({ content, source, producer, form, t }: Cont
 
   return (
     <DisclosureRow
+      leadingHandle={leadingHandle}
       className={css.root}
       icon={toolBlocks !== undefined ? <IconBrowseOutlineRegular size={14} /> : producer.role === 'recall'
         ? <span data-context-recall-icon><ReferenceIconRegular kind="session" /></span>
@@ -79,7 +90,11 @@ export function ContextInjectionRow({ content, source, producer, form, t }: Cont
       open={open && single === undefined}
       expandable={single === undefined}
       expandOnRowClick
-      onToggle={() => { setOpen(value => !value) }}
+      onToggle={() => {
+        const next = !open
+        if (!isControlled) setLocalOpen(next)
+        onOpenChange?.(next)
+      }}
     >
       <div className={css.body} data-context-injection-body data-context-form={rendered ?? undefined}>
         {toolBlocks === undefined ? body : (

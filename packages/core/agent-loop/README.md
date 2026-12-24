@@ -56,6 +56,12 @@ The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-a
 
 A configured resume records the declared route as the Session selection before publication. Programmatic resume preserves the Session choice unless its setup explicitly records another route; initial `agentOptions` alone do not override saved history.
 
+### External context providers
+
+An optional `resolveCompaction(sessionId, provider, manual)` selects the history owner without consuming the next step decision. Its results are `provider`, `native`, `external`, `unsupported` and `unavailable`.
+
+The optional global `contextProvider` service claims sessions through `handlesSession` and supplies their prepared, materialized, and committed working context. Its optional `compactSession` operation accepts a session id, a `manual`, `pressure`, or `context-overflow` trigger, and an `AbortSignal`, returning a fold count with optional freed-token accounting and summary text, or `null` for no progress. Providers persist their own folds without replacing the native session surface; compaction consumers read this optional service through `ctx.get('contextProvider')`.
+
 ### Create or resume agents programmatically
 
 Plugins and hosts create agents through `ctx.agents.create()` and resume persisted sessions through `ctx.agents.resume()`; both return an `AgentHandle` whose `dispose()` owns exact teardown. The loop runs each created agent to completion — the handle is only needed when the caller must tear the agent down itself.

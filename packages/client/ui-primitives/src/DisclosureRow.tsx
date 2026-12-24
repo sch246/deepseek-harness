@@ -2,10 +2,13 @@ import { memo, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react
 import clsx from 'clsx'
 import { IconChevronDownOutlineRegular, IconChevronUpOutlineRegular } from './icons/index.tsx'
 import { TextShimmer } from './TextShimmer.tsx'
+import { LeadingHandle, type LeadingHandleOptions } from './LeadingHandle.tsx'
 import css from './DisclosureRow.module.css'
 
 /** Shared 24px process row: tertiary text and icons, secondary on hover. */
 export interface DisclosureRowProps {
+  /** Opt-in external type-icon handle; omission preserves native disclosure chrome. */
+  leadingHandle?: LeadingHandleOptions | undefined
   icon: ReactNode
   title: string
   open: boolean
@@ -42,6 +45,7 @@ export interface DisclosureRowProps {
  */
 export const DisclosureRow = memo(function DisclosureRow({
   icon,
+  leadingHandle,
   title,
   open,
   expandable,
@@ -84,7 +88,9 @@ export const DisclosureRow = memo(function DisclosureRow({
     : collapsedLeading
 
   return (
-    <div className={clsx(css.root, className)} data-open={open || undefined}>
+    <div className={clsx(css.root, className)} data-open={open || undefined} style={leadingHandle?.style}
+      data-leading-handle-root={leadingHandle !== undefined ? '' : undefined}>
+      {leadingHandle !== undefined && <LeadingHandle icon={icon} handle={leadingHandle} />}
       <div className={css.header} data-disclosure-header data-has-accessory={!!headerAccessory || undefined}>
         <div
           className={clsx(css.row, rowClassName)}
@@ -96,7 +102,7 @@ export const DisclosureRow = memo(function DisclosureRow({
           onClick={rowExpands ? onToggle : undefined}
           onKeyDown={rowExpands ? toggleFromKeyboard : undefined}
         >
-          {expandable && !rowExpands ? (
+          {leadingHandle !== undefined ? null : expandable && !rowExpands ? (
             <button
               type="button"
               className={clsx(css.leading, leadingClassName)}

@@ -14,6 +14,12 @@ import css from './ChatView.module.css'
 
 interface ChatNodeSeatProps extends ChatNodeOwnerProps {
   readonly nodeKey: string
+  /** Optional active-branch filtered ChatNode override (e.g. partial assistant-step blocks in raw projection). */
+  readonly filteredNode?: ChatNode | undefined
+  /** Optional reading-anchor turn override for `data-chat-turn` only (never mutates native node identity). */
+  readonly readingTurn?: number | undefined
+  /** A chat view extension without native process headers can keep live and diagnostic seats visible. */
+  readonly bypassProcessFolding?: boolean | undefined
   /** A replaced Builder must rebind keyed hooks even when references and keys survive. */
   readonly nodeStore: ChatNodeStore
   readonly useChatNode: ChatFlowSlotProps['useChatNode']
@@ -48,14 +54,15 @@ function turnOf(node: ChatNode | undefined): number | undefined {
  * only seats whose visibility actually changes.
  */
 export const ChatNodeSeat = memo(function ChatNodeSeat({
-  nodeKey, groupPart, useChatNode, useChatNodeProcess, usePresentation,
-  cwd, openFile, inspectCall, forkAt,
+  nodeKey, filteredNode, readingTurn, bypassProcessFolding, groupPart, useChatNode, useChatNodeProcess, usePresentation,
+  cwd, openFile, inspectCall, forkAt, leadingHandle,
   loadImage, useStore, actions, renderSlot, t, useChatNodeBottom, deferCollapse, useGroupAction,
 }: ChatNodeSeatProps) {
   const bottom = useChatNodeBottom(nodeKey)
-  const node = useChatNode(nodeKey)
+  const subscribedNode = useChatNode(nodeKey)
+  const node = filteredNode ?? subscribedNode
   const routedNode = node as ChatNode | undefined
-  const turn = turnOf(routedNode)
+  const turn = readingTurn ?? turnOf(routedNode)
   const processPresentation = useChatNodeProcess(nodeKey)
   const processSpec = processPresentation?.spec
   const storedOpen = useStore(state => processSpec !== undefined
@@ -114,7 +121,7 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   ])
   const controllerInactive = routedNode?.kind === 'turn-process'
     && foldCompleted && !foldable
-  const processHidden = controllerInactive || (foldable && processMember && !processOpen)
+  const processHidden = !bypassProcessFolding && (controllerInactive || (foldable && processMember && !processOpen))
   const revealProcess = useCallback(() => {
     if (processMember) setOpen(true)
   }, [processMember, setOpen])
@@ -138,9 +145,10 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
       inspectCall,
       forkAt,
       loadImage,
+      leadingHandle,
       turnProcess,
     }, [
-    node, groupPart, cwd, openFile, inspectCall, forkAt,
+    node, groupPart, cwd, openFile, inspectCall, forkAt, leadingHandle,
     loadImage, turnProcess,
   ])
   if (routedNode === undefined || owner === null) return null

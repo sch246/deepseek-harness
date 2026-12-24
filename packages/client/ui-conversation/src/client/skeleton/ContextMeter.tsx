@@ -6,7 +6,7 @@
 
 import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { UseProjection } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionSnapshot, UseProjection } from '@deepseek-ai/dsh-api-session-controller/client'
 // Type-only: the `contextPressure` / `contextBreakdown` projection key merges.
 import type {} from '@deepseek-ai/dsh-token-meter/client'
 import { Tooltip, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -47,19 +47,44 @@ function formatTokens(value: number, t: ComposerBarProps['t']): string {
   return t('number.million', { value: scaled(value / 1_000_000) })
 }
 
+interface ContextEstimate {
+  readonly systemTokens: number
+  readonly messageTokens: number
+}
+
+/** Optional session hook supplied by a context editor through uiSession.provide. */
+export interface ContextEstimateSeat {
+  useContextEstimate?: (selector: (value: ContextEstimate | undefined) => ContextEstimate | undefined) => ContextEstimate | undefined
+}
+
 export interface ContextMeterProps {
+  estimate?: ContextEstimate | undefined
   useProjection: UseProjection
+  liveOccupancy?: SessionSnapshot['liveContextOccupancy']
   /** The owning bar's locale seat, passed down as a plain prop. */
   t: ComposerBarProps['t']
 }
 
-export function ContextMeter({ useProjection, t }: ContextMeterProps) {
+/** The editor can mount or unload without changing the native meter's hook order. */
+export function EditorContextMeter({ useContextEstimate, ...props }: ContextMeterProps & Required<ContextEstimateSeat>) {
+  const estimate = useContextEstimate(value => value)
+  return <ContextMeter {...props} estimate={estimate} />
+}
+
+export function ContextMeter({ useProjection, t, liveOccupancy, estimate }: ContextMeterProps) {
   const pressure = useProjection('contextPressure')
-  const breakdown = useProjection('contextBreakdown')
+  const original = useProjection('contextBreakdown')
+  const edited = liveOccupancy === undefined ? estimate : undefined
+  const toolsTokens = original?.toolsTokens ?? 0
+  const breakdown = edited === undefined ? original : { ...edited, toolsTokens }
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLSpanElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
-  const context = contextOccupancy(pressure)
+  const capacity = liveOccupancy?.size ?? pressure?.contextWindow
+  const used = liveOccupancy?.used ?? (edited === undefined
+    ? undefined : edited.systemTokens + edited.messageTokens + toolsTokens)
+  const context = contextOccupancy(used === undefined || capacity === undefined
+    ? pressure : { pressureTokens: used, contextWindow: capacity })
   const available = context !== null
   const anchorName = `--dsh-context-${useId().replaceAll(':', '')}`
   useDismissOnOutsidePointer(rootRef, open && available, setOpen, panelRef)
@@ -81,7 +106,7 @@ export function ContextMeter({ useProjection, t }: ContextMeterProps) {
 
   if (context === null) return null
   const percent = context.percent
-  const reading = `${percent}%`
+  const reading = `${edited === undefined ? '' : '≈'}${percent}%`
   const [headBefore = '', headAfter = ''] = t('context.aria', { percent: READING_SLOT })
     .split(READING_SLOT)
     .map(part => part.trim())

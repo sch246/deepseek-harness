@@ -28,6 +28,8 @@ export interface SubagentModelSelectionSettings {
   enabled: boolean
   /** Exact child LLM routes offered to new top-level Sessions. */
   allowedModels: AllowedModelRoute[]
+  /** Whether explicit subagent model selection allows every registered LLM route. */
+  allowAllModels: boolean
 }
 
 /** Optional deployment base for the preference. */
@@ -36,6 +38,8 @@ export interface Config {
   enabled: Volatile<boolean>
   /** Initial route list inherited when the user document does not override it. */
   allowedModels: Volatile<AllowedModelRoute[]>
+  /** Initial unrestricted-route flag inherited when the user document does not override it. */
+  allowAllModels: Volatile<boolean>
 }
 
 /** Host settings owner that records Session authorization before the first model request. */
@@ -45,10 +49,16 @@ export class SubagentModelSelectionConfig extends Service {
   static Config = z.object({
     enabled: z.boolean().default(false).volatile(),
     allowedModels: z.array(AllowedModelRouteSchema).default([]).volatile(),
+    allowAllModels: z.boolean().default(false).volatile(),
   })
 
   constructor(ctx: Context, private config: Config) {
     super(ctx, 'subagentModelSelection')
+  }
+
+  /** Whether this host permits explicit subagent selection across all registered LLM routes. */
+  allowsAllModels(): boolean {
+    return this.config.allowAllModels.get()
   }
 
   protected async [Service.init](): Promise<void> {
@@ -68,7 +78,9 @@ export class SubagentModelSelectionConfig extends Service {
         // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
         && target.eventAt(SessionSeq(0))?.type !== 'session/end-seed') {
         const current = this.current()
-        allowedModels = current.enabled ? current.allowedModels : undefined
+        allowedModels = current.enabled && current.allowedModels.length > 0
+          ? current.allowedModels
+          : undefined
       }
       if (allowedModels !== undefined) target.append('subagent/model-selection-policy', { allowedModels })
     })
@@ -82,11 +94,12 @@ export class SubagentModelSelectionConfig extends Service {
   private current(): SubagentModelSelectionSettings {
     const enabled = this.config.enabled.get()
     const allowedModels = this.config.allowedModels.get()
+    const allowAllModels = this.config.allowAllModels.get()
     assertAllowedModelRoutes(allowedModels)
-    if (enabled && allowedModels.length === 0) {
+    if (enabled && !allowAllModels && allowedModels.length === 0) {
       throw new Error('enabled subagent model selection requires at least one allowed model')
     }
-    return { enabled, allowedModels: allowedModels.map(route => ({ ...route })) }
+    return { enabled, allowedModels: allowedModels.map(route => ({ ...route })), allowAllModels }
   }
 
 }

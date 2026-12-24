@@ -23,6 +23,23 @@ function trigger(source: unknown): ChatNode<'turn-trigger'> {
   }
 }
 
+it.each([false, true])('offers the native trigger handle when compact=%s', (compact) => {
+  const node = trigger(compact ? { kind: 'retry' } : { kind: 'schedule' })
+  if (compact) node.data.content = []
+  const view = render(<TurnTriggerNodeView node={node} t={makeTranslate(en)}
+    leadingHandle={{ label: 'Trigger handle', pinned: true }} />)
+  const button = view.getByRole('button', { name: 'Trigger handle' })
+  expect(button.querySelector('svg')).toBeTruthy()
+  expect(button.hasAttribute('data-pinned')).toBe(true)
+  expect(view.container.querySelector('button button')).toBeNull()
+  fireEvent.click(button)
+  if (!compact) {
+    expect(view.container.querySelector('[aria-expanded="true"]')).toBeNull()
+    fireEvent.click(view.getByRole('button', { name: /Automation task/ }))
+    expect(view.container.querySelector('[aria-expanded="true"]')).toBeTruthy()
+  }
+})
+
 describe('Turn trigger notices', () => {
   it.each([
     [en, 'Requested to continue generation'],

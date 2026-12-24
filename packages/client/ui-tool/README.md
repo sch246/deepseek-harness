@@ -9,6 +9,8 @@ English | [中文](README.zh.md)
 
 ## Summary
 
+The optional `leadingHandle` on `conversation.chat.node` reaches only the root call through `tool.call.toolview`; nested calls retain native icons. All built-in views, including Bash and question rows, support the [shared native handle](../ui-primitives/README.md#use-this-package). Its original type icon remains visible when expanded, and the owner controls gestures and pin state. Custom keyed views receive the same optional owner field and decide whether to support it. With no configuration, native rendering remains unchanged.
+
 `dsh-client-ui-tool` is the client Tool presentation plugin of the dsh web client: it renders every tool call in the conversation. `ui-conversation` dispatches each ordered `tool-call` Conversation Node through the matching key of `conversation.chat.node`; this package renders its root and PTC dispatch children, then dispatches every atomic call through the keyed `tool.call.toolview` slot. Unregistered Tool names use the generic card. Business UI packages register only their wire Tool names and atomic views — they do not pair Session events, rebuild the transcript, or own root/subcall topology, because the Runtime remains authoritative for call/result pairing, lifecycle, and recursive `subCalls` projection.
 
 ## Table of Contents

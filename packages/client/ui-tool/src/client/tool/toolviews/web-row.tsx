@@ -15,7 +15,7 @@ const WEB_TITLE_KEYS = {
 } as const
 
 /** Lets users expand a completed web search or fetch result. */
-export function WebRow({ toolName, block, useContextMenu, sessionId, inspect, useDisclosure, t }: WebRowProps) {
+export function WebRow({ toolName, block, useContextMenu, sessionId, inspect, leadingHandle, useDisclosure, t }: WebRowProps) {
   const { getTriggerProps } = useContextMenu()
   const href = webFetchHref(block)
   const model = toolRowModel(toolName, block)
@@ -24,7 +24,7 @@ export function WebRow({ toolName, block, useContextMenu, sessionId, inspect, us
   return (
     <ToolRow
       urlContextMenuProps={getTriggerProps(href === undefined ? undefined : { kind: 'url', value: { sessionId, url: href } })}
-      useDisclosure={useDisclosure}
+      useDisclosure={useDisclosure} leadingHandle={leadingHandle}
       t={t}
       variant={model.variant}
       toolName={toolName}
