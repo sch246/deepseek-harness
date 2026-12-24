@@ -1008,6 +1008,43 @@ describe('TypertGatewayService', () => {
     })).resolves.toBe('land')
   })
 
+  it('unwraps nested symbols.original proxies when validating bindings', async () => {
+    const ctx = await setupGateway()
+    const real: {
+      typertRemote?: ReturnType<typeof bindTypertRemote>
+      run(value: string): string
+    } = { run: value => value }
+    real.typertRemote = bindTypertRemote(real, 'wrappedRemote', { namespace: 'wrapped' })
+
+    const wrap = (target: object): object => new Proxy(target, {
+      get(obj, prop, receiver) {
+        if (prop === symbols.original) return obj
+        return Reflect.get(obj, prop, receiver)
+      },
+    })
+    // Simulate ReflectService.get() wrapping ActivationSlot.proxy in createTraceable(...)
+    const doubleWrapped = wrap(wrap(real))
+
+    ctx.provide('wrappedRemote', doubleWrapped)
+    ctx.typert.register({
+      package: '@fixture/wrapped',
+      face: 'host',
+      schemas: [],
+      model: emptyModel,
+      invocations: [{
+        ...passthroughDescriptor(),
+        id: '@fixture/wrapped#wrapped/run',
+        service: 'wrappedRemote',
+        namespace: 'wrapped',
+        method: 'run',
+      }],
+    })
+    await expect(ctx.typertGateway.invoke({
+      peer: ownerPeer(ctx),
+      namespace: 'wrapped', method: 'run', args: { value: 'unwrapped' },
+    })).resolves.toBe('unwrapped')
+  })
+
   it('reports a SRC marker whose prototype implementation disappeared', async () => {
     const ctx = await setupGateway()
     await ctx.plugin(MissingMethodService)

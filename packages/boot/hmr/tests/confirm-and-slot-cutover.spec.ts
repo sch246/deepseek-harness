@@ -1,5 +1,5 @@
 /** End-to-end HMR tests for Activation Slot cutover, confirmBeforeApply, and 233 checkpoints. */
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -379,5 +379,184 @@ describe('HMR Activation Slot cutover & confirmBeforeApply', () => {
     expect(res2.status).toBe('applied')
     expect(alphaVer).toBe(2)
     expect(ctx.kernel.getPendingChanges()).toHaveLength(0)
+  })
+
+  it('perceives clean-rebuild (unlink + add) and hashed chunk replacement in confirmBeforeApply mode', async () => {
+    const { dir, ctx, imports, registerModule, url } = await createHmrHarness({
+      root: ['.'],
+      confirmBeforeApply: true,
+      initialFiles: {
+        'bundle-entry.mjs': 'import "./chunk-old.mjs"; export const v = 1\n',
+        'chunk-old.mjs': 'export const c = 1\n',
+      },
+    })
+
+    const EntryV1: Plugin = {
+      name: 'bundle-entry',
+      apply(c) { c.provide('tools', { label: () => 'clean-v1' }) },
+    }
+    const EntryV2: Plugin = {
+      name: 'bundle-entry',
+      apply(c) { c.provide('tools', { label: () => 'clean-v2' }) },
+    }
+
+    const oldChunkJob = registerModule('chunk-old.mjs')
+    const entryJob = registerModule('bundle-entry.mjs', EntryV1, [oldChunkJob])
+    await ctx.loader.create({ id: 'bundle-entry', name: entryJob.url })
+    await ctx.loader.await()
+
+    let consumerInits = 0
+    let consumerCtx!: Context
+    const consumer = ctx.plugin({
+      name: 'clean-rebuild-consumer',
+      inject: ['tools'],
+      apply(c) {
+        consumerInits++
+        consumerCtx = c
+      },
+    })
+    await consumer.await()
+
+    const pendingReady = createDeferred<PendingChangeEvent>()
+    ctx.kernel.onPendingChange((event) => {
+      if (event.pendingChanges.length > 0) pendingReady.resolve(event)
+    })
+
+    // Simulate tsdown/esbuild clean rebuild: unlink old entry + old hashed chunk, then write new entry + new chunk
+    imports.set(entryJob.url, EntryV2)
+    unlinkSync(join(dir, 'bundle-entry.mjs'))
+    unlinkSync(join(dir, 'chunk-old.mjs'))
+    writeFileSync(join(dir, 'chunk-new.mjs'), 'export const c = 2\n', 'utf8')
+    writeFileSync(join(dir, 'bundle-entry.mjs'), 'import "./chunk-new.mjs"; export const v = 2\n', 'utf8')
+
+    const pendingEvent = await pendingReady.promise
+    expect(pendingEvent.pendingChanges).toHaveLength(1)
+    expect(pendingEvent.pendingChanges[0]!.target).toBe('bundle-entry')
+    expect(pendingEvent.pendingChanges[0]!.files).toContain(url('bundle-entry.mjs'))
+    expect(pendingEvent.plan!.mode).toBe('slot-cutover')
+    expect(pendingEvent.plan!.protectedConsumers).toEqual(['clean-rebuild-consumer'])
+
+    const result = await ctx.hmr.applyPending(pendingEvent.plan!.planId)
+    expect(result.status).toBe('applied')
+    expect((consumerCtx as any).tools.label()).toBe('clean-v2')
+    expect(consumerInits).toBe(1)
+    expect(ctx.kernel.getPendingChanges()).toHaveLength(0)
+  })
+
+  it('resolves changed submodule files back to their owning plugin entry id for slot-cutover planning', async () => {
+    const { dir, ctx, imports, registerModule, url } = await createHmrHarness({
+      root: ['.'],
+      confirmBeforeApply: true,
+      initialFiles: {
+        'owner-entry.mjs': 'import "./helper.mjs"; export const v = 1\n',
+        'helper.mjs': 'export const h = 1\n',
+      },
+    })
+
+    const OwnerV1: Plugin = {
+      name: 'owner-entry',
+      apply(c) { c.provide('tools', { label: () => 'sub-v1' }) },
+    }
+    const OwnerV2: Plugin = {
+      name: 'owner-entry',
+      apply(c) { c.provide('tools', { label: () => 'sub-v2' }) },
+    }
+
+    const helperJob = registerModule('helper.mjs')
+    const ownerJob = registerModule('owner-entry.mjs', OwnerV1, [helperJob])
+    await ctx.loader.create({ id: 'owner-entry', name: ownerJob.url })
+    await ctx.loader.await()
+
+    let consumerInits = 0
+    let consumerCtx!: Context
+    const consumer = ctx.plugin({
+      name: 'submodule-consumer',
+      inject: ['tools'],
+      apply(c) {
+        consumerInits++
+        consumerCtx = c
+      },
+    })
+    await consumer.await()
+
+    const pendingReady = createDeferred<PendingChangeEvent>()
+    ctx.kernel.onPendingChange((event) => {
+      if (event.pendingChanges.length > 0) pendingReady.resolve(event)
+    })
+
+    // Only modify the imported submodule, NOT the entry file itself
+    imports.set(ownerJob.url, OwnerV2)
+    writeFileSync(join(dir, 'helper.mjs'), 'export const h = 2\n', 'utf8')
+
+    const pendingEvent = await pendingReady.promise
+    expect(pendingEvent.pendingChanges).toHaveLength(1)
+    expect(pendingEvent.pendingChanges[0]!.target).toBe('owner-entry')
+    expect(pendingEvent.pendingChanges[0]!.files).toEqual([url('helper.mjs')])
+    expect(pendingEvent.plan!.mode).toBe('slot-cutover')
+    expect(pendingEvent.plan!.protectedConsumers).toEqual(['submodule-consumer'])
+
+    const result = await ctx.hmr.applyPending(pendingEvent.plan!.planId)
+    expect(result.status).toBe('applied')
+    expect((consumerCtx as any).tools.label()).toBe('sub-v2')
+    expect(consumerInits).toBe(1)
+  })
+
+  it('actively probes unwatched plugin clean-rebuilds and engine external packages on disk via probeDiskChanges()', async () => {
+    // Deliberately pass root: [] so NO chokidar watcher is running at all.
+    const { dir, ctx, reload, registerModule, url } = await createHmrHarness({
+      root: [],
+      confirmBeforeApply: true,
+      initialFiles: {
+        'plugin-entry.mjs': 'import "./chunk-v1.mjs"; export const v = 1\n',
+        'chunk-v1.mjs': 'export const c = 1\n',
+      },
+    })
+
+    // Simulate an unwatched engine core package with package.json
+    const coreDir = join(dir, 'core-pkg')
+    mkdirSync(coreDir, { recursive: true })
+    writeFileSync(join(coreDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-hmr' }), 'utf8')
+    const coreFile = join(coreDir, 'index.js')
+    writeFileSync(coreFile, 'export const core = 1\n', 'utf8')
+    const coreUrl = pathToFileURL(coreFile).href
+
+    const PluginV1: Plugin = {
+      name: 'probe-plugin',
+      apply(c) { c.provide('tools', { version: () => 'v1' }) },
+    }
+    const chunkJob = registerModule('chunk-v1.mjs')
+    const pluginJob = registerModule('plugin-entry.mjs', PluginV1, [chunkJob])
+    reload.externals.add(coreUrl)
+
+    await ctx.loader.create({ id: 'probe-plugin', name: pluginJob.url })
+    await ctx.loader.await()
+
+    // Capture clean post-boot baseline (as appReady does in real DSH)
+    ;(ctx.hmr as any).observeProbeBaseline()
+
+    const baselineProbe = await ctx.hmr.probeDiskChanges()
+    expect(baselineProbe.scannedCount).toBeGreaterThanOrEqual(3)
+    expect(baselineProbe.staleUrls).toEqual([])
+    expect(ctx.kernel.pendingChanges).toHaveLength(0)
+
+    // Modify engine core file AND simulate tsdown clean deleting old chunk on unwatched disk
+    writeFileSync(coreFile, 'export const core = 2 // updated\n', 'utf8')
+    unlinkSync(join(dir, 'chunk-v1.mjs'))
+
+    const probe1 = await ctx.hmr.probeDiskChanges()
+    expect(probe1.staleUrls).toContain(coreUrl)
+    expect(probe1.staleUrls).toContain(url('chunk-v1.mjs'))
+    expect(probe1.newlyRecordedUrls).toContain(coreUrl)
+    expect(probe1.newlyRecordedUrls).toContain(url('chunk-v1.mjs'))
+    expect(probe1.recordedTargets).toEqual(expect.arrayContaining(['@deepseek-ai/dsh-hmr', 'probe-plugin']))
+
+    const pendingTargets = ctx.kernel.getPendingChanges().map(c => c.target)
+    expect(pendingTargets).toEqual(expect.arrayContaining(['@deepseek-ai/dsh-hmr', 'probe-plugin']))
+    expect(ctx.kernel.getPendingPlan()?.mode).toBe('shell-reboot-233')
+
+    // Re-probing without new changes is idempotent and does not emit duplicate records
+    const probe2 = await ctx.hmr.probeDiskChanges()
+    expect(probe2.newlyRecordedUrls).toEqual([])
+    expect(ctx.kernel.getPendingChanges()).toHaveLength(2)
   })
 })

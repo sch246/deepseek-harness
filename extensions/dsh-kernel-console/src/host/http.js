@@ -141,6 +141,20 @@ function verifyApplyRequest(request, body, uiToken) {
   return { ok: true }
 }
 
+function canInvokeHttpProbe(request, policy) {
+  const isAgent = hasAgentMarker(request)
+  if (!isAgent && isTrustedWebUiOrigin(request)) {
+    return { allowed: true, reason: 'trusted-web-ui' }
+  }
+  if (policy?.agentControl?.allowProbe === true) {
+    return { allowed: true, reason: 'agent-probe-allowed' }
+  }
+  return {
+    allowed: false,
+    reason: isAgent ? 'agent_probe_disabled' : 'untrusted_origin_probe_disabled',
+  }
+}
+
 export function registerKernelConsoleHttpRoutes(connection, { service }) {
   const disposers = []
   const uiSessionToken = randomBytes(24).toString('hex')
@@ -180,9 +194,25 @@ export function registerKernelConsoleHttpRoutes(connection, { service }) {
     )
   }
 
-  // GET /api/dsh-kernel-console.session
-  mount('/api/dsh-kernel-console.session', ['GET'], async (req) => {
+  // GET /api/dsh-kernel-console.session?probe=1
+  mount('/api/dsh-kernel-console.session', ['GET'], async (req, url) => {
     const trusted = !hasAgentMarker(req) && isTrustedWebUiOrigin(req)
+    const probeRaw = url.searchParams.get('probe')
+    const shouldProbe = probeRaw === '1' || probeRaw === 'true'
+    let probeResult = null
+    let probeDenied = false
+    if (shouldProbe) {
+      const probeGate = canInvokeHttpProbe(req, service.getPolicy())
+      if (probeGate.allowed) {
+        try {
+          probeResult = await service.probeDiskChanges({ force: false })
+        } catch {
+          probeResult = null
+        }
+      } else {
+        probeDenied = true
+      }
+    }
     const kernelInfo = service.getKernelSessionInfo()
     return jsonResponse(
       {
@@ -199,6 +229,19 @@ export function registerKernelConsoleHttpRoutes(connection, { service }) {
         liveSlots: kernelInfo.liveSlots,
         pendingChanges: kernelInfo.pendingChanges,
         pendingPlan: kernelInfo.pendingPlan,
+        failedEntries: kernelInfo.failedEntries ?? [],
+        blueGreenNeeded: kernelInfo.blueGreenNeeded ?? { needed: false, reasons: [] },
+        policy: kernelInfo.policy,
+        lastAutoReload: kernelInfo.lastAutoReload ?? null,
+        recentAgentActions: kernelInfo.recentAgentActions ?? [],
+        ...(probeResult
+          ? {
+              probeSupported: Boolean(probeResult.supported),
+              probeThrottled: Boolean(probeResult.throttled),
+              lastProbe: probeResult.probe ?? null,
+            }
+          : {}),
+        ...(probeDenied ? { probeDenied: true } : {}),
         trustedWebUi: trusted,
         tokenHeader: UI_TOKEN_HEADER,
         ...(trusted ? { uiSessionToken } : {}),
@@ -212,17 +255,106 @@ export function registerKernelConsoleHttpRoutes(connection, { service }) {
     )
   })
 
+  // POST /api/dsh-kernel-console.probe
+  // Actively stats loaded modules on disk via HMR without applying or restarting anything.
+  // Allowed for trusted same-origin Web UI, or for external/agent callers when policy.agentControl.allowProbe is true.
+  mount('/api/dsh-kernel-console.probe', ['POST'], async (req) => {
+    const probeGate = canInvokeHttpProbe(req, service.getPolicy())
+    if (!probeGate.allowed) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: {
+            code: 'FORBIDDEN_PROBE',
+            reason: probeGate.reason,
+            message:
+              'Active disk probing via HTTP is disabled for non-UI/agent callers by Kernel Console policy (policy.agentControl.allowProbe=false).',
+          },
+        },
+        403,
+      )
+    }
+    const result = await service.probeDiskChanges({ force: true })
+    return jsonResponse(result, 200, maybeUiTokenHeader(req))
+  })
+
+  // GET / POST /api/dsh-kernel-console.policy
+  // Note: DSH connection.fetch.register rejects duplicate exact paths, so GET and POST share one registration.
+  // Updating probe / auto-reload / agent-control policies requires trusted Web UI auth.
+  mount('/api/dsh-kernel-console.policy', ['GET', 'POST'], async (req) => {
+    if (req.method === 'GET') {
+      return jsonResponse(
+        {
+          ok: true,
+          policy: service.getPolicy(),
+          lastAutoReload: service.getLastAutoReload(),
+        },
+        200,
+        maybeUiTokenHeader(req),
+      )
+    }
+    const body = await readJsonBody(req)
+    const auth = verifyApplyRequest(req, body, uiSessionToken)
+    if (!auth.ok) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: {
+            code: 'FORBIDDEN_POLICY',
+            reason: auth.reason,
+            message:
+              'Updating kernel console policy requires a trusted same-origin Web UI session with a valid in-memory UI token.',
+          },
+        },
+        403,
+      )
+    }
+    const patch = body && typeof body.policy === 'object' && body.policy !== null ? body.policy : body
+    const policy = service.updatePolicy(patch)
+    return jsonResponse(
+      {
+        ok: true,
+        policy,
+        lastAutoReload: service.getLastAutoReload(),
+      },
+      200,
+      maybeUiTokenHeader(req),
+    )
+  })
+
   // GET /api/dsh-kernel-console.internal.health
   mount('/api/dsh-kernel-console.internal.health', ['GET'], async () => {
     const kernelInfo = service.getKernelSessionInfo()
+    const drainStatus = service.getDrainStatus()
     return jsonResponse({
       ok: true,
       generationId: kernelInfo.generationId ?? null,
       pid: kernelInfo.pid ?? process.pid,
       draining: Boolean(kernelInfo.draining),
       drainedAt: kernelInfo.drainedAt ?? null,
+      runningSessions: drainStatus.runningSessions,
       rssMB: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10,
     })
+  })
+
+  // GET /api/dsh-kernel-console.internal.drain-status
+  // Authoritative in-process running-turn telemetry for the dual-generation gateway.
+  mount('/api/dsh-kernel-console.internal.drain-status', ['GET'], async (req) => {
+    const expectedToken = (process.env.DSH_GEN_CONTROL_TOKEN || '').trim()
+    const providedToken = (req.headers.get(GEN_CONTROL_TOKEN_HEADER) || '').trim()
+    if (!expectedToken || !providedToken || !constantTimeEquals(providedToken, expectedToken)) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: {
+            code: 'FORBIDDEN_CONTROL',
+            message: 'Invalid or missing generation control token.',
+          },
+        },
+        403,
+      )
+    }
+    return jsonResponse(service.getDrainStatus(), 200)
   })
 
   // POST /api/dsh-kernel-console.internal.drain
@@ -331,6 +463,48 @@ export function registerKernelConsoleHttpRoutes(connection, { service }) {
         mode: result.mode,
         rolloutTriggered: Boolean(result.rolloutTriggered),
         receipt: result.receipt,
+        slots: result.slots,
+        liveSlotServices: result.liveSlotServices,
+        pendingChanges: result.pendingChanges,
+        pendingPlan: result.pendingPlan,
+      },
+      200,
+      maybeUiTokenHeader(req),
+    )
+  })
+
+  // POST /api/dsh-kernel-console.reload
+  // Manually reloads user-selected Host plugin nodes in-place (applying any pending disk edits
+  // for them via HMR first, and otherwise re-executing their active Cordis fiber inside an atomic slot cutover).
+  mount('/api/dsh-kernel-console.reload', ['POST'], async (req) => {
+    const body = await readJsonBody(req)
+    const auth = verifyApplyRequest(req, body, uiSessionToken)
+    if (!auth.ok) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: {
+            code: 'FORBIDDEN_RELOAD',
+            reason: auth.reason,
+            message:
+              'Manual module reload requires a trusted same-origin Web UI session with a valid in-memory UI token.',
+          },
+        },
+        403,
+      )
+    }
+
+    const nodeIds = Array.isArray(body.nodeIds) ? body.nodeIds : []
+    const result = await service.reloadSelectedNodes({ nodeIds })
+    if (!result.ok) {
+      return jsonResponse({ ok: false, error: result.error }, result.statusCode || 500)
+    }
+    return jsonResponse(
+      {
+        ok: true,
+        appliedPendingIds: result.appliedPendingIds,
+        reloadedEntries: result.reloadedEntries,
+        skippedNodes: result.skippedNodes,
         slots: result.slots,
         liveSlotServices: result.liveSlotServices,
         pendingChanges: result.pendingChanges,

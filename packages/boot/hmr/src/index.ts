@@ -254,7 +254,7 @@ class Hmr extends Service {
    * Changes from externals will always trigger a full reload.
    * Externals are the dependency tree of the CLI worker entry point.
    */
-  private externals!: Set<string>
+  private externals = new Set<string>()
 
   /**
    * Files that should be reloaded (accepted changes).
@@ -281,6 +281,8 @@ class Hmr extends Service {
   private readonly configPaths = new Set<string>()
   private readonly manifests = new PackageManifests()
   private readonly files = new ModuleFiles()
+  /** Disk identity baseline for on-demand active probing across engine externals and loaded plugins. */
+  private readonly probeFiles = new ModuleFiles()
   /** Every module statically reachable from the process entry point, including those under node_modules; collected on first use. */
   private hostModules!: () => Promise<Set<string>>
 
@@ -379,6 +381,13 @@ class Hmr extends Service {
     const mainJob = this.mainJob()
     let host: Promise<Set<string>> | undefined
     this.hostModules = () => host ??= mainJob === undefined ? Promise.resolve(new Set()) : loadDependencies(mainJob, new Set(), true)
+    // Collect externals before opening watchers or observing probe baselines so every
+    // post-ready change has complete shell-core classification state.
+    if (mainJob) {
+      this.externals = await loadDependencies(mainJob)
+    } else {
+      this.externals = new Set()
+    }
     const disposeDraining = this.ctx.kernel?.onDraining?.(() => {
       this.closing = true
       void this.watcher?.close()
@@ -411,6 +420,7 @@ class Hmr extends Service {
           // Without a first record, modules are compared by modification time against this HMR instance’s creation time.
           this.ctx.logger.warn(error)
         }
+        this.observeProbeBaseline()
         started.resolve(true)
       })
       yield () => { unsubscribe(); started.resolve(false); return Promise.resolve() }
@@ -451,14 +461,6 @@ class Hmr extends Service {
     const match = picomatch(ignored)
     const watchBaseDir = realpathSync(this.baseDir)
 
-    // Collect externals before opening the watcher so every post-ready change
-    // is observed by listeners that already have their classification state.
-    if (mainJob) {
-      this.externals = await loadDependencies(mainJob)
-    } else {
-      this.externals = new Set()
-    }
-
     this.watcher = watch(root, {
       ...this.config,
       cwd: watchBaseDir,
@@ -466,16 +468,16 @@ class Hmr extends Service {
       ignoreInitial: true,
     })
 
-    const changed = new Set<string>()
+    const changed = new Map<string, 'change' | 'add' | 'unlink'>()
     const dispatch = this.ctx.debounce(() => {
       void this.runExclusive(async () => {
         if (!await this.applicationReady) return
-        const batch = [...changed]
+        const batch = [...changed.entries()]
         changed.clear()
         const includes = new Set<Include>()
         const fullReloadUrls: string[] = []
         let fullReload = false
-        for (const path of batch) {
+        for (const [path, kind] of batch) {
           const filename = canonicalPath(resolve(watchBaseDir, path))
           const configuredFilename = resolve(this.baseDir, path)
           if (this.configPaths.has(filename) || this.configPaths.has(configuredFilename)) continue
@@ -496,12 +498,15 @@ class Hmr extends Service {
           if (isManifest) continue
           const include = [...loader.entries()].map(entry => entry.subtree as Include | undefined)
             .find(tree => tree?.filename === filename || tree?.filename === configuredFilename)
-          if (include !== undefined) includes.add(include)
-          else this.ctx.emit('hmr/change', url)
+          if (include !== undefined) {
+            if (kind !== 'unlink') includes.add(include)
+          } else if (kind === 'change') {
+            this.ctx.emit('hmr/change', url)
+          }
         }
         if (!fullReload && includes.size === 0 && this.stashed.size === 0) return
         if (this.config.confirmBeforeApply) {
-          this.recordDeferredChanges(fullReload, fullReloadUrls, includes)
+          await this.recordDeferredChanges(fullReload, fullReloadUrls, includes)
           return
         }
         if (fullReload) {
@@ -518,7 +523,15 @@ class Hmr extends Service {
         await loader.await()
       }).catch((error: unknown) => { this.ctx.logger.warn(error) })
     }, this.config.debounce)
-    this.watcher.on('change', (path) => { changed.add(path); dispatch() })
+    const recordWatchEvent = (path: string, kind: 'change' | 'add' | 'unlink') => {
+      const prev = changed.get(path)
+      if (prev === 'change' || (prev === 'add' && kind === 'unlink')) return
+      changed.set(path, kind)
+      dispatch()
+    }
+    this.watcher.on('change', (path) => { recordWatchEvent(path, 'change') })
+    this.watcher.on('add', (path) => { recordWatchEvent(path, 'add') })
+    this.watcher.on('unlink', (path) => { recordWatchEvent(path, 'unlink') })
 
     const ready = Promise.withResolvers<void>()
     let readyState: 'pending' | 'resolved' | 'rejected' = root.length === 0 ? 'resolved' : 'pending'
@@ -539,6 +552,9 @@ class Hmr extends Service {
       }
     })
     await ready.promise
+    if (profile === undefined) {
+      this.observeProbeBaseline()
+    }
   }
 
   /** Omit internal HMR frames from module import diagnostics.
@@ -786,6 +802,7 @@ class Hmr extends Service {
     }
     this.ctx.emit('hmr/reload', reloads)
     this.files.refresh(this.accepted)
+    this.probeFiles.refresh(this.accepted)
     this.stashed = new Set()
   }
 
@@ -819,11 +836,12 @@ class Hmr extends Service {
   }
 
   /** Record perceived changes into `ctx.kernel.pendingChanges` without applying them. */
-  private recordDeferredChanges(
+  private async recordDeferredChanges(
     fullReload: boolean,
     fullReloadUrls: readonly string[],
     includes: ReadonlySet<Include>,
-  ): void {
+  ): Promise<string[]> {
+    const recordedTargets = new Set<string>()
     const addToMap = <T>(map: Map<string, Set<T>>, target: string, value: T): void => {
       let bucket = map.get(target)
       if (!bucket) {
@@ -837,6 +855,7 @@ class Hmr extends Service {
       for (const url of fullReloadUrls) {
         const target = this.resolveTargetLabel(url)
         addToMap(this.pendingExternalsByTarget, target, url)
+        recordedTargets.add(target)
         this.ctx.kernel.recordPendingChange({
           target,
           source: 'hmr',
@@ -850,6 +869,7 @@ class Hmr extends Service {
     for (const include of includes) {
       const target = include.filename ? relative(this.baseDir, include.filename) : 'cordis:include'
       addToMap(this.pendingIncludesByTarget, target, include)
+      recordedTargets.add(target)
       this.ctx.kernel.recordPendingChange({
         target,
         source: 'hmr',
@@ -858,16 +878,169 @@ class Hmr extends Service {
       })
     }
 
-    for (const url of this.stashed) {
-      const target = this.resolveTargetLabel(url)
-      addToMap(this.pendingStashedByTarget, target, url)
-      this.ctx.kernel.recordPendingChange({
-        target,
-        source: 'hmr',
-        files: [url],
-      })
-    }
+    const stashedUrls = [...this.stashed]
     this.stashed.clear()
+    for (const url of stashedUrls) {
+      const targets = await this.resolveTargetLabels(url)
+      for (const target of targets) {
+        addToMap(this.pendingStashedByTarget, target, url)
+        recordedTargets.add(target)
+        this.ctx.kernel.recordPendingChange({
+          target,
+          source: 'hmr',
+          files: [url],
+        })
+      }
+    }
+    return [...recordedTargets]
+  }
+
+  /** Capture disk file identities of loaded engine externals and plugins for active probing. */
+  private observeProbeBaseline(): void {
+    try {
+      this.probeFiles.observe(this.probeTrackedUrls())
+    } catch (error) {
+      this.ctx.logger.warn(error)
+    }
+  }
+
+  /** Loaded `file:` URLs eligible for active disk probing without scanning third-party `node_modules`. */
+  private probeTrackedUrls(): string[] {
+    const urls = new Set<string>()
+    const profile = this.ownerContext.get('profileContext')
+    let roots: string[] = []
+    if (profile !== undefined) {
+      try {
+        roots = profileRoots(profile.dir)
+      } catch {
+        roots = []
+      }
+    }
+    for (const url of this.externals) {
+      if (url.startsWith('file:')) urls.add(url)
+    }
+    if (this.hasEsmCache()) {
+      const moduleUrls = EntryNamespaces.getModuleUrls(this.internal)
+      for (const entry of this.ctx.loader.entries()) {
+        const entryUrl = moduleUrls.get(entry.moduleNamespace)
+        if (entryUrl?.startsWith('file:')) urls.add(entryUrl)
+      }
+    }
+    for (const url of this.loadedUrls()) {
+      if (!url.startsWith('file:')) continue
+      if (!url.includes('/node_modules/')) {
+        urls.add(url)
+        continue
+      }
+      if (roots.length > 0) {
+        const filename = fileURLToPath(url)
+        if (roots.some(root => filename.startsWith(root))) urls.add(url)
+      }
+    }
+    return [...urls]
+  }
+
+  /**
+   * Actively stat loaded modules on disk against their recorded identities without waiting for
+   * filesystem watcher events, recording any newly detected changes into `ctx.kernel.pendingChanges`.
+   * Never auto-reloads or exits the process.
+   */
+  async probeDiskChanges(): Promise<DiskProbeResult> {
+    const startedAt = Date.now()
+    if (!await this.applicationReady) {
+      return {
+        scannedCount: 0,
+        staleUrls: [],
+        newlyRecordedUrls: [],
+        recordedTargets: [],
+        durationMs: Date.now() - startedAt,
+      }
+    }
+    return this.runExclusive(async () => {
+      const tracked = this.probeTrackedUrls()
+      const { stale } = this.probeFiles.compare(tracked)
+      const staleUrls = [...stale]
+      if (staleUrls.length === 0) {
+        return {
+          scannedCount: tracked.length,
+          staleUrls: [],
+          newlyRecordedUrls: [],
+          recordedTargets: [],
+          durationMs: Date.now() - startedAt,
+        }
+      }
+
+      const alreadyPending = new Set<string>()
+      for (const rec of this.ctx.kernel.getPendingChanges()) {
+        for (const f of rec.files ?? []) alreadyPending.add(f)
+      }
+
+      const fullReloadUrls: string[] = []
+      const stashedUrls: string[] = []
+      const newlyRecordedUrls: string[] = []
+      for (const url of staleUrls) {
+        if (alreadyPending.has(url)) continue
+        if (this.externals.has(url)) {
+          fullReloadUrls.push(url)
+          newlyRecordedUrls.push(url)
+        } else if (this.esmHas(url) || this.esmHas(url, 'json')) {
+          stashedUrls.push(url)
+          newlyRecordedUrls.push(url)
+        }
+      }
+
+      let recordedTargets: string[] = []
+      if (fullReloadUrls.length > 0 || stashedUrls.length > 0) {
+        for (const url of stashedUrls) this.stashed.add(url)
+        recordedTargets = await this.recordDeferredChanges(
+          fullReloadUrls.length > 0,
+          fullReloadUrls,
+          new Set(),
+        )
+      }
+
+      return {
+        scannedCount: tracked.length,
+        staleUrls,
+        newlyRecordedUrls,
+        recordedTargets,
+        durationMs: Date.now() - startedAt,
+      }
+    })
+  }
+
+  /** Resolve a changed module URL back to the Cordis entry id(s) that own or depend on it. */
+  private async resolveTargetLabels(url: string): Promise<string[]> {
+    const moduleUrls = EntryNamespaces.getModuleUrls(this.internal)
+    const direct: string[] = []
+    const entryJobs: Array<{ id: string; job: ModuleJob }> = []
+    for (const entry of this.ctx.loader.entries()) {
+      const entryUrl = moduleUrls.get(entry.moduleNamespace)
+      if (!entryUrl) continue
+      if (entryUrl === url) {
+        if (!direct.includes(entry.id)) direct.push(entry.id)
+        continue
+      }
+      const job = this.esmJob(entryUrl)
+      if (job) entryJobs.push({ id: entry.id, job })
+    }
+    if (direct.length > 0) return direct
+
+    if (this.esmHas(url) || this.esmHas(url, 'json')) {
+      const owners: string[] = []
+      for (const { id, job } of entryJobs) {
+        if (owners.includes(id)) continue
+        try {
+          const deps = await loadDependencies(job, this.externals)
+          if (deps.has(url)) owners.push(id)
+        } catch {
+          // Ignore partially linked jobs when resolving display targets.
+        }
+      }
+      if (owners.length > 0) return owners
+    }
+
+    return [this.resolveTargetLabel(url)]
   }
 
   private resolveTargetLabel(url: string): string {
@@ -877,7 +1050,10 @@ class Hmr extends Service {
       if (entryUrl === url) return entry.id
     }
     if (url.startsWith('file:')) {
-      return relative(this.baseDir, fileURLToPath(url)).replace(/\\/g, '/')
+      const filename = fileURLToPath(url)
+      const pkgName = nearestPackageName(filename)
+      if (pkgName) return pkgName
+      return relative(this.baseDir, filename).replace(/\\/g, '/')
     }
     return url
   }
@@ -1159,7 +1335,9 @@ class Hmr extends Service {
         if (recorded === undefined) return
         // Identities read before replacement keep writes made since then detectable.
         const urls = this.profileModules(recorded.roots)
-        this.files.observe(urls, { seen: recorded.seen, retained: new Set(pending.map(({ url }) => url)), at: comparedAt })
+        const retained = new Set(pending.map(({ url }) => url))
+        this.files.observe(urls, { seen: recorded.seen, retained, at: comparedAt })
+        this.probeFiles.observe(this.probeTrackedUrls(), { retained, at: comparedAt })
       }, undefined)
     }
   }
@@ -1179,6 +1357,20 @@ interface ReplacementPlan {
   manifests: Set<string>
   plugins: Set<Plugin>
   fibers: Set<Fiber>
+}
+
+/** Result of {@link Hmr.probeDiskChanges}. */
+export interface DiskProbeResult {
+  /** Number of loaded module files checked on disk. */
+  scannedCount: number
+  /** Module URLs whose disk identity differs from the recorded baseline (or disappeared). */
+  staleUrls: string[]
+  /** Stale URLs not already present in `ctx.kernel.pendingChanges` that were recorded by this probe. */
+  newlyRecordedUrls: string[]
+  /** Target IDs recorded into `ctx.kernel.pendingChanges` during this probe. */
+  recordedTargets: string[]
+  /** Elapsed probe wall-clock time in milliseconds. */
+  durationMs: number
 }
 
 /** Outcome of {@link Hmr.reconcileProfile}. */
@@ -1288,6 +1480,28 @@ function profileRoots(dir: string): string[] {
     : [join(modules, name)])
   const linked = packages.filter(path => lstatSync(path).isSymbolicLink() && existsSync(path))
   return [...new Set([dir, ...linked].flatMap(path => realSpellings(path)).map(root => root + sep))]
+}
+
+/** Find the nearest enclosing `package.json` `name` for a module file, if one exists. */
+function nearestPackageName(filename: string): string | undefined {
+  let directory = dirname(filename)
+  for (let depth = 0; depth < 6; depth += 1) {
+    if (basename(directory) === 'node_modules') break
+    const candidate = join(directory, 'package.json')
+    if (existsSync(candidate)) {
+      try {
+        const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as { name?: unknown }
+        if (typeof parsed.name === 'string' && parsed.name.trim()) return parsed.name.trim()
+      } catch {
+        // Ignore unreadable or malformed manifests when resolving a display label.
+      }
+      break
+    }
+    const parent = dirname(directory)
+    if (parent === directory) break
+    directory = parent
+  }
+  return undefined
 }
 
 /** Every `package.json` from a module file's directory up to the profile root or linked package target containing it. */

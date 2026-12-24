@@ -29,22 +29,38 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+export function resolveCanonicalDir(dir) {
+  if (!dir) return ''
+  try {
+    return realpathSync(dir)
+  } catch {
+    return dir
+  }
+}
 
 const INSTANCE_DIR = process.env.DSH_INSTANCE_DIR || '/root/dsh/instances/demo-kernel-3084'
 const ENGINE_DIR = join(INSTANCE_DIR, 'engine')
 const HOME_DIR = join(INSTANCE_DIR, 'home')
+const CANONICAL_HOME_DIR = resolveCanonicalDir(HOME_DIR)
 const LISTEN_HOST = process.env.DSH_HOST || '127.0.0.1'
 const LISTEN_PORT = Number(process.env.DSH_PORT || 3083)
 const TRUSTED_HOST = process.env.DSH_TRUSTED_HOST || 'dsh-demo.sch246.top'
+const PUBLIC_URL = (
+  process.env.DSH_PUBLIC_URL || (TRUSTED_HOST ? `https://${TRUSTED_HOST}/` : '')
+).trim()
 const BASE_GEN_PORT = Number(process.env.DSH_BASE_GEN_PORT || 13083)
-const DEFAULT_GRACE_MS = Number(process.env.DSH_DRAIN_GRACE_MS || 60_000)
-const RETIRE_DEBOUNCE_MS = Number(process.env.DSH_RETIRE_DEBOUNCE_MS || 600)
+const DEFAULT_GRACE_MS = Number(process.env.DSH_DRAIN_GRACE_MS || 1_800_000)
+const RETIRE_DEBOUNCE_MS = Number(process.env.DSH_RETIRE_DEBOUNCE_MS || 5_000)
+const DRAIN_PROBE_INTERVAL_MS = Number(process.env.DSH_DRAIN_PROBE_INTERVAL_MS || 1_000)
 const READY_TIMEOUT_MS = Number(process.env.DSH_READY_TIMEOUT_MS || 60_000)
 const MAX_RETIRED_GENERATIONS = Number(process.env.DSH_MAX_RETIRED_GENS || 20)
 const SYNC_FILE_PLUGINS_SCRIPT =
@@ -60,10 +76,7 @@ const TOKEN_FILE = join(INSTANCE_DIR, 'gateway-control.token')
 const CONTROL_TOKEN =
   (process.env.DSH_GEN_CONTROL_TOKEN || '').trim() || randomBytes(24).toString('hex')
 
-writeFileSync(TOKEN_FILE, CONTROL_TOKEN + '\n', { mode: 0o600 })
-writeFileSync(GATEWAY_PID_FILE, String(process.pid) + '\n')
-
-const demoLogStream = createWriteStream(DEMO_LOG_FILE, { flags: 'a' })
+let demoLogStream = null
 
 function log(msg) {
   const line = `[${new Date().toISOString()}] [gateway:${process.pid}] ${msg}\n`
@@ -100,15 +113,26 @@ function getRssMB(pid) {
   }
 }
 
-function listActiveSessionLocks(pid) {
+export function matchesHomeLockTarget(target, homeDirs = [HOME_DIR, CANONICAL_HOME_DIR]) {
+  if (!target || !target.endsWith('/session.lock')) return false
+  for (const dir of homeDirs) {
+    if (!dir) continue
+    const prefix = dir.endsWith('/') ? dir : dir + '/'
+    if (target.startsWith(prefix)) return true
+  }
+  return false
+}
+
+export function listActiveSessionLocks(pid, homeDirs = [HOME_DIR, CANONICAL_HOME_DIR]) {
   if (!pid) return []
+  const resolvedDirs = [...new Set(homeDirs.filter(Boolean).flatMap((d) => [d, resolveCanonicalDir(d)]))]
   const locks = []
   try {
     const fdDir = `/proc/${pid}/fd`
     for (const fd of readdirSync(fdDir)) {
       try {
         const target = readlinkSync(join(fdDir, fd))
-        if (target.startsWith(HOME_DIR) && target.endsWith('/session.lock')) {
+        if (matchesHomeLockTarget(target, resolvedDirs)) {
           locks.push(target)
         }
       } catch {
@@ -119,6 +143,62 @@ function listActiveSessionLocks(pid) {
     // process already exited
   }
   return locks
+}
+
+/**
+ * Pure retirement decision helper for a draining generation.
+ *
+ * When in-process drain-status is supported (the modern path):
+ * - Fail-closed if the latest probe hasn't succeeded yet (do not kill while unknown).
+ * - Stay busy whenever `runningSessions > 0` EVEN IF all browser tabs closed (`activeWs === 0`).
+ * - Allow clean retirement once `runningSessions === 0` and active network connections are 0,
+ *   even if the draining process still holds idle cached `session.lock` fds in memory.
+ *
+ * When `drainProbeUnsupported` is true (legacy generation without `/internal.drain-status`):
+ * - Fall back to `activeSessionLocks > 0` alongside active network counts.
+ */
+export function evaluateDrainRetireDecision({
+  activeWs = 0,
+  activeStreams = 0,
+  activeHttp = 0,
+  activeSessionLocks = 0,
+  drainProbeUnsupported = false,
+  lastDrainProbeOk = false,
+  runningSessions = null,
+  drainedMs = 0,
+  graceTimeoutMs = DEFAULT_GRACE_MS,
+  idleSince = null,
+  now = Date.now(),
+  retireDebounceMs = RETIRE_DEBOUNCE_MS,
+}) {
+  if (drainedMs >= graceTimeoutMs) {
+    return { action: 'retire', reason: `grace-timeout-${graceTimeoutMs}ms`, busy: true, nextIdleSince: null }
+  }
+
+  let busy = activeWs > 0 || activeStreams > 0 || activeHttp > 0
+  if (!drainProbeUnsupported) {
+    if (!lastDrainProbeOk || typeof runningSessions !== 'number') {
+      busy = true
+    } else if (runningSessions > 0) {
+      busy = true
+    }
+  } else if (activeSessionLocks > 0) {
+    busy = true
+  }
+
+  if (busy) {
+    return { action: 'wait', reason: 'busy', busy: true, nextIdleSince: null }
+  }
+
+  if (idleSince === null) {
+    return { action: 'wait', reason: 'debounce-start', busy: false, nextIdleSince: now }
+  }
+
+  if (now - idleSince >= retireDebounceMs) {
+    return { action: 'retire', reason: 'drained-clean', busy: false, nextIdleSince: idleSince }
+  }
+
+  return { action: 'wait', reason: 'debouncing', busy: false, nextIdleSince: idleSince }
 }
 
 function isPortFree(port) {
@@ -176,6 +256,7 @@ function serializeGeneration(gen) {
     activeStreams: gen.activeStreams,
     activeHttp: gen.activeHttp,
     activeSessionLocks: sessionLocks.length,
+    runningSessions: alive ? gen.runningSessions : 0,
     rssMB: alive ? getRssMB(gen.pid) : 0,
     startedAt: gen.startedAt,
     drainedAt: gen.drainedAt,
@@ -196,6 +277,7 @@ async function spawnGeneration(role = 'active') {
     String(port),
     '--trusted-host',
     TRUSTED_HOST,
+    ...(PUBLIC_URL ? ['--public-url', PUBLIC_URL] : []),
     '--no-open',
   ]
   const env = {
@@ -231,15 +313,20 @@ async function spawnGeneration(role = 'active') {
     monitorInterval: null,
     killTimer: null,
     graceTimeoutMs: DEFAULT_GRACE_MS,
+    runningSessions: null,
+    lastDrainProbeOk: false,
+    lastDrainProbeAt: 0,
+    drainProbeInFlight: false,
+    drainProbeUnsupported: false,
   }
   generations.set(genId, gen)
 
   const prefix = `[gen-${genId}:pid-${proc.pid}] `
   proc.stdout.on('data', (chunk) => {
-    demoLogStream.write(prefix + chunk.toString('utf8'))
+    demoLogStream?.write(prefix + chunk.toString('utf8'))
   })
   proc.stderr.on('data', (chunk) => {
-    demoLogStream.write(prefix + chunk.toString('utf8'))
+    demoLogStream?.write(prefix + chunk.toString('utf8'))
   })
 
   proc.on('exit', (code, signal) => {
@@ -363,6 +450,9 @@ async function notifyDraining(gen, reason = 'gateway-rollout') {
   gen.state = 'draining'
   gen.drainedAt = new Date().toISOString()
   gen.idleSince = null
+  gen.lastDrainProbeOk = false
+  gen.lastDrainProbeAt = 0
+  gen.drainProbeUnsupported = false
   try {
     const res = await httpRequestJson(
       gen.port,
@@ -375,9 +465,51 @@ async function notifyDraining(gen, reason = 'gateway-rollout') {
       { reason },
       3000,
     )
+    if (res.status === 200 && res.json && typeof res.json.runningSessions === 'number') {
+      gen.runningSessions = res.json.runningSessions
+      gen.lastDrainProbeOk = true
+      gen.lastDrainProbeAt = Date.now()
+    }
     log(`Notified Gen ${gen.genId} to enter draining (status=${res.status}, body=${res.text.slice(0, 200)})`)
   } catch (err) {
     log(`Warning: failed to notify Gen ${gen.genId} drain endpoint: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+async function probeGenDrainStatus(gen) {
+  if (!gen || gen.state === 'retired' || gen.retiring || gen.drainProbeUnsupported || gen.drainProbeInFlight) {
+    return
+  }
+  gen.drainProbeInFlight = true
+  try {
+    const res = await httpRequestJson(
+      gen.port,
+      'GET',
+      '/api/dsh-kernel-console.internal.drain-status',
+      {
+        host: `127.0.0.1:${gen.port}`,
+        'x-dsh-gen-control-token': CONTROL_TOKEN,
+      },
+      null,
+      2000,
+    )
+    if (res.status === 404) {
+      gen.drainProbeUnsupported = true
+      gen.lastDrainProbeOk = false
+      log(`Gen ${gen.genId} does not expose internal.drain-status (404); falling back to canonical session.lock tracking`)
+      return
+    }
+    if (res.status === 200 && res.json && typeof res.json.runningSessions === 'number') {
+      gen.runningSessions = res.json.runningSessions
+      gen.lastDrainProbeOk = true
+      gen.lastDrainProbeAt = Date.now()
+      return
+    }
+    gen.lastDrainProbeOk = false
+  } catch {
+    gen.lastDrainProbeOk = false
+  } finally {
+    gen.drainProbeInFlight = false
   }
 }
 
@@ -390,7 +522,7 @@ function retireGeneration(gen, reason) {
   }
   const activeLocks = listActiveSessionLocks(gen.pid).length
   log(
-    `Retiring Gen ${gen.genId} (pid=${gen.pid}, reason=${reason}, activeWs=${gen.activeWs}, activeStreams=${gen.activeStreams}, activeHttp=${gen.activeHttp}, activeSessionLocks=${activeLocks})`,
+    `Retiring Gen ${gen.genId} (pid=${gen.pid}, reason=${reason}, activeWs=${gen.activeWs}, activeStreams=${gen.activeStreams}, activeHttp=${gen.activeHttp}, activeSessionLocks=${activeLocks}, runningSessions=${gen.runningSessions ?? 'unknown'})`,
   )
   try {
     process.kill(gen.pid, 'SIGTERM')
@@ -412,23 +544,40 @@ function retireGeneration(gen, reason) {
 
 function checkDrainingRetire(gen) {
   if (!gen || gen.state !== 'draining' || gen.retiring) return
-  const locks = listActiveSessionLocks(gen.pid)
-  const busy = gen.activeWs > 0 || gen.activeStreams > 0 || gen.activeHttp > 0 || locks.length > 0
-  const drainedMs = gen.drainedAt ? Date.now() - Date.parse(gen.drainedAt) : 0
+  const now = Date.now()
+  const drainedMs = gen.drainedAt ? now - Date.parse(gen.drainedAt) : 0
 
-  if (drainedMs >= gen.graceTimeoutMs) {
-    retireGeneration(gen, `grace-timeout-${gen.graceTimeoutMs}ms`)
-    return
+  if (
+    !gen.drainProbeUnsupported &&
+    !gen.drainProbeInFlight &&
+    now - gen.lastDrainProbeAt >= DRAIN_PROBE_INTERVAL_MS
+  ) {
+    void probeGenDrainStatus(gen).then(() => {
+      if (gen.state === 'draining' && !gen.retiring) {
+        checkDrainingRetire(gen)
+      }
+    })
   }
 
-  if (!busy) {
-    if (gen.idleSince === null) {
-      gen.idleSince = Date.now()
-    } else if (Date.now() - gen.idleSince >= RETIRE_DEBOUNCE_MS) {
-      retireGeneration(gen, 'drained-clean')
-    }
-  } else {
-    gen.idleSince = null
+  const locks = listActiveSessionLocks(gen.pid)
+  const decision = evaluateDrainRetireDecision({
+    activeWs: gen.activeWs,
+    activeStreams: gen.activeStreams,
+    activeHttp: gen.activeHttp,
+    activeSessionLocks: locks.length,
+    drainProbeUnsupported: gen.drainProbeUnsupported,
+    lastDrainProbeOk: gen.lastDrainProbeOk,
+    runningSessions: gen.runningSessions,
+    drainedMs,
+    graceTimeoutMs: gen.graceTimeoutMs,
+    idleSince: gen.idleSince,
+    now,
+    retireDebounceMs: RETIRE_DEBOUNCE_MS,
+  })
+
+  gen.idleSince = decision.nextIdleSince
+  if (decision.action === 'retire') {
+    retireGeneration(gen, decision.reason)
   }
 }
 
@@ -812,18 +961,26 @@ async function shutdown(sig) {
   process.exit(0)
 }
 
-process.on('SIGTERM', () => void shutdown('SIGTERM'))
-process.on('SIGINT', () => void shutdown('SIGINT'))
-
 async function main() {
-  log(`Starting Dual-Generation Gateway on ${LISTEN_HOST}:${LISTEN_PORT}`)
+  writeFileSync(TOKEN_FILE, CONTROL_TOKEN + '\n', { mode: 0o600 })
+  writeFileSync(GATEWAY_PID_FILE, String(process.pid) + '\n')
+  demoLogStream = createWriteStream(DEMO_LOG_FILE, { flags: 'a' })
+  process.on('SIGTERM', () => void shutdown('SIGTERM'))
+  process.on('SIGINT', () => void shutdown('SIGINT'))
+  log(`Starting Dual-Generation Gateway on ${LISTEN_HOST}:${LISTEN_PORT} (home=${CANONICAL_HOME_DIR})`)
   await bootInitialOrReplace('initial-boot')
   server.listen(LISTEN_PORT, LISTEN_HOST, () => {
     log(`Gateway listening on http://${LISTEN_HOST}:${LISTEN_PORT} -> Gen ${activeGen.genId} (127.0.0.1:${activeGen.port})`)
   })
 }
 
-main().catch((err) => {
-  log(`Fatal gateway startup error: ${err instanceof Error ? err.stack || err.message : String(err)}`)
-  process.exit(1)
-})
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(resolveCanonicalDir(process.argv[1])).href
+
+if (isMainModule) {
+  main().catch((err) => {
+    log(`Fatal gateway startup error: ${err instanceof Error ? err.stack || err.message : String(err)}`)
+    process.exit(1)
+  })
+}

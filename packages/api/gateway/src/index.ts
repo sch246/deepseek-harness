@@ -1579,8 +1579,15 @@ function readBinding(
 }
 
 function originalOf(receiver: object): object {
-  const original: unknown = Reflect.get(receiver, symbols.original)
-  return isObject(original) ? original : receiver
+  const seen = new Set<object>()
+  let current: object = receiver
+  while (!seen.has(current)) {
+    seen.add(current)
+    const next: unknown = Reflect.get(current, symbols.original)
+    if (!isObject(next) || next === current) break
+    current = next
+  }
+  return current
 }
 
 function methodParameterNames(service: object, method: string, endpoint: string): readonly string[] {

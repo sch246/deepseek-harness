@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
 import {
@@ -18,6 +19,11 @@ import {
   resolveFactorSet,
 } from '../src/core/factor-engine.js'
 import { KernelConsoleService } from '../src/host/service.js'
+import {
+  createDefaultPolicy,
+  evaluateAutoReloadEligibility,
+} from '../src/host/policy.js'
+import { createKernelUpdateTool } from '../src/host/tools.js'
 import {
   UI_TOKEN_HEADER,
   registerKernelConsoleHttpRoutes,
@@ -348,6 +354,9 @@ describe('Host HTTP Routes & Slice-1 Dry-Run Guard', () => {
     const connection = {
       fetch: {
         register(def) {
+          if (routes.has(def.path)) {
+            throw new Error(`Fetch route ${def.path} is already registered`)
+          }
           routes.set(def.path, def)
           return () => routes.delete(def.path)
         },
@@ -527,6 +536,9 @@ describe('Live Activation-Slot Kernel Mode (Slice 3B)', () => {
     const connection = {
       fetch: {
         register(def) {
+          if (routes.has(def.path)) {
+            throw new Error(`Fetch route ${def.path} is already registered`)
+          }
           routes.set(def.path, def)
           return () => routes.delete(def.path)
         },
@@ -740,6 +752,9 @@ describe('Live Activation-Slot Kernel Mode (Slice 3B)', () => {
     const connection = {
       fetch: {
         register(def) {
+          if (routes.has(def.path)) {
+            throw new Error(`Fetch route ${def.path} is already registered`)
+          }
           routes.set(def.path, def)
           return () => routes.delete(def.path)
         },
@@ -848,5 +863,823 @@ describe('Live Activation-Slot Kernel Mode (Slice 3B)', () => {
     } finally {
       dispose()
     }
+  })
+
+  it('supports active disk probing via GET .session?probe=1 and POST .probe', async () => {
+    const routes = new Map()
+    const connection = {
+      fetch: {
+        register(spec) {
+          if (routes.has(spec.path)) {
+            throw new Error(`Fetch route ${spec.path} is already registered`)
+          }
+          routes.set(spec.path, spec)
+          return () => routes.delete(spec.path)
+        },
+      },
+    }
+
+    let probeCalls = 0
+    let pendingChanges = []
+    const mockCtx = {
+      hmr: {
+        async probeDiskChanges() {
+          probeCalls += 1
+          pendingChanges = [
+            {
+              id: 'chg-hmr',
+              target: '@deepseek-ai/dsh-hmr',
+              source: 'hmr',
+              files: ['file:///root/dsh/worktrees/dsh-prod-integrated/packages/boot/hmr/lib/index.js'],
+              detectedAt: 1700000000000,
+            },
+          ]
+          return {
+            scannedCount: 120,
+            staleUrls: ['file:///root/dsh/worktrees/dsh-prod-integrated/packages/boot/hmr/lib/index.js'],
+            newlyRecordedUrls: probeCalls === 1 ? ['file:///root/dsh/worktrees/dsh-prod-integrated/packages/boot/hmr/lib/index.js'] : [],
+            recordedTargets: probeCalls === 1 ? ['@deepseek-ai/dsh-hmr'] : [],
+            durationMs: 2,
+          }
+        },
+      },
+      kernel: {
+        slots: { listSlots: () => [], listOperationCapturedNames: () => [] },
+        getPendingChanges: () => pendingChanges,
+        getPendingPlan: () =>
+          pendingChanges.length > 0
+            ? {
+                planId: 'plan-probed',
+                mode: 'shell-reboot-233',
+                changedTargets: ['@deepseek-ai/dsh-hmr'],
+                decisions: [],
+                cutoverSlots: [],
+                protectedConsumers: [],
+                restartedEntries: [],
+                shellRebootTriggers: [{ target: '@deepseek-ai/dsh-hmr', reason: 'external' }],
+              }
+            : null,
+        applyTransition: async () => ({ status: 'applied' }),
+      },
+    }
+
+    const service = new KernelConsoleService({
+      ctx: mockCtx,
+      profilePath: DEFAULT_PROFILE_PATH,
+      engineRoot: DEFAULT_ENGINE_ROOT,
+    })
+    const dispose = registerKernelConsoleHttpRoutes(connection, { service })
+
+    try {
+      // Plain GET .session does NOT trigger probing
+      const res0 = await routes.get('/api/dsh-kernel-console.session').fetch(
+        new Request('http://127.0.0.1:3083/api/dsh-kernel-console.session', { method: 'GET' }),
+      )
+      const body0 = await res0.json()
+      assert.equal(probeCalls, 0)
+      assert.equal(body0.pendingChanges.length, 0)
+
+      // GET .session?probe=1 triggers active probe before returning session snapshot
+      const res1 = await routes.get('/api/dsh-kernel-console.session').fetch(
+        new Request('http://127.0.0.1:3083/api/dsh-kernel-console.session?probe=1', { method: 'GET' }),
+      )
+      const body1 = await res1.json()
+      assert.equal(probeCalls, 1)
+      assert.equal(body1.probeSupported, true)
+      assert.equal(body1.lastProbe.scannedCount, 120)
+      assert.equal(body1.pendingChanges.length, 1)
+      assert.equal(body1.pendingChanges[0].target, '@deepseek-ai/dsh-hmr')
+      assert.equal(body1.pendingPlan.planId, 'plan-probed')
+
+      // POST .probe runs on demand and returns updated snapshot
+      const res2 = await routes.get('/api/dsh-kernel-console.probe').fetch(
+        new Request('http://127.0.0.1:3083/api/dsh-kernel-console.probe', { method: 'POST', body: '{}' }),
+      )
+      const body2 = await res2.json()
+      assert.equal(res2.status, 200)
+      assert.equal(probeCalls, 2)
+      assert.equal(body2.ok, true)
+      assert.equal(body2.supported, true)
+      assert.equal(body2.probe.newlyRecordedUrls.length, 0)
+      assert.equal(body2.pendingChanges.length, 1)
+    } finally {
+      dispose()
+    }
+  })
+
+  it('persists customizable probe/auto-reload policy (default OFF), guards policy writes, throttles auto-probe, and enforces auto-reload rules', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kc-policy-'))
+    const policyPath = path.join(tmpDir, 'kernel-console-policy.json')
+    const routes = new Map()
+    const connection = {
+      fetch: {
+        register(spec) {
+          if (routes.has(spec.path)) {
+            throw new Error(`Fetch route ${spec.path} is already registered`)
+          }
+          routes.set(spec.path, spec)
+          return () => routes.delete(spec.path)
+        },
+      },
+    }
+
+    let probeCalls = 0
+    let applyCalls = 0
+    const pendingListeners = new Set()
+    let pendingChanges = []
+    let pendingPlan = null
+
+    const mockCtx = {
+      hmr: {
+        async probeDiskChanges() {
+          probeCalls += 1
+          return {
+            scannedCount: 50,
+            staleUrls: [],
+            newlyRecordedUrls: [],
+            recordedTargets: [],
+            durationMs: 1,
+          }
+        },
+      },
+      kernel: {
+        slots: { listSlots: () => [], listOperationCapturedNames: () => [] },
+        getPendingChanges: () => pendingChanges,
+        getPendingPlan: () => pendingPlan,
+        onPendingChange(fn) {
+          pendingListeners.add(fn)
+          return () => pendingListeners.delete(fn)
+        },
+        async applyTransition(planId) {
+          applyCalls += 1
+          pendingChanges = []
+          pendingPlan = null
+          return { planId, status: 'applied', mode: 'slot-cutover' }
+        },
+      },
+    }
+
+    const service = new KernelConsoleService({
+      ctx: mockCtx,
+      profilePath: DEFAULT_PROFILE_PATH,
+      engineRoot: DEFAULT_ENGINE_ROOT,
+      policyPath,
+    })
+    const dispose = registerKernelConsoleHttpRoutes(connection, { service })
+
+    try {
+      // Defaults: auto-reload OFF, open probe ON, foreground poll OFF, agent updates OPEN by default
+      const def = createDefaultPolicy()
+      assert.equal(def.autoReload.enabled, false)
+      assert.equal(def.probe.onOpenAndRefresh, true)
+      assert.equal(def.probe.onForegroundPoll, false)
+      assert.equal(def.agentControl.allowProbe, true)
+      assert.equal(def.agentControl.allowApply, true)
+      assert.equal(def.agentControl.allowRollout, true)
+
+      // Pure evaluator checks
+      assert.equal(
+        evaluateAutoReloadEligibility({
+          policy: def,
+          pendingChanges: [{ target: 'tools', files: [] }],
+          pendingPlan: { mode: 'slot-cutover' },
+        }).reason,
+        'auto-reload-disabled',
+      )
+      const enabledPolicy = {
+        ...def,
+        autoReload: { ...def.autoReload, enabled: true, excludeTargets: ['dsh-acp-adapter'] },
+      }
+      assert.equal(
+        evaluateAutoReloadEligibility({
+          policy: enabledPolicy,
+          pendingChanges: [{ target: 'tools', files: [] }],
+          pendingPlan: { mode: 'slot-cutover' },
+        }).action,
+        'apply',
+      )
+      assert.equal(
+        evaluateAutoReloadEligibility({
+          policy: enabledPolicy,
+          pendingChanges: [{ target: 'tools', files: [] }],
+          pendingPlan: { mode: 'cordis-cascade-reload' },
+        }).reason,
+        'cascade-reload-disallowed',
+      )
+      assert.equal(
+        evaluateAutoReloadEligibility({
+          policy: enabledPolicy,
+          pendingChanges: [{ target: 'dsh-acp-adapter', files: [] }],
+          pendingPlan: { mode: 'slot-cutover' },
+        }).reason,
+        'excluded-target:dsh-acp-adapter',
+      )
+      assert.equal(
+        evaluateAutoReloadEligibility({
+          policy: enabledPolicy,
+          pendingChanges: [{ target: 'tools', files: [] }],
+          pendingPlan: { mode: 'slot-cutover' },
+          hasBlockerPenetration: true,
+        }).reason,
+        'blocker-penetration',
+      )
+
+      // Trusted session obtains UI token & auto-probe throttling works
+      const sess1 = await routes.get('/api/dsh-kernel-console.session').fetch(
+        new Request('http://127.0.0.1:3083/api/dsh-kernel-console.session?probe=1', {
+          method: 'GET',
+          headers: { host: '127.0.0.1:3083', 'sec-fetch-site': 'same-origin' },
+        }),
+      )
+      const body1 = await sess1.json()
+      const token = body1.uiSessionToken
+      assert.equal(probeCalls, 1)
+      assert.equal(body1.probeThrottled, false)
+      assert.equal(body1.policy.autoReload.enabled, false)
+
+      // Immediate second auto-probe is throttled, whereas explicit POST .probe forces fresh scan
+      const sess2 = await routes.get('/api/dsh-kernel-console.session').fetch(
+        new Request('http://127.0.0.1:3083/api/dsh-kernel-console.session?probe=1', {
+          method: 'GET',
+          headers: { host: '127.0.0.1:3083', 'sec-fetch-site': 'same-origin' },
+        }),
+      )
+      const body2 = await sess2.json()
+      assert.equal(probeCalls, 1)
+      assert.equal(body2.probeThrottled, true)
+
+      await routes.get('/api/dsh-kernel-console.probe').fetch(
+        new Request('http://127.0.0.1:3083/api/dsh-kernel-console.probe', { method: 'POST', body: '{}' }),
+      )
+      assert.equal(probeCalls, 2)
+
+      // When agentControl.allowProbe is disabled, agent/untrusted HTTP probe is blocked while trusted Web UI still works
+      service.updatePolicy({ agentControl: { allowProbe: false } })
+      const blockedHttpProbe = await routes.get('/api/dsh-kernel-console.probe').fetch(
+        new Request('http://127.0.0.1:3083/api/dsh-kernel-console.probe', {
+          method: 'POST',
+          headers: { 'x-dsh-agent': 'lead' },
+          body: '{}',
+        }),
+      )
+      assert.equal(blockedHttpProbe.status, 403)
+      assert.equal(probeCalls, 2)
+
+      const blockedSessProbe = await routes.get('/api/dsh-kernel-console.session').fetch(
+        new Request('http://127.0.0.1:3083/api/dsh-kernel-console.session?probe=1', {
+          method: 'GET',
+          headers: { 'x-dsh-agent': 'lead' },
+        }),
+      )
+      const blockedSessBody = await blockedSessProbe.json()
+      assert.equal(blockedSessBody.probeDenied, true)
+      assert.equal(probeCalls, 2)
+
+      const trustedUiProbe = await routes.get('/api/dsh-kernel-console.probe').fetch(
+        new Request('http://127.0.0.1:3083/api/dsh-kernel-console.probe', {
+          method: 'POST',
+          headers: { host: '127.0.0.1:3083', 'sec-fetch-site': 'same-origin' },
+          body: '{}',
+        }),
+      )
+      assert.equal(trustedUiProbe.status, 200)
+      assert.equal(probeCalls, 3)
+      service.updatePolicy({ agentControl: { allowProbe: true } })
+
+      // Agent request cannot mutate policy (403)
+      const agentRes = await routes.get('/api/dsh-kernel-console.policy').fetch(
+        new Request('http://127.0.0.1:3083/api/dsh-kernel-console.policy', {
+          method: 'POST',
+          headers: {
+            host: '127.0.0.1:3083',
+            origin: 'http://127.0.0.1:3083',
+            'sec-fetch-site': 'same-origin',
+            'x-dsh-agent': 'lead',
+            [UI_TOKEN_HEADER]: token,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ autoReload: { enabled: true } }),
+        }),
+      )
+      assert.equal(agentRes.status, 403)
+
+      // Trusted Web UI updates policy & persists to disk
+      const updRes = await routes.get('/api/dsh-kernel-console.policy').fetch(
+        new Request('http://127.0.0.1:3083/api/dsh-kernel-console.policy', {
+          method: 'POST',
+          headers: {
+            host: '127.0.0.1:3083',
+            origin: 'http://127.0.0.1:3083',
+            'sec-fetch-site': 'same-origin',
+            [UI_TOKEN_HEADER]: token,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            policy: {
+              probe: { onForegroundPoll: true },
+              autoReload: {
+                enabled: true,
+                settleMs: 300,
+                allowSlotCutover: true,
+                blockOnBlockerPenetration: false,
+                blockOnConflict: false,
+              },
+            },
+          }),
+        }),
+      )
+      assert.equal(updRes.status, 200)
+      const updBody = await updRes.json()
+      assert.equal(updBody.policy.probe.onForegroundPoll, true)
+      assert.equal(updBody.policy.autoReload.enabled, true)
+      assert.equal(fs.existsSync(policyPath), true)
+
+      // Trigger pending change -> after settleMs, auto-reload applies slot-cutover automatically
+      pendingChanges = [{ id: 'chg-1', target: 'tools', files: [] }]
+      pendingPlan = { planId: 'plan-auto-1', mode: 'slot-cutover', changedTargets: ['tools'] }
+      for (const fn of pendingListeners) fn({ pendingChanges, plan: pendingPlan })
+
+      await new Promise((r) => setTimeout(r, 420))
+      assert.equal(applyCalls, 1)
+      assert.equal(service.getLastAutoReload()?.status, 'applied')
+      assert.equal(service.getLastAutoReload()?.mode, 'slot-cutover')
+    } finally {
+      dispose()
+      service.dispose()
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('exposes kernel_update Agent tool (open by default) for selective partial updates and respects policy revocation', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kc-agent-tool-'))
+    const policyPath = path.join(tmpDir, 'kernel-console-policy.json')
+    const appliedSelections = []
+    let pendingChanges = [
+      { id: 'chg-ctx', target: 'dsh-context-os', source: 'hmr', files: ['file:///ctx/index.js'] },
+      { id: 'chg-tree', target: 'dsh-workspace-node-tree', source: 'hmr', files: ['file:///tree/graph.js'] },
+    ]
+
+    const mockCtx = {
+      hmr: {
+        async probeDiskChanges() {
+          return { scannedCount: 80, staleUrls: [], newlyRecordedUrls: [], recordedTargets: [], durationMs: 1 }
+        },
+        async applyPending(_planId, options) {
+          appliedSelections.push(options.selectedChangeIds)
+          const sel = new Set(options.selectedChangeIds || [])
+          pendingChanges = pendingChanges.filter((c) => !sel.has(c.id) && !sel.has(c.target))
+          return { planId: 'plan-partial', status: 'applied', mode: 'slot-cutover' }
+        },
+      },
+      kernel: {
+        slots: { listSlots: () => [], listOperationCapturedNames: () => [] },
+        getPendingChanges: () => pendingChanges,
+        getPendingPlan: () =>
+          pendingChanges.length > 0
+            ? { planId: 'plan-all', mode: 'slot-cutover', changedTargets: pendingChanges.map((c) => c.target) }
+            : null,
+        applyTransition: async () => ({ status: 'applied' }),
+      },
+    }
+
+    const service = new KernelConsoleService({
+      ctx: mockCtx,
+      profilePath: DEFAULT_PROFILE_PATH,
+      engineRoot: DEFAULT_ENGINE_ROOT,
+      policyPath,
+    })
+    const tool = createKernelUpdateTool(service)
+
+    try {
+      // Agent can inspect & probe by default
+      const st = await tool.execute({ action: 'status' }, { agent: { name: 'lead' } })
+      assert.equal(st.data.ok, true)
+      assert.equal(st.data.pendingChanges.length, 2)
+
+      const pr = await tool.execute({ action: 'probe' }, { agent: { name: 'lead' } })
+      assert.equal(pr.data.ok, true)
+      assert.equal(pr.data.supported, true)
+
+      // Agent selectively applies ONLY dsh-context-os (by target name) leaving dsh-workspace-node-tree pending
+      const ap = await tool.execute(
+        { action: 'apply', selectedChangeIds: ['dsh-context-os'], reason: 'update context-os only' },
+        { agent: { name: 'lead' } },
+      )
+      assert.equal(ap.data.ok, true)
+      assert.deepEqual(appliedSelections[0], ['chg-ctx'])
+      assert.equal(ap.data.remainingPendingChanges.length, 1)
+      assert.equal(ap.data.remainingPendingChanges[0].target, 'dsh-workspace-node-tree')
+      assert.equal(service.getRecentAgentActions().length, 1)
+      assert.equal(service.getRecentAgentActions()[0].actor, 'lead')
+
+      // If user disables agent apply in policy, Agent apply is rejected cleanly
+      service.updatePolicy({ agentControl: { allowApply: false } })
+      const blocked = await tool.execute(
+        { action: 'apply', selectedChangeIds: ['dsh-workspace-node-tree'] },
+        { agent: { name: 'lead' } },
+      )
+      assert.equal(blocked.data.ok, false)
+      assert.equal(blocked.data.code, 'AGENT_APPLY_DISABLED')
+      assert.equal(pendingChanges.length, 1)
+    } finally {
+      service.dispose()
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('safely reads loader and hmr when child Cordis context throws on uninjected direct property getters', async () => {
+    const loader = {
+      entries: () => [
+        { id: 'entry-ok', options: { name: 'ok', disabled: false }, fiber: { state: 2 } },
+        { id: 'entry-bad', options: { name: 'bad', disabled: false }, fiber: { state: 3 } },
+      ],
+    }
+    const hmr = {
+      async probeDiskChanges() {
+        return { scannedCount: 12, staleUrls: [], newlyRecordedUrls: [], recordedTargets: [], durationMs: 2 }
+      },
+    }
+    const rootServices = new Map([
+      ['loader', loader],
+      ['hmr', hmr],
+    ])
+    const strictCtx = {
+      root: {
+        get: (name) => rootServices.get(name) ?? null,
+      },
+      get loader() {
+        throw new Error('cannot get property "loader" without inject')
+      },
+      get hmr() {
+        throw new Error('cannot get property "hmr" without inject')
+      },
+      get kernel() {
+        throw new Error('cannot get property "kernel" without inject')
+      },
+    }
+
+    const service = new KernelConsoleService({
+      ctx: strictCtx,
+      profilePath: DEFAULT_PROFILE_PATH,
+      engineRoot: DEFAULT_ENGINE_ROOT,
+      policyPath: false,
+    })
+
+    try {
+      const info = service.getKernelSessionInfo()
+      assert.deepEqual(info.failedEntries, ['entry-bad'])
+      assert.equal(info.blueGreenNeeded.needed, true)
+      assert.equal(info.blueGreenNeeded.reasons[0].code, 'failed-entries')
+      const probe = await service.probeDiskChanges({ force: true })
+      assert.equal(probe.supported, true)
+      assert.equal(probe.probe.scannedCount, 12)
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('reloads manually selected Host plugins in-place via POST .reload and guards 233 boundaries', async () => {
+    const routes = new Map()
+    const connection = {
+      fetch: {
+        register(spec) {
+          if (routes.has(spec.path)) throw new Error(`Fetch route ${spec.path} is already registered`)
+          routes.set(spec.path, spec)
+          return () => routes.delete(spec.path)
+        },
+      },
+    }
+
+    const updatedEntries = []
+    let cutoverRuns = 0
+    const mockCtx = {
+      loader: {
+        entries: () => [
+          {
+            id: 'include:dsh-kernel-console',
+            options: { name: '@local/dsh-kernel-console', disabled: false, config: { k: 1 } },
+            fiber: {
+              state: 2,
+              async update(cfg, noSave) {
+                updatedEntries.push({ cfg, noSave })
+              },
+            },
+          },
+        ],
+        async await() {},
+      },
+      kernel: {
+        slots: {
+          listSlots: () => [],
+          listOperationCapturedNames: () => [],
+          async runAtomicCutover(fn) {
+            cutoverRuns += 1
+            await fn()
+          },
+        },
+        getPendingChanges: () => [],
+        getPendingPlan: () => null,
+        applyTransition: async () => ({ status: 'applied' }),
+      },
+    }
+
+    const service = new KernelConsoleService({
+      ctx: mockCtx,
+      profilePath: DEFAULT_PROFILE_PATH,
+      engineRoot: DEFAULT_ENGINE_ROOT,
+      policyPath: false,
+    })
+    const dispose = registerKernelConsoleHttpRoutes(connection, { service })
+
+    try {
+      const sRes = await routes.get('/api/dsh-kernel-console.session').fetch(
+        new Request('http://127.0.0.1:3083/api/dsh-kernel-console.session', {
+          method: 'GET',
+          headers: { 'sec-fetch-site': 'same-origin' },
+        }),
+      )
+      const token = sRes.headers.get(UI_TOKEN_HEADER)
+      assert.ok(token)
+
+      // Unauthenticated reload is rejected 403
+      const denied = await routes.get('/api/dsh-kernel-console.reload').fetch(
+        new Request('http://127.0.0.1:3083/api/dsh-kernel-console.reload', {
+          method: 'POST',
+          body: JSON.stringify({ nodeIds: ['host:@local/dsh-kernel-console'] }),
+        }),
+      )
+      assert.equal(denied.status, 403)
+
+      // Trusted UI reload succeeds in-place inside atomic cutover
+      const okRes = await routes.get('/api/dsh-kernel-console.reload').fetch(
+        new Request('http://127.0.0.1:3083/api/dsh-kernel-console.reload', {
+          method: 'POST',
+          headers: {
+            'sec-fetch-site': 'same-origin',
+            [UI_TOKEN_HEADER]: token,
+          },
+          body: JSON.stringify({ nodeIds: ['host:@local/dsh-kernel-console'] }),
+        }),
+      )
+      const okJson = await okRes.json()
+      assert.equal(okRes.status, 200)
+      assert.equal(okJson.ok, true)
+      assert.deepEqual(okJson.reloadedEntries, ['include:dsh-kernel-console'])
+      assert.equal(cutoverRuns, 1)
+      assert.equal(updatedEntries.length, 1)
+      assert.equal(updatedEntries[0].noSave, true)
+    } finally {
+      dispose()
+      service.dispose()
+    }
+  })
+
+  it('registers live-update systemPrompt guidance via apply() only when live kernel applyEnabled is true', async () => {
+    const { apply } = await import('../index.js')
+    const sections = []
+    const effects = []
+    const makeCtx = (withLiveKernel) => ({
+      ...(withLiveKernel
+        ? {
+            kernel: {
+              slots: { listSlots: () => [] },
+              applyTransition: async () => ({ status: 'applied' }),
+              getPendingChanges: () => [],
+              getPendingPlan: () => null,
+            },
+          }
+        : {}),
+      effect(fn) {
+        const dispose = fn()
+        if (typeof dispose === 'function') effects.push(dispose)
+      },
+      inject(deps, cb) {
+        if (deps.includes('systemPrompt')) cb(this)
+      },
+      systemPrompt: {
+        getSectionOrder: (name) => (name === 'WEB_SURFACE' ? 500 : 100),
+        section(spec) {
+          sections.push(spec)
+          return () => {}
+        },
+      },
+    })
+
+    try {
+      await apply(makeCtx(true), { policyPath: false })
+      await apply(makeCtx(false), { policyPath: false })
+      assert.equal(sections.length, 2)
+      assert.equal(sections[0].name, 'kernel-console:live-update')
+      assert.equal(sections[0].order, 501)
+      assert.match(sections[0].text(), /kernel_update\(action="probe"\)/)
+      assert.match(sections[0].text(), /selectedChangeIds/)
+      assert.match(sections[0].text(), /kernel_update\(action="rollout"\)/)
+      // Read-only instance emits empty prompt section
+      assert.equal(sections[1].text(), '')
+    } finally {
+      for (const fn of effects) fn()
+    }
+  })
+
+  it('reports live native + external running sessions via internal.drain-status (token-gated)', async () => {
+    const prevToken = process.env.DSH_GEN_CONTROL_TOKEN
+    process.env.DSH_GEN_CONTROL_TOKEN = 'test-drain-token-987654321'
+    const listeners = new Map()
+    const nativeAgents = [
+      { id: 'session-native-busy', status: 'running' },
+      { id: 'session-native-idle', status: 'idle' },
+    ]
+    const externalObservedRunning = new Set(['session-acp-running'])
+    const mockCtx = {
+      agents: { list: () => nativeAgents },
+      sessionController: { externalObservedRunning },
+      on(event, fn) {
+        if (!listeners.has(event)) listeners.set(event, new Set())
+        listeners.get(event).add(fn)
+        return () => listeners.get(event)?.delete(fn)
+      },
+      emit(event, ...args) {
+        for (const fn of listeners.get(event) || []) fn(...args)
+      },
+    }
+    const service = new KernelConsoleService({ ctx: mockCtx, policyPath: false })
+    const routes = new Map()
+    const fakeConnection = {
+      fetch: {
+        register(spec) {
+          routes.set(spec.path, spec)
+          return () => routes.delete(spec.path)
+        },
+      },
+    }
+    const dispose = registerKernelConsoleHttpRoutes(fakeConnection, { service })
+    try {
+      const route = routes.get('/api/dsh-kernel-console.internal.drain-status')
+      assert.ok(route, 'Expected internal.drain-status route')
+
+      // Missing/wrong token is rejected 403
+      const denied = await route.fetch(new Request('http://127.0.0.1:13687/api/dsh-kernel-console.internal.drain-status'))
+      assert.equal(denied.status, 403)
+
+      // Authorized call returns both native and external running sessions
+      const res1 = await route.fetch(
+        new Request('http://127.0.0.1:13687/api/dsh-kernel-console.internal.drain-status', {
+          headers: { 'x-dsh-gen-control-token': 'test-drain-token-987654321' },
+        }),
+      )
+      assert.equal(res1.status, 200)
+      const body1 = await res1.json()
+      assert.equal(body1.runningSessions, 2)
+      assert.equal(body1.nativeRunningCount, 1)
+      assert.equal(body1.externalRunningCount, 1)
+      assert.deepEqual(body1.runningSessionIds, ['session-acp-running', 'session-native-busy'])
+
+      // Event-driven api-session/status updates track additional running sessions and clear on stop
+      mockCtx.emit('api-session/status', 'session-event-busy', true)
+      assert.equal(service.getDrainStatus().runningSessions, 3)
+
+      nativeAgents[0].status = 'idle'
+      externalObservedRunning.delete('session-acp-running')
+      mockCtx.emit('api-session/status', 'session-event-busy', false)
+      assert.equal(service.getDrainStatus().runningSessions, 0)
+      assert.deepEqual(service.getDrainStatus().runningSessionIds, [])
+    } finally {
+      dispose()
+      service.dispose()
+      if (prevToken === undefined) delete process.env.DSH_GEN_CONTROL_TOKEN
+      else process.env.DSH_GEN_CONTROL_TOKEN = prevToken
+    }
+  })
+})
+
+describe('Dual-Generation Gateway Drain Safety (gateway.mjs)', () => {
+  it('matches canonical realpath session.lock targets behind symlinked DSH_INSTANCE_DIR', async () => {
+    const { matchesHomeLockTarget, resolveCanonicalDir } = await import('../../gateway/gateway.mjs')
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-gw-symlink-'))
+    try {
+      const realHome = path.join(tmpRoot, 'prod-0.2.2-rc.5', 'home')
+      const linkDir = path.join(tmpRoot, 'current')
+      fs.mkdirSync(realHome, { recursive: true })
+      fs.symlinkSync(path.join(tmpRoot, 'prod-0.2.2-rc.5'), linkDir)
+
+      const symlinkHome = path.join(linkDir, 'home')
+      const canonicalHome = resolveCanonicalDir(symlinkHome)
+      assert.equal(canonicalHome, fs.realpathSync(realHome))
+
+      const kernelFdTarget = path.join(canonicalHome, 'sessions/--root-work--/session-1/session.lock')
+      assert.equal(matchesHomeLockTarget(kernelFdTarget, [symlinkHome, canonicalHome]), true)
+      // Sibling prefix must NOT falsely match
+      const siblingTarget = `${canonicalHome}-backup/sessions/s1/session.lock`
+      assert.equal(matchesHomeLockTarget(siblingTarget, [symlinkHome, canonicalHome]), false)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('never retires a draining generation while runningSessions > 0 even when activeWs drops to 0', async () => {
+    const { evaluateDrainRetireDecision } = await import('../../gateway/gateway.mjs')
+
+    // Exact regression for bolt-ops Turn 72: browser tabs refreshed (activeWs=0),
+    // but an in-flight turn is still running (runningSessions=1) -> MUST wait!
+    const d1 = evaluateDrainRetireDecision({
+      activeWs: 0,
+      activeStreams: 0,
+      activeHttp: 0,
+      activeSessionLocks: 9,
+      drainProbeUnsupported: false,
+      lastDrainProbeOk: true,
+      runningSessions: 1,
+      drainedMs: 65_000,
+      graceTimeoutMs: 1_800_000,
+      idleSince: 1000,
+      now: 10_000,
+      retireDebounceMs: 5_000,
+    })
+    assert.equal(d1.action, 'wait')
+    assert.equal(d1.busy, true)
+    assert.equal(d1.nextIdleSince, null)
+
+    // Fail-closed when drain-status probe has not succeeded yet
+    const d2 = evaluateDrainRetireDecision({
+      activeWs: 0,
+      activeStreams: 0,
+      activeHttp: 0,
+      activeSessionLocks: 0,
+      drainProbeUnsupported: false,
+      lastDrainProbeOk: false,
+      runningSessions: null,
+      drainedMs: 10_000,
+      graceTimeoutMs: 1_800_000,
+      idleSince: null,
+      now: 20_000,
+      retireDebounceMs: 5_000,
+    })
+    assert.equal(d2.action, 'wait')
+    assert.equal(d2.busy, true)
+
+    // Once runningSessions === 0 and activeWs === 0, idle cached session.lock fds do NOT stall drain
+    const d3 = evaluateDrainRetireDecision({
+      activeWs: 0,
+      activeStreams: 0,
+      activeHttp: 0,
+      activeSessionLocks: 9,
+      drainProbeUnsupported: false,
+      lastDrainProbeOk: true,
+      runningSessions: 0,
+      drainedMs: 70_000,
+      graceTimeoutMs: 1_800_000,
+      idleSince: null,
+      now: 100_000,
+      retireDebounceMs: 5_000,
+    })
+    assert.equal(d3.action, 'wait')
+    assert.equal(d3.reason, 'debounce-start')
+    assert.equal(d3.nextIdleSince, 100_000)
+
+    const d4 = evaluateDrainRetireDecision({
+      activeWs: 0,
+      activeStreams: 0,
+      activeHttp: 0,
+      activeSessionLocks: 9,
+      drainProbeUnsupported: false,
+      lastDrainProbeOk: true,
+      runningSessions: 0,
+      drainedMs: 76_000,
+      graceTimeoutMs: 1_800_000,
+      idleSince: 100_000,
+      now: 105_000,
+      retireDebounceMs: 5_000,
+    })
+    assert.equal(d4.action, 'retire')
+    assert.equal(d4.reason, 'drained-clean')
+
+    // Legacy fallback (404 on internal.drain-status) still respects canonical activeSessionLocks
+    const d5 = evaluateDrainRetireDecision({
+      activeWs: 0,
+      activeStreams: 0,
+      activeHttp: 0,
+      activeSessionLocks: 2,
+      drainProbeUnsupported: true,
+      lastDrainProbeOk: false,
+      runningSessions: null,
+      drainedMs: 10_000,
+      graceTimeoutMs: 1_800_000,
+      idleSince: null,
+      now: 10_000,
+      retireDebounceMs: 5_000,
+    })
+    assert.equal(d5.action, 'wait')
+    assert.equal(d5.busy, true)
+
+    // Grace timeout forces retirement cleanly
+    const d6 = evaluateDrainRetireDecision({
+      activeWs: 1,
+      runningSessions: 1,
+      lastDrainProbeOk: true,
+      drainedMs: 1_800_000,
+      graceTimeoutMs: 1_800_000,
+    })
+    assert.equal(d6.action, 'retire')
+    assert.equal(d6.reason, 'grace-timeout-1800000ms')
   })
 })

@@ -29,8 +29,8 @@ window.__ModuleLoader__.load({
 
     const ROLE_ZH = {
       changed: '变更源头',
-      'shell-reboot': '壳层必重启 (233)',
-      'cascade-restart': '硬级联重启',
+      'shell-reboot': '需蓝绿滚动',
+      'cascade-restart': '牵连重载',
       'client-reload': '客户端重载',
       'cutover-protected': '截断门保活',
       'soft-rebound': '软依赖重挂',
@@ -221,7 +221,7 @@ window.__ModuleLoader__.load({
       const shellCount = (preview.shellRebootTriggers || []).length
       if (shellCount > 0) {
         return {
-          text: `已选 ${selectedCount} 项 · 重启 ${c.restartClosureTotal} · 触及壳层 233 (${shellCount})`,
+          text: `已选 ${selectedCount} 项 · 牵连 ${c.restartClosureTotal} · 需蓝绿滚动 (${shellCount})`,
           tone: 'danger',
         }
       }
@@ -473,7 +473,7 @@ window.__ModuleLoader__.load({
               {
                 key: 'host-standalone',
                 label: '独立 / 软耦',
-                sub: '无硬依赖边 · 含启动壳层',
+                sub: '无强依赖 · 含底层核心',
                 items: nodes.filter((n) => metricsById.get(n.id).isStandalone).sort(sortStandalone),
               },
             ]
@@ -1051,11 +1051,95 @@ window.__ModuleLoader__.load({
   border-color: var(--kc-border);
 }
 
+.kc-probe-toast {
+  position: absolute;
+  top: 40px;
+  right: 0;
+  z-index: 48;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 420px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--kc-border-strong);
+  background: var(--kc-bg);
+  color: var(--kc-text);
+  font-size: 11.5px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+}
+
+.kc-probe-toast.is-err {
+  border-color: rgba(220, 38, 38, 0.35);
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.kc-bg-callout {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(217, 119, 6, 0.32);
+  background: rgba(254, 243, 199, 0.55);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--kc-text);
+}
+
+.kc-bg-callout-title {
+  font-weight: 650;
+  color: #92400e;
+}
+
+.kc-bg-callout-note {
+  font-size: 11px;
+  color: var(--kc-text-2);
+  padding-top: 4px;
+  border-top: 1px dashed rgba(217, 119, 6, 0.25);
+}
+
 .kc-alert-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: var(--kc-amber);
+}
+
+.kc-gear-btn {
+  width: 28px;
+  padding: 0;
+  justify-content: center;
+  position: relative;
+}
+
+.kc-gear-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--kc-green);
+}
+
+.kc-settings-pop {
+  position: absolute;
+  top: 36px;
+  right: 0;
+  width: 396px;
+  max-height: calc(100vh - 76px);
+  overflow-y: auto;
+  padding: 12px 14px;
+  border-radius: 9px;
+  background: var(--kc-elevated);
+  border: 1px solid var(--kc-border-strong);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.16);
+  z-index: 66;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .kc-apply-btn {
@@ -2559,19 +2643,19 @@ window.__ModuleLoader__.load({
               'div',
               { className: `kc-pop-callout ${metrics.triggers233 ? 'is-danger' : ''}` },
               metrics.blastCount > 1
-                ? `单独修改将级联重启 ${metrics.blastCount} 个模块${
+                ? `单独修改会牵连重载 ${metrics.blastCount} 个模块${
                     metrics.triggers233
-                      ? `，触及壳层 233（${metrics.shellTargets.map((s) => shortPkgName(s.packageName)).join('、')}）`
+                      ? `，涉及底层核心，需蓝绿滚动（${metrics.shellTargets.map((s) => shortPkgName(s.packageName)).join('、')}）`
                       : ''
                   }${metrics.softCount > 0 ? `，另有 ${metrics.softCount} 处软依赖重挂` : ''}。`
-                : `安全叶子模块（仅重载自身）${metrics.softCount > 0 ? `，含 ${metrics.softCount} 处软依赖重挂` : ''}。`,
+                : `安全独立模块（仅重载自身）${metrics.softCount > 0 ? `，含 ${metrics.softCount} 处软依赖重挂` : ''}。`,
             ),
 
           rawNode.shellRebootReason &&
             h(
               'div',
               { className: 'kc-pop-callout is-danger' },
-              `壳层边界 (233)：${rawNode.shellRebootReason.reason}`,
+              `底层核心（需蓝绿滚动）：${rawNode.shellRebootReason.reason}`,
             ),
 
           cutGateForNode.length > 0 &&
@@ -2670,6 +2754,384 @@ window.__ModuleLoader__.load({
     }
 
     /* ======================================================================
+       TOPBAR GEAR ICON & FLOATING HOT-RELOAD SETTINGS PANEL
+       ====================================================================== */
+    function GearIcon({ size = 14 }) {
+      return h(
+        'svg',
+        {
+          width: size,
+          height: size,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.9,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+        },
+        h('circle', { cx: 12, cy: 12, r: 3.2 }),
+        h('path', {
+          d: 'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
+        }),
+      )
+    }
+
+    function HotReloadSettingsPanel({
+      session,
+      policy,
+      policyBusy,
+      policyError,
+      lastAutoReload,
+      onUpdatePolicy,
+      onClose,
+    }) {
+      const [includeDraft, setIncludeDraft] = useState('')
+      const [excludeDraft, setExcludeDraft] = useState('')
+
+      const effectivePolicy = policy || {
+        probe: { onOpenAndRefresh: true, onForegroundPoll: false, minIntervalMs: 2000 },
+        autoReload: {
+          enabled: false,
+          settleMs: 2000,
+          allowSlotCutover: true,
+          allowCascadeReload: false,
+          allowGatewayRollout: false,
+          blockOnBlockerPenetration: true,
+          blockOnConflict: true,
+          includeTargets: [],
+          excludeTargets: [],
+        },
+        agentControl: { allowProbe: true, allowApply: true, allowRollout: true },
+      }
+
+      useEffect(() => {
+        const inc = effectivePolicy?.autoReload?.includeTargets
+        setIncludeDraft(Array.isArray(inc) ? inc.join(', ') : '')
+      }, [effectivePolicy?.autoReload?.includeTargets])
+
+      useEffect(() => {
+        const list = effectivePolicy?.autoReload?.excludeTargets
+        setExcludeDraft(Array.isArray(list) ? list.join(', ') : '')
+      }, [effectivePolicy?.autoReload?.excludeTargets])
+
+      return h(
+        'div',
+        { className: 'kc-settings-pop', onClick: (e) => e.stopPropagation() },
+        h(
+          'div',
+          { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 } },
+          h('div', { className: 'kc-apply-pop-title' }, '热更新与探测设置'),
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+            h(
+              'span',
+              {
+                style: {
+                  fontSize: 11,
+                  color: effectivePolicy.autoReload.enabled ? 'var(--kc-green)' : 'var(--kc-text-3)',
+                },
+              },
+              policyBusy
+                ? '保存中...'
+                : effectivePolicy.autoReload.enabled
+                  ? '自动热重载：已开启'
+                  : '自动热重载：已关闭',
+            ),
+            onClose &&
+              h(
+                'button',
+                { type: 'button', className: 'kc-link-btn', onClick: onClose, title: '关闭设置' },
+                '×',
+              ),
+          ),
+        ),
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12 } },
+          h(
+            'label',
+            { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' } },
+            h('input', {
+              type: 'checkbox',
+              checked: Boolean(effectivePolicy.probe.onOpenAndRefresh),
+              disabled: policyBusy,
+              onChange: (e) =>
+                onUpdatePolicy &&
+                onUpdatePolicy({ probe: { onOpenAndRefresh: Boolean(e.target.checked) } }),
+            }),
+            h('span', null, '打开控制台 / 刷新拓扑时自动探测磁盘变更'),
+          ),
+          h(
+            'label',
+            { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' } },
+            h('input', {
+              type: 'checkbox',
+              checked: Boolean(effectivePolicy.probe.onForegroundPoll),
+              disabled: policyBusy,
+              onChange: (e) =>
+                onUpdatePolicy &&
+                onUpdatePolicy({ probe: { onForegroundPoll: Boolean(e.target.checked) } }),
+            }),
+            h('span', null, '前台可见时每 4 秒自动探测（含切回标签页即扫）'),
+          ),
+          h(
+            'label',
+            { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', marginTop: 3 } },
+            h('input', {
+              type: 'checkbox',
+              checked: Boolean(effectivePolicy.autoReload.enabled),
+              disabled: policyBusy,
+              onChange: (e) =>
+                onUpdatePolicy &&
+                onUpdatePolicy({ autoReload: { enabled: Boolean(e.target.checked) } }),
+            }),
+            h('strong', { style: { color: 'var(--kc-text)' } }, '启用自动热重载（默认关闭，按下方规则自动生效）'),
+          ),
+        ),
+        effectivePolicy.autoReload.enabled &&
+          h(
+            'div',
+            {
+              style: {
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 5,
+                padding: '7px 9px',
+                borderRadius: 6,
+                background: 'var(--kc-surface)',
+                border: '1px solid var(--kc-border)',
+                fontSize: 11.5,
+              },
+            },
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+              h('span', { style: { color: 'var(--kc-text-2)' } }, '静默稳定等待：'),
+              [1000, 2000, 3000, 5000].map((ms) =>
+                h(
+                  'button',
+                  {
+                    key: ms,
+                    type: 'button',
+                    className: `kc-action-btn ${effectivePolicy.autoReload.settleMs === ms ? 'is-primary' : ''}`,
+                    style: { height: 22, padding: '0 7px', fontSize: 11 },
+                    disabled: policyBusy,
+                    onClick: () =>
+                      onUpdatePolicy &&
+                      onUpdatePolicy({ autoReload: { settleMs: ms } }),
+                  },
+                  `${ms / 1000}s`,
+                ),
+              ),
+            ),
+            h(
+              'label',
+              { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' } },
+              h('input', {
+                type: 'checkbox',
+                checked: Boolean(effectivePolicy.autoReload.allowSlotCutover),
+                disabled: policyBusy,
+                onChange: (e) =>
+                  onUpdatePolicy &&
+                  onUpdatePolicy({ autoReload: { allowSlotCutover: Boolean(e.target.checked) } }),
+              }),
+              h('span', null, '允许自动执行：安全插槽热切（进程内切换，不断旧会话）'),
+            ),
+            h(
+              'label',
+              { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' } },
+              h('input', {
+                type: 'checkbox',
+                checked: Boolean(effectivePolicy.autoReload.allowCascadeReload),
+                disabled: policyBusy,
+                onChange: (e) =>
+                  onUpdatePolicy &&
+                  onUpdatePolicy({ autoReload: { allowCascadeReload: Boolean(e.target.checked) } }),
+              }),
+              h('span', null, '允许自动执行：普通插件热重载（可能顺带重载关联插件）'),
+            ),
+            h(
+              'label',
+              { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' } },
+              h('input', {
+                type: 'checkbox',
+                checked: Boolean(effectivePolicy.autoReload.allowGatewayRollout),
+                disabled: policyBusy || !session?.gatewayEnabled,
+                onChange: (e) =>
+                  onUpdatePolicy &&
+                  onUpdatePolicy({ autoReload: { allowGatewayRollout: Boolean(e.target.checked) } }),
+              }),
+              h(
+                'span',
+                null,
+                session?.gatewayEnabled
+                  ? '允许自动执行：蓝绿滚动（改到底层核心时自动拉起新进程）'
+                  : '允许自动执行：蓝绿滚动（当前单进程模式不可用）',
+              ),
+            ),
+            h(
+              'label',
+              { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' } },
+              h('input', {
+                type: 'checkbox',
+                checked: Boolean(effectivePolicy.autoReload.blockOnBlockerPenetration),
+                disabled: policyBusy,
+                onChange: (e) =>
+                  onUpdatePolicy &&
+                  onUpdatePolicy({ autoReload: { blockOnBlockerPenetration: Boolean(e.target.checked) } }),
+              }),
+              h('span', null, '安全护栏：检测到高风险内部依赖时，暂停等待人工确认'),
+            ),
+            h(
+              'label',
+              { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' } },
+              h('input', {
+                type: 'checkbox',
+                checked: Boolean(effectivePolicy.autoReload.blockOnConflict),
+                disabled: policyBusy,
+                onChange: (e) =>
+                  onUpdatePolicy &&
+                  onUpdatePolicy({ autoReload: { blockOnConflict: Boolean(e.target.checked) } }),
+              }),
+              h('span', null, '安全护栏：多个插件抢占同一服务时，暂停等待人工确认'),
+            ),
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: 6, marginTop: 2 } },
+              h('span', { style: { color: 'var(--kc-text-2)', whiteSpace: 'nowrap' } }, '仅限白名单：'),
+              h('input', {
+                type: 'text',
+                value: includeDraft,
+                placeholder: '留空不限，逗号分隔（如 dsh-context-os）',
+                style: {
+                  flex: 1,
+                  minWidth: 0,
+                  height: 24,
+                  padding: '0 6px',
+                  fontSize: 11,
+                  borderRadius: 4,
+                  border: '1px solid var(--kc-border)',
+                  background: 'var(--kc-bg)',
+                  color: 'var(--kc-text)',
+                },
+                onChange: (e) => setIncludeDraft(e.target.value),
+                onBlur: () =>
+                  onUpdatePolicy &&
+                  onUpdatePolicy({ autoReload: { includeTargets: includeDraft } }),
+                onKeyDown: (e) => {
+                  if (e.key === 'Enter') {
+                    onUpdatePolicy &&
+                      onUpdatePolicy({ autoReload: { includeTargets: includeDraft } })
+                  }
+                },
+              }),
+            ),
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: 6, marginTop: 2 } },
+              h('span', { style: { color: 'var(--kc-text-2)', whiteSpace: 'nowrap' } }, '排除目标：'),
+              h('input', {
+                type: 'text',
+                value: excludeDraft,
+                placeholder: '逗号分隔，如 dsh-acp-adapter',
+                style: {
+                  flex: 1,
+                  minWidth: 0,
+                  height: 24,
+                  padding: '0 6px',
+                  fontSize: 11,
+                  borderRadius: 4,
+                  border: '1px solid var(--kc-border)',
+                  background: 'var(--kc-bg)',
+                  color: 'var(--kc-text)',
+                },
+                onChange: (e) => setExcludeDraft(e.target.value),
+                onBlur: () =>
+                  onUpdatePolicy &&
+                  onUpdatePolicy({ autoReload: { excludeTargets: excludeDraft } }),
+                onKeyDown: (e) => {
+                  if (e.key === 'Enter') {
+                    onUpdatePolicy &&
+                      onUpdatePolicy({ autoReload: { excludeTargets: excludeDraft } })
+                  }
+                },
+              }),
+            ),
+          ),
+        h(
+          'div',
+          {
+            style: {
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 4,
+              paddingTop: 7,
+              borderTop: '1px dashed var(--kc-border)',
+              fontSize: 11.5,
+            },
+          },
+          h('strong', { style: { color: 'var(--kc-text-2)', fontSize: 11.5 } }, 'Agent 更新权限（默认开放，支持选择性更新部分变动）'),
+          h(
+            'label',
+            { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' } },
+            h('input', {
+              type: 'checkbox',
+              checked: Boolean(effectivePolicy.agentControl?.allowProbe ?? true),
+              disabled: policyBusy,
+              onChange: (e) =>
+                onUpdatePolicy &&
+                onUpdatePolicy({ agentControl: { allowProbe: Boolean(e.target.checked) } }),
+            }),
+            h('span', null, '允许 Agent 主动探测变更与预览影响范围'),
+          ),
+          h(
+            'label',
+            { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' } },
+            h('input', {
+              type: 'checkbox',
+              checked: Boolean(effectivePolicy.agentControl?.allowApply ?? true),
+              disabled: policyBusy,
+              onChange: (e) =>
+                onUpdatePolicy &&
+                onUpdatePolicy({ agentControl: { allowApply: Boolean(e.target.checked) } }),
+            }),
+            h('span', null, '允许 Agent 选择性应用全部或部分待生效变动'),
+          ),
+          h(
+            'label',
+            { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' } },
+            h('input', {
+              type: 'checkbox',
+              checked: Boolean(effectivePolicy.agentControl?.allowRollout ?? true),
+              disabled: policyBusy,
+              onChange: (e) =>
+                onUpdatePolicy &&
+                onUpdatePolicy({ agentControl: { allowRollout: Boolean(e.target.checked) } }),
+            }),
+            h('span', null, '允许 Agent 触发蓝绿滚动'),
+          ),
+        ),
+        policyError &&
+          h('div', { className: 'kc-apply-pop-receipt is-err' }, policyError),
+        lastAutoReload &&
+          h(
+            'div',
+            {
+              className: `kc-apply-pop-receipt ${lastAutoReload.status === 'failed' ? 'is-err' : ''}`,
+              style: { fontSize: 11 },
+            },
+            lastAutoReload.status === 'applied'
+              ? `最近自动生效：${(lastAutoReload.targets || []).join(', ') || '已完成'}`
+              : lastAutoReload.status === 'skipped'
+                ? `自动热重载已拦截待确认：${lastAutoReload.reason} · ${(lastAutoReload.targets || []).join(', ')}`
+                : `最近自动热重载失败：${lastAutoReload.reason || '未知错误'}`,
+          ),
+      )
+    }
+
+    /* ======================================================================
        L2 UNIFIED BACKSTAGE DRAWER (0 FOOTPRINT WHEN CLOSED)
        ====================================================================== */
     function BackstageDrawer({
@@ -2695,11 +3157,24 @@ window.__ModuleLoader__.load({
       onTriggerRollout,
       rolloutBusy,
       rolloutReceipt,
+      blueGreenReasons,
+      onProbeDiskChanges,
+      probeBusy,
+      probeReceipt,
+      policy,
+      lastAutoReload,
+      onOpenSettings,
     }) {
       const [tab, setTab] = useState(initialTab || 'penetration')
       const [filterText, setFilterText] = useState('')
       const [expandedPkgId, setExpandedPkgId] = useState(focusNodeId || null)
       const [checkedPendingIds, setCheckedPendingIds] = useState([])
+
+      const effectivePolicy = policy || {
+        probe: { onOpenAndRefresh: true, onForegroundPoll: false, minIntervalMs: 2000 },
+        autoReload: { enabled: false },
+        agentControl: { allowProbe: true, allowApply: true, allowRollout: true },
+      }
 
       useEffect(() => {
         if (initialTab) setTab(initialTab)
@@ -3031,18 +3506,36 @@ window.__ModuleLoader__.load({
                     'div',
                     { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 } },
                     h('strong', { style: { color: 'var(--kc-text)' } }, '运行态代际与插槽'),
-                    session?.gatewayEnabled
-                      ? h(
+                    h(
+                      'div',
+                      { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+                      Boolean(session?.applyEnabled) &&
+                        h(
                           'button',
                           {
                             type: 'button',
                             className: 'kc-action-btn',
-                            disabled: rolloutBusy,
-                            onClick: onTriggerRollout,
+                            disabled: probeBusy,
+                            onClick: onProbeDiskChanges,
+                            title: '主动比对内存已加载模块与磁盘文件（不依赖文件监听）',
                           },
-                          rolloutBusy ? '滚动中...' : '一键滚动新代际',
-                        )
-                      : h('span', { style: { fontSize: 11, color: 'var(--kc-text-3)' } }, '单进程模式'),
+                          probeBusy ? '探测中...' : '探测变更',
+                        ),
+                      session?.gatewayEnabled && Array.isArray(blueGreenReasons) && blueGreenReasons.length > 0
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'kc-action-btn is-primary',
+                              disabled: rolloutBusy,
+                              onClick: onTriggerRollout,
+                            },
+                            rolloutBusy ? '蓝绿滚动中...' : '蓝绿滚动',
+                          )
+                        : !session?.gatewayEnabled
+                          ? h('span', { style: { fontSize: 11, color: 'var(--kc-text-3)' } }, '单进程模式')
+                          : null,
+                    ),
                   ),
                   h(
                     'div',
@@ -3065,6 +3558,34 @@ window.__ModuleLoader__.load({
                       `待生效 ${(pendingChanges || []).length}`,
                     ),
                   ),
+                  Array.isArray(blueGreenReasons) &&
+                    blueGreenReasons.length > 0 &&
+                    h(
+                      'div',
+                      { className: 'kc-bg-callout' },
+                      h('div', { className: 'kc-bg-callout-title' }, '当前建议执行「蓝绿滚动」'),
+                      blueGreenReasons.map((r, idx) =>
+                        h(
+                          'div',
+                          { key: r.code || idx },
+                          h('strong', null, `${r.title}：`),
+                          r.detail,
+                        ),
+                      ),
+                      h(
+                        'div',
+                        { className: 'kc-bg-callout-note' },
+                        '蓝绿滚动会拉起新进程接管新会话（不阻碍启动）；旧进程进入排空并保留 30 分钟宽限期，避免打断正在运行的旧回合。',
+                      ),
+                    ),
+                  probeReceipt &&
+                    h(
+                      'div',
+                      {
+                        className: `kc-apply-pop-receipt ${probeReceipt.ok ? '' : 'is-err'}`,
+                      },
+                      probeReceipt.text,
+                    ),
                   rolloutReceipt &&
                     h(
                       'div',
@@ -3093,7 +3614,92 @@ window.__ModuleLoader__.load({
                         .map((s) => `${s.name}@g${s.generationId ?? 0}(ops:${s.inFlightOps}, consumers:${s.consumerCount})`)
                         .join(' · '),
                     ),
+                  session?.gatewayEnabled &&
+                    (!Array.isArray(blueGreenReasons) || blueGreenReasons.length === 0) &&
+                    h(
+                      'details',
+                      { style: { marginTop: 2, fontSize: 11, color: 'var(--kc-text-3)' } },
+                      h(
+                        'summary',
+                        { style: { cursor: 'pointer', userSelect: 'none' } },
+                        '应急操作：手动蓝绿滚动（当前无需蓝绿滚动）',
+                      ),
+                      h(
+                        'div',
+                        {
+                          style: {
+                            marginTop: 6,
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: 8,
+                            paddingTop: 6,
+                            borderTop: '1px dashed var(--kc-border)',
+                          },
+                        },
+                        h(
+                          'span',
+                          { style: { color: 'var(--kc-text-2)', lineHeight: 1.45 } },
+                          '日常插件变动直接点主页面「应用变更」即可完成进程内代际热切；仅在改引擎底座、新装插件或排查异常时才需蓝绿滚动。',
+                        ),
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'kc-action-btn',
+                            style: { flexShrink: 0 },
+                            disabled: rolloutBusy,
+                            onClick: onTriggerRollout,
+                          },
+                          rolloutBusy ? '滚动中...' : '手动蓝绿滚动',
+                        ),
+                      ),
+                    ),
                 ),
+
+                Boolean(session?.applyEnabled) &&
+                  h(
+                    'div',
+                    {
+                      className: 'kc-pop-callout',
+                      style: {
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                      },
+                    },
+                    h(
+                      'div',
+                      { style: { display: 'flex', flexDirection: 'column', gap: 2, fontSize: 11.5 } },
+                      h('strong', { style: { color: 'var(--kc-text)' } }, '热更新与探测设置'),
+                      h(
+                        'span',
+                        { style: { color: 'var(--kc-text-3)' } },
+                        `自动热重载：${effectivePolicy.autoReload?.enabled ? '已开启' : '已关闭'} · Agent 权限：${
+                          effectivePolicy.agentControl?.allowApply !== false ? '已开放' : '受限'
+                        }${
+                          lastAutoReload?.status === 'applied'
+                            ? ` · 最近自动生效 ${(lastAutoReload.targets || []).length} 项`
+                            : ''
+                        }`,
+                      ),
+                    ),
+                    onOpenSettings &&
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'kc-action-btn',
+                          onClick: () => {
+                            onClose && onClose()
+                            onOpenSettings()
+                          },
+                        },
+                        '打开设置',
+                      ),
+                  ),
 
                 Boolean(session?.applyEnabled) &&
                   (pendingChanges || []).length > 0 &&
@@ -3269,11 +3875,22 @@ window.__ModuleLoader__.load({
       const [backstageOpen, setBackstageOpen] = useState(false)
       const [backstageTab, setBackstageTab] = useState('penetration')
       const [backstageFocusId, setBackstageFocusId] = useState(null)
+      const [settingsPopOpen, setSettingsPopOpen] = useState(false)
       const [applyPopOpen, setApplyPopOpen] = useState(false)
       const [applyBusy, setApplyBusy] = useState(false)
       const [applyReceipt, setApplyReceipt] = useState(null)
+      const [reloadBusy, setReloadBusy] = useState(false)
       const [rolloutBusy, setRolloutBusy] = useState(false)
       const [rolloutReceipt, setRolloutReceipt] = useState(null)
+      const [probeBusy, setProbeBusy] = useState(false)
+      const [probeReceipt, setProbeReceipt] = useState(null)
+      const [probeToastVisible, setProbeToastVisible] = useState(false)
+      const [probeNeedsBlueGreen, setProbeNeedsBlueGreen] = useState(false)
+      const probeToastTimerRef = useRef(null)
+      const [policy, setPolicy] = useState(null)
+      const [policyBusy, setPolicyBusy] = useState(false)
+      const [policyError, setPolicyError] = useState('')
+      const [lastAutoReload, setLastAutoReload] = useState(null)
 
       // Pan / Zoom state
       const canvasRef = useRef(null)
@@ -3301,25 +3918,77 @@ window.__ModuleLoader__.load({
         else if (json?.uiSessionToken) setUiToken(json.uiSessionToken)
       }, [])
 
+      const sessionReqSeqRef = useRef(0)
+      const probeOnOpenRef = useRef(null)
+      useEffect(() => {
+        if (typeof policy?.probe?.onOpenAndRefresh === 'boolean') {
+          probeOnOpenRef.current = policy.probe.onOpenAndRefresh
+        }
+      }, [policy?.probe?.onOpenAndRefresh])
+
       const loadGraph = useCallback(
         async (forceRefresh = false) => {
+          const reqSeq = ++sessionReqSeqRef.current
           if (forceRefresh) setRefreshing(true)
           else setLoading(true)
           try {
+            let shouldProbe = true
+            if (typeof probeOnOpenRef.current === 'boolean') {
+              shouldProbe = probeOnOpenRef.current
+            } else {
+              try {
+                const cachedHint = window.localStorage.getItem('dsh.kernelConsole.probeOnOpen')
+                if (cachedHint === '0') shouldProbe = false
+              } catch {
+                // ignore storage errors
+              }
+            }
             const [sessRes, graphRes] = await Promise.all([
-              fetch('/api/dsh-kernel-console.session', { credentials: 'same-origin' }),
+              fetch(`/api/dsh-kernel-console.session${shouldProbe ? '?probe=1' : ''}`, {
+                credentials: 'same-origin',
+              }),
               fetch(`/api/dsh-kernel-console.graph?scope=all${forceRefresh ? '&refresh=1' : ''}`, {
                 credentials: 'same-origin',
               }),
             ])
             const sessJson = await sessRes.json().catch(() => null)
             captureToken(sessRes, sessJson)
-            if (sessJson && sessJson.ok) setSession(sessJson)
+            const isLatestSession = reqSeq === sessionReqSeqRef.current
+            if (isLatestSession && sessJson && sessJson.ok) {
+              setSession(sessJson)
+              if (sessJson.policy) {
+                setPolicy(sessJson.policy)
+                probeOnOpenRef.current = sessJson.policy.probe?.onOpenAndRefresh !== false
+                try {
+                  window.localStorage.setItem(
+                    'dsh.kernelConsole.probeOnOpen',
+                    sessJson.policy.probe?.onOpenAndRefresh === false ? '0' : '1',
+                  )
+                } catch {
+                  // ignore storage errors
+                }
+              }
+              if ('lastAutoReload' in sessJson) setLastAutoReload(sessJson.lastAutoReload || null)
+            }
             const graphJson = await graphRes.json()
             captureToken(graphRes, graphJson)
             if (!graphJson.ok) throw new Error(graphJson.error?.message || '拓扑加载失败')
             setGraph(graphJson.graph)
-            setRuntimeObservation(graphJson.runtimeObservation || null)
+            const nextObs = graphJson.runtimeObservation || null
+            if (isLatestSession) {
+              setRuntimeObservation(
+                nextObs && sessJson && sessJson.ok
+                  ? {
+                      ...nextObs,
+                      applyEnabled: sessJson.applyEnabled,
+                      slots: sessJson.liveSlots || nextObs.slots,
+                      liveSlotServices: sessJson.liveSlotServices || nextObs.liveSlotServices,
+                      pendingChanges: sessJson.pendingChanges || [],
+                      pendingPlan: sessJson.pendingPlan || null,
+                    }
+                  : nextObs,
+              )
+            }
             setErrorMsg('')
           } catch (err) {
             setErrorMsg(err instanceof Error ? err.message : String(err))
@@ -3331,30 +4000,51 @@ window.__ModuleLoader__.load({
         [captureToken],
       )
 
-      const refreshSession = useCallback(async () => {
-        try {
-          const res = await fetch('/api/dsh-kernel-console.session', { credentials: 'same-origin' })
-          const json = await res.json().catch(() => null)
-          captureToken(res, json)
-          if (json && json.ok) {
-            setSession(json)
-            setRuntimeObservation((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    applyEnabled: json.applyEnabled,
-                    slots: json.liveSlots || prev.slots,
-                    liveSlotServices: json.liveSlotServices || prev.liveSlotServices,
-                    pendingChanges: json.pendingChanges || [],
-                    pendingPlan: json.pendingPlan || null,
-                  }
-                : prev,
+      const refreshSession = useCallback(
+        async (withProbe = false) => {
+          const reqSeq = ++sessionReqSeqRef.current
+          try {
+            const res = await fetch(
+              `/api/dsh-kernel-console.session${withProbe ? '?probe=1' : ''}`,
+              { credentials: 'same-origin' },
             )
+            const json = await res.json().catch(() => null)
+            captureToken(res, json)
+            if (reqSeq !== sessionReqSeqRef.current) return
+            if (json && json.ok) {
+              setSession(json)
+              if (json.policy) {
+                setPolicy(json.policy)
+                probeOnOpenRef.current = json.policy.probe?.onOpenAndRefresh !== false
+                try {
+                  window.localStorage.setItem(
+                    'dsh.kernelConsole.probeOnOpen',
+                    json.policy.probe?.onOpenAndRefresh === false ? '0' : '1',
+                  )
+                } catch {
+                  // ignore storage errors
+                }
+              }
+              if ('lastAutoReload' in json) setLastAutoReload(json.lastAutoReload || null)
+              setRuntimeObservation((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      applyEnabled: json.applyEnabled,
+                      slots: json.liveSlots || prev.slots,
+                      liveSlotServices: json.liveSlotServices || prev.liveSlotServices,
+                      pendingChanges: json.pendingChanges || [],
+                      pendingPlan: json.pendingPlan || null,
+                    }
+                  : prev,
+              )
+            }
+          } catch {
+            // ignore transient poll failures (e.g. during 233 reboot)
           }
-        } catch {
-          // ignore transient poll failures (e.g. during 233 reboot)
-        }
-      }, [captureToken])
+        },
+        [captureToken],
+      )
 
       useEffect(() => {
         loadGraph(false)
@@ -3362,13 +4052,28 @@ window.__ModuleLoader__.load({
 
       // Poll live kernel session gently ONLY when live apply is enabled, so external
       // perceived HMR changes surface cleanly in the top bar without user refresh.
+      // When foreground auto-probe is enabled, also pass ?probe=1 while visible + on focus.
       useEffect(() => {
         if (!session?.applyEnabled) return undefined
+        const foregroundProbe = Boolean(policy?.probe?.onForegroundPoll)
         const timer = setInterval(() => {
-          refreshSession()
+          const isVisible =
+            typeof document === 'undefined' || document.visibilityState === 'visible'
+          refreshSession(foregroundProbe && isVisible)
         }, 4000)
-        return () => clearInterval(timer)
-      }, [session?.applyEnabled, refreshSession])
+        const onWake = () => {
+          if (!foregroundProbe) return
+          if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+          refreshSession(true)
+        }
+        window.addEventListener('focus', onWake)
+        document.addEventListener('visibilitychange', onWake)
+        return () => {
+          clearInterval(timer)
+          window.removeEventListener('focus', onWake)
+          document.removeEventListener('visibilitychange', onWake)
+        }
+      }, [session?.applyEnabled, policy?.probe?.onForegroundPoll, refreshSession])
 
       const liveSlotsList = useMemo(() => {
         if (Array.isArray(session?.liveSlots) && session.liveSlots.length > 0) return session.liveSlots
@@ -3491,6 +4196,7 @@ window.__ModuleLoader__.load({
           if (e.key === 'Escape') {
             setSearchOpen(false)
             setApplyPopOpen(false)
+            setSettingsPopOpen(false)
             if (backstageOpen) setBackstageOpen(false)
             else if (detailNodeId) setDetailNodeId(null)
           } else if (e.key === '/' && document.activeElement?.tagName !== 'INPUT') {
@@ -3927,6 +4633,18 @@ window.__ModuleLoader__.load({
         })
       }, [])
 
+      const showProbeReceipt = useCallback((receipt) => {
+        setProbeReceipt(receipt)
+        setProbeToastVisible(true)
+        if (probeToastTimerRef.current) clearTimeout(probeToastTimerRef.current)
+        if (receipt?.ok) {
+          probeToastTimerRef.current = setTimeout(() => {
+            setProbeToastVisible(false)
+            probeToastTimerRef.current = null
+          }, 5500)
+        }
+      }, [])
+
       // Apply Confirmation Gate (strictly sends uiSessionToken + real pending planId or selectedChangeIds)
       const submitApply = useCallback(
         async (selectedChangeIds = null) => {
@@ -3968,24 +4686,40 @@ window.__ModuleLoader__.load({
                 setApplyReceipt({
                   ok: true,
                   text: json.rolloutTriggered
-                    ? `已写入 233 续话检查点，正在无断连滚动新代际 (${rec.planId || ''})...`
-                    : `已写入 233 续话检查点，壳层正在重启续跑 (${rec.planId || ''})...`,
+                    ? `已写入续话检查点，正在启动蓝绿滚动 (${rec.planId || ''})...`
+                    : `已写入续话检查点，正在重启进程续跑 (${rec.planId || ''})...`,
                 })
               } else if (rec.mode === 'slot-cutover') {
                 const cuts = (rec.cutovers || [])
                   .map((c) => `${c.service} g${c.previousGenerationId ?? 0}→g${c.nextGenerationId}`)
                   .join('、')
                 const kept = (rec.protectedConsumers || []).length
-                setApplyReceipt({
-                  ok: true,
-                  text: `热切已完成${cuts ? ` · ${cuts}` : ''} · 零重启保活 ${kept} 项${remainNote}`,
-                })
+                const msg = `热切已完成${cuts ? ` · ${cuts}` : ''} · 零重启保活 ${kept} 项${remainNote}`
+                if (remaining === 0) {
+                  setSelectedIds([])
+                  setFocusImpactedOnly(false)
+                  setApplyPopOpen(false)
+                  setApplyReceipt(null)
+                  showProbeReceipt({ ok: true, text: msg })
+                } else {
+                  const nextPendingNodes = resolvePendingChangesToNodes(json.pendingChanges || [], graph?.nodes || []).nodeIds
+                  setSelectedIds(nextPendingNodes)
+                  setApplyReceipt({ ok: true, text: msg })
+                }
                 refreshSession()
               } else {
-                setApplyReceipt({
-                  ok: true,
-                  text: `已应用变更 (${rec.mode || 'applied'})${remainNote}`,
-                })
+                const msg = `已应用变更 (${rec.mode || 'applied'})${remainNote}`
+                if (remaining === 0) {
+                  setSelectedIds([])
+                  setFocusImpactedOnly(false)
+                  setApplyPopOpen(false)
+                  setApplyReceipt(null)
+                  showProbeReceipt({ ok: true, text: msg })
+                } else {
+                  const nextPendingNodes = resolvePendingChangesToNodes(json.pendingChanges || [], graph?.nodes || []).nodeIds
+                  setSelectedIds(nextPendingNodes)
+                  setApplyReceipt({ ok: true, text: msg })
+                }
                 refreshSession()
               }
             } else if (res.status === 501 && json.dryRunOnly) {
@@ -4008,8 +4742,195 @@ window.__ModuleLoader__.load({
             setApplyBusy(false)
           }
         },
-        [uiToken, pendingPlan, pendingChanges, scope, decisions, refreshSession],
+        [uiToken, pendingPlan, pendingChanges, scope, decisions, refreshSession, graph, showProbeReceipt],
       )
+
+      const reloadSelectedHostNodes = useCallback(
+        async (nodeIds) => {
+          const targets = (Array.isArray(nodeIds) ? nodeIds : []).filter((id) =>
+            String(id).startsWith('host:'),
+          )
+          if (targets.length === 0) return
+          setReloadBusy(true)
+          try {
+            let token = uiToken
+            if (!token) {
+              const sRes = await fetch('/api/dsh-kernel-console.session', { credentials: 'same-origin' })
+              const sJson = await sRes.json().catch(() => null)
+              token = sRes.headers.get(UI_TOKEN_HEADER) || sJson?.uiSessionToken || ''
+              if (token) setUiToken(token)
+            }
+            const res = await fetch('/api/dsh-kernel-console.reload', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: {
+                'content-type': 'application/json',
+                ...(token ? { [UI_TOKEN_HEADER]: token } : {}),
+              },
+              body: JSON.stringify({ nodeIds: targets }),
+            })
+            const json = await res.json().catch(() => ({}))
+            captureToken(res, json)
+            if (res.ok && json.ok) {
+              const appliedN = Array.isArray(json.appliedPendingIds) ? json.appliedPendingIds.length : 0
+              const reloadedN = Array.isArray(json.reloadedEntries) ? json.reloadedEntries.length : 0
+              const parts = []
+              if (appliedN > 0) parts.push(`热更待生效 ${appliedN} 项`)
+              if (reloadedN > 0) parts.push(`原地重载 ${reloadedN} 个插件`)
+              setSelectedIds([])
+              setFocusImpactedOnly(false)
+              setApplyPopOpen(false)
+              showProbeReceipt({
+                ok: true,
+                text: `已完成：${parts.join(' · ') || '重载已生效'}（不换进程、不断旧会话）`,
+              })
+              refreshSession()
+            } else {
+              showProbeReceipt({
+                ok: false,
+                text: json.error?.message || `重载失败 (${res.status})`,
+              })
+            }
+          } catch (err) {
+            showProbeReceipt({
+              ok: false,
+              text: err instanceof Error ? err.message : String(err),
+            })
+          } finally {
+            setReloadBusy(false)
+          }
+        },
+        [uiToken, captureToken, showProbeReceipt, refreshSession],
+      )
+
+      const updatePolicy = useCallback(
+        async (patch) => {
+          const reqSeq = ++sessionReqSeqRef.current
+          setPolicyBusy(true)
+          setPolicyError('')
+          try {
+            let token = uiToken
+            if (!token) {
+              const sRes = await fetch('/api/dsh-kernel-console.session', { credentials: 'same-origin' })
+              const sJson = await sRes.json().catch(() => null)
+              token = sRes.headers.get(UI_TOKEN_HEADER) || sJson?.uiSessionToken || ''
+              if (token) setUiToken(token)
+            }
+            const res = await fetch('/api/dsh-kernel-console.policy', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: {
+                'content-type': 'application/json',
+                ...(token ? { [UI_TOKEN_HEADER]: token } : {}),
+              },
+              body: JSON.stringify({ policy: patch }),
+            })
+            const json = await res.json().catch(() => ({}))
+            captureToken(res, json)
+            if (res.ok && json.ok && json.policy) {
+              if (reqSeq >= sessionReqSeqRef.current) {
+                setPolicy(json.policy)
+                probeOnOpenRef.current = json.policy.probe?.onOpenAndRefresh !== false
+                setSession((prev) => (prev ? { ...prev, policy: json.policy } : prev))
+                if ('lastAutoReload' in json) setLastAutoReload(json.lastAutoReload || null)
+              }
+              try {
+                window.localStorage.setItem(
+                  'dsh.kernelConsole.probeOnOpen',
+                  json.policy.probe?.onOpenAndRefresh === false ? '0' : '1',
+                )
+              } catch {
+                // ignore storage errors
+              }
+            } else {
+              setPolicyError(json.error?.message || `保存策略失败 (${res.status})`)
+            }
+          } catch (err) {
+            setPolicyError(err instanceof Error ? err.message : String(err))
+          } finally {
+            setPolicyBusy(false)
+          }
+        },
+        [uiToken, captureToken],
+      )
+
+      const triggerProbe = useCallback(async () => {
+        const reqSeq = ++sessionReqSeqRef.current
+        setProbeBusy(true)
+        setProbeReceipt(null)
+        try {
+          const res = await fetch('/api/dsh-kernel-console.probe', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: '{}',
+          })
+          const json = await res.json().catch(() => ({}))
+          captureToken(res, json)
+          if (res.ok && json.ok) {
+            if (reqSeq >= sessionReqSeqRef.current) {
+              setSession((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      pendingChanges: json.pendingChanges || [],
+                      pendingPlan: json.pendingPlan || null,
+                      liveSlots: json.liveSlots || prev.liveSlots,
+                      liveSlotServices: json.liveSlotServices || prev.liveSlotServices,
+                    }
+                  : prev,
+              )
+              setRuntimeObservation((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      slots: json.liveSlots || prev.slots,
+                      liveSlotServices: json.liveSlotServices || prev.liveSlotServices,
+                      pendingChanges: json.pendingChanges || [],
+                      pendingPlan: json.pendingPlan || null,
+                    }
+                  : prev,
+              )
+            }
+            if (!json.supported) {
+              setProbeNeedsBlueGreen(true)
+              showProbeReceipt({
+                ok: false,
+                text: '当前旧代际的 HMR 尚未支持主动探测，请点击「蓝绿滚动」切入新进程。',
+              })
+            } else {
+              setProbeNeedsBlueGreen(false)
+              const p = json.probe || {}
+              const newly = Array.isArray(p.newlyRecordedUrls) ? p.newlyRecordedUrls.length : 0
+              const totalPending = Array.isArray(json.pendingChanges) ? json.pendingChanges.length : 0
+              const ms = typeof p.durationMs === 'number' ? p.durationMs : 0
+              showProbeReceipt({
+                ok: true,
+                text:
+                  newly > 0
+                    ? `已扫 ${p.scannedCount ?? 0} 个模块 (${ms}ms)：新发现 ${newly} 个文件变更，共待生效 ${totalPending} 项`
+                    : `已扫 ${p.scannedCount ?? 0} 个模块 (${ms}ms)：无新增变更，当前待生效 ${totalPending} 项`,
+              })
+            }
+          } else {
+            if (res.status === 404) setProbeNeedsBlueGreen(true)
+            showProbeReceipt({
+              ok: false,
+              text:
+                res.status === 404
+                  ? '当前旧代际尚未加载探测接口，请点击「蓝绿滚动」切入新进程。'
+                  : json.error?.message || `探测失败 (${res.status})`,
+            })
+          }
+        } catch (err) {
+          showProbeReceipt({
+            ok: false,
+            text: err instanceof Error ? err.message : String(err),
+          })
+        } finally {
+          setProbeBusy(false)
+        }
+      }, [captureToken, showProbeReceipt])
 
       const triggerRollout = useCallback(async () => {
         setRolloutBusy(true)
@@ -4029,19 +4950,23 @@ window.__ModuleLoader__.load({
               'content-type': 'application/json',
               ...(token ? { [UI_TOKEN_HEADER]: token } : {}),
             },
-            body: JSON.stringify({ reason: 'backstage-manual-rollout' }),
+            body: JSON.stringify({
+              reason: 'manual-blue-green-rollout',
+              graceTimeoutMs: 30 * 60 * 1000,
+            }),
           })
           const json = await res.json().catch(() => ({}))
           if (res.ok && json.ok && json.rollout) {
+            setProbeNeedsBlueGreen(false)
             setRolloutReceipt({
               ok: true,
-              text: `已切出 Gen #${json.rollout.activeGenId} (PID ${json.rollout.activePid})，当前页保持不断连`,
+              text: `蓝绿滚动完成：新进程 Gen #${json.rollout.activeGenId} (PID ${json.rollout.activePid}) 已接管新流量，旧进程保留 30 分钟排空宽限`,
             })
             refreshSession()
           } else {
             setRolloutReceipt({
               ok: false,
-              text: json.error?.message || `滚动失败 (${res.status})`,
+              text: json.error?.message || `蓝绿滚动失败 (${res.status})`,
             })
           }
         } catch (err) {
@@ -4075,7 +5000,52 @@ window.__ModuleLoader__.load({
       )
       const pendingShellDanger = pendingPlan?.mode === 'shell-reboot-233'
       const pendingIsSlotCutover = pendingPlan?.mode === 'slot-cutover'
+      const blueGreenReasons = useMemo(() => {
+        const list = []
+        const seen = new Set()
+        const pushReason = (item) => {
+          if (!item || !item.code || seen.has(item.code)) return
+          seen.add(item.code)
+          list.push(item)
+        }
+        const serverReasons = session?.blueGreenNeeded?.reasons
+        if (Array.isArray(serverReasons)) {
+          for (const r of serverReasons) pushReason(r)
+        }
+        const shellTriggers = preview?.shellRebootTriggers || pendingPlan?.shellRebootTriggers || []
+        if ((pendingShellDanger || (pendingChanges.length > 0 && shellTriggers.length > 0)) && !seen.has('shell-boundary')) {
+          const names = (shellTriggers.length > 0 ? shellTriggers : pendingChanges.map((c) => c.target))
+            .map((x) => shortPkgName(String(x)))
+            .filter(Boolean)
+          pushReason({
+            code: 'shell-boundary',
+            title: '改动触及底层核心',
+            detail:
+              names.length > 0
+                ? `涉及 ${names.join('、')}，单进程内无法代际热切，需蓝绿滚动拉起新进程生效。`
+                : '当前改动超出单进程热切边界，需蓝绿滚动拉起新进程生效。',
+          })
+        }
+        if (Array.isArray(session?.failedEntries) && session.failedEntries.length > 0 && !seen.has('failed-entries')) {
+          pushReason({
+            code: 'failed-entries',
+            title: `当前进程存在 ${session.failedEntries.length} 个启动失败模块`,
+            detail: `失败项：${session.failedEntries.join('、')}，建议通过蓝绿滚动拉起干净的新进程恢复。`,
+          })
+        }
+        if (probeNeedsBlueGreen) {
+          pushReason({
+            code: 'legacy-gen',
+            title: '当前运行中的旧代际缺少新内核能力',
+            detail: '旧代际尚未加载最新探测/核心代码，需通过蓝绿滚动切入新进程。',
+          })
+        }
+        return list
+      }, [session, preview, pendingPlan, pendingChanges, pendingShellDanger, probeNeedsBlueGreen])
+
+      const needsBlueGreen = blueGreenReasons.length > 0
       const hasBackstageAlert =
+        needsBlueGreen ||
         (preview?.counts?.blockerPenetrationsInClosure || 0) > 0 ||
         (graph?.stats?.multiProviderServiceCount || 0) > 0
 
@@ -4101,26 +5071,27 @@ window.__ModuleLoader__.load({
 
       // Consequence sentence for pending change confirm popover
       const confirmSentence = useMemo(() => {
+        if (needsBlueGreen) {
+          return session?.gatewayEnabled
+            ? '确认后将执行「蓝绿滚动」：拉起全新进程加载最新代码（不阻碍新会话启动），旧进程进入排空并保留 30 分钟宽限期。'
+            : '改动触及底层核心，当前为单进程模式，确认后将写入续话检查点并重启进程。'
+        }
         if (!pendingChanges.length) return ''
         const previewCounts = preview?.counts || null
-        const shellN = (preview?.shellRebootTriggers || pendingPlan?.shellRebootTriggers || []).length
-        if (pendingShellDanger || shellN > 0) {
-          return `触及壳层边界（${shellN} 项 233），确认后将写入续话检查点并触发壳层重启 / 无断连切代。`
-        }
         if (pendingIsSlotCutover || (previewCounts && previewCounts.cutoverProtected > 0)) {
           const slots = (pendingPlan?.cutoverSlots || []).map((s) => s.service).join(' / ')
           const kept = previewCounts?.cutoverProtected ?? (pendingPlan?.protectedConsumers || []).length
-          return `走 Activation Slot（${slots || 'slot'}）原子热切，${kept} 个下游消费方零重启保活。`
+          return `进程内代际热切（${slots || 'slot'}）：不换进程、不中断旧会话，${kept} 个下游消费方零重启保活。`
         }
         const restarts =
           previewCounts?.restartClosureTotal ??
           ((pendingPlan?.restartedEntries || []).length || pendingChanges.length)
         const soft = previewCounts?.softRebound || 0
         if (restarts <= pendingChanges.length && soft === 0) {
-          return `安全末端变更：仅进程内重载这 ${restarts} 个模块，零下游级联、零壳层重启。`
+          return `安全进程内热替换：仅原地重载这 ${restarts} 个模块，零下游级联、不换进程、不中断旧会话。`
         }
-        return `将在进程内重载 ${restarts} 个受影响模块${soft > 0 ? `（另有 ${soft} 处软依赖重挂）` : ''}，爆破链路已在左侧画布标出。`
-      }, [pendingChanges, pendingPlan, pendingShellDanger, pendingIsSlotCutover, preview])
+        return `将在当前进程内原地重载 ${restarts} 个受影响模块${soft > 0 ? `（另有 ${soft} 处软依赖重挂）` : ''}，无需蓝绿滚动，爆破链路已在左侧画布标出。`
+      }, [needsBlueGreen, session?.gatewayEnabled, pendingChanges, pendingPlan, pendingIsSlotCutover, preview])
 
       // Render a uniform 28px module row inside a topological column
       const renderModuleRow = useCallback(
@@ -4312,9 +5283,11 @@ window.__ModuleLoader__.load({
                   'span',
                   {
                     className: `kc-mark-233 ${m.isDirect233 ? 'is-direct' : ''}`,
-                    title: m.isDirect233 ? '壳层重启边界 (233)' : '级联波及壳层 233',
+                    title: m.isDirect233
+                      ? '底层核心模块：改它需要蓝绿滚动拉起新进程'
+                      : '会波及底层核心：改它需要蓝绿滚动拉起新进程',
                   },
-                  '233',
+                  '蓝绿',
                 ),
               h('span', { className: `kc-mark-blast ${blastTone}` }, blastText),
               h(
@@ -4442,11 +5415,11 @@ window.__ModuleLoader__.load({
                         h(
                           'span',
                           { className: 'kc-dd-meta' },
-                          item.triggers233 && h('span', { style: { color: 'var(--kc-red)', fontWeight: 700 } }, '233'),
+                          item.triggers233 && h('span', { style: { color: 'var(--kc-red)', fontWeight: 700 } }, '需蓝绿'),
                           h(
                             'span',
                             { style: { color: item.blast > 1 ? 'var(--kc-orange)' : 'var(--kc-text-3)' } },
-                            item.blast > 1 ? `波及 ${item.blast}` : '叶子',
+                            item.blast > 1 ? `牵连 ${item.blast}` : '独立',
                           ),
                         ),
                       )
@@ -4478,6 +5451,21 @@ window.__ModuleLoader__.load({
                     },
                     '仅看影响',
                   ),
+                  Boolean(session?.applyEnabled) &&
+                    activeSelectedIds.some((id) => id.startsWith('host:')) &&
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'kc-focus-toggle',
+                        disabled: reloadBusy,
+                        onClick: () => reloadSelectedHostNodes(activeSelectedIds),
+                        title: '原地热重载当前选中的 Host 模块（有磁盘改动则加载新代码，无改动则原子重载插件实例；触及底层核心会自动拦截并提示改用蓝绿滚动）',
+                      },
+                      reloadBusy
+                        ? '重载中...'
+                        : `重载已选 (${activeSelectedIds.filter((id) => id.startsWith('host:')).length})`,
+                    ),
                   h(
                     'button',
                     {
@@ -4497,20 +5485,28 @@ window.__ModuleLoader__.load({
                   h(
                     'div',
                     { className: 'kc-overview-readout' },
-                    h('span', null, h('strong', null, String(overviewStats.total)), ' 模块'),
-                    h('span', { className: 'kc-overview-sep' }, '·'),
-                    h('span', null, h('strong', null, String(overviewStats.hubCount)), ' 级联枢纽'),
+                    h('span', { title: '当前视图下的模块总数' }, h('strong', null, String(overviewStats.total)), ' 个模块'),
                     h('span', { className: 'kc-overview-sep' }, '·'),
                     h(
                       'span',
-                      { style: { color: overviewStats.trigger233Count > 0 ? 'var(--kc-red)' : undefined } },
+                      { title: '被其它模块依赖，改它时会顺带重载下游关联模块' },
+                      h('strong', null, String(overviewStats.hubCount)),
+                      ' 个有牵连',
+                    ),
+                    h('span', { className: 'kc-overview-sep' }, '·'),
+                    h(
+                      'span',
+                      {
+                        style: { color: overviewStats.trigger233Count > 0 ? 'var(--kc-red)' : undefined },
+                        title: '属于或牵连底层核心，单进程无法热切，改它需要蓝绿滚动拉起新进程',
+                      },
                       h('strong', { style: { color: 'inherit' } }, String(overviewStats.trigger233Count)),
-                      ' 触及壳层 233',
+                      ' 个需蓝绿滚动',
                     ),
                   ),
           ),
 
-          // Right: Scope Switch (Host / Web / 全) + Backstage Drawer + Confirm Action
+          // Right: Scope Switch (Host / Web / 全) + Probe + Settings Gear + Backstage Drawer + Confirm Action
           h(
             'div',
             { className: 'kc-topbar-right' },
@@ -4537,6 +5533,38 @@ window.__ModuleLoader__.load({
                 ),
               ),
             ),
+            Boolean(session?.applyEnabled) &&
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'kc-ghost-btn',
+                  disabled: probeBusy,
+                  onClick: triggerProbe,
+                  title: '主动扫描已加载模块与磁盘文件差异（不依赖文件监听）',
+                },
+                probeBusy ? '探测中...' : '探测变更',
+              ),
+            Boolean(session?.applyEnabled) &&
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: `kc-ghost-btn kc-gear-btn ${settingsPopOpen ? 'is-open' : ''}`,
+                  onClick: (e) => {
+                    e.stopPropagation()
+                    setApplyPopOpen(false)
+                    setBackstageOpen(false)
+                    setSettingsPopOpen((prev) => !prev)
+                  },
+                  title: policy?.autoReload?.enabled
+                    ? '热更新与探测设置（自动热重载已开启）'
+                    : '热更新与探测设置',
+                  'aria-label': '热更新与探测设置',
+                },
+                h(GearIcon, { size: 14 }),
+                policy?.autoReload?.enabled && h('span', { className: 'kc-gear-dot' }),
+              ),
             h(
               'button',
               {
@@ -4544,6 +5572,7 @@ window.__ModuleLoader__.load({
                 className: `kc-ghost-btn ${backstageOpen ? 'is-open' : ''}`,
                 onClick: () => {
                   setApplyPopOpen(false)
+                  setSettingsPopOpen(false)
                   setBackstageOpen((prev) => !prev)
                 },
               },
@@ -4551,31 +5580,73 @@ window.__ModuleLoader__.load({
               hasBackstageAlert && h('span', { className: 'kc-alert-dot' }),
             ),
             Boolean(session?.applyEnabled) &&
-              pendingChanges.length > 0 &&
+              (pendingChanges.length > 0 || (needsBlueGreen && Boolean(session?.gatewayEnabled))) &&
               h(
                 'button',
                 {
                   type: 'button',
-                  className: `kc-apply-btn ${pendingShellDanger ? 'is-danger' : pendingIsSlotCutover ? 'is-slot' : ''}`,
+                  className: `kc-apply-btn ${needsBlueGreen ? 'is-danger' : pendingIsSlotCutover ? 'is-slot' : ''}`,
                   onClick: (e) => {
                     e.stopPropagation()
+                    setSettingsPopOpen(false)
                     setApplyReceipt(null)
+                    setRolloutReceipt(null)
                     setApplyPopOpen((prev) => {
                       const next = !prev
-                      if (next) projectPendingBlastRadius(true)
+                      if (next && pendingChanges.length > 0) projectPendingBlastRadius(true)
                       return next
                     })
                   },
                 },
-                pendingShellDanger
-                  ? `重启续话 233 (${pendingChanges.length})`
+                needsBlueGreen
+                  ? session?.gatewayEnabled
+                    ? pendingChanges.length > 0
+                      ? `蓝绿滚动 (${pendingChanges.length})`
+                      : '需要蓝绿滚动'
+                    : `重启进程 (${pendingChanges.length})`
                   : pendingIsSlotCutover
                     ? `应用热切 (${pendingChanges.length})`
                     : `应用变更 (${pendingChanges.length})`,
               ),
 
+            probeReceipt &&
+              probeToastVisible &&
+              !backstageOpen &&
+              !applyPopOpen &&
+              !settingsPopOpen &&
+              h(
+                'div',
+                {
+                  className: `kc-probe-toast ${probeReceipt.ok ? '' : 'is-err'}`,
+                  onClick: (e) => e.stopPropagation(),
+                },
+                h('span', null, probeReceipt.text),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'kc-link-btn',
+                    onClick: () => setProbeToastVisible(false),
+                    title: '关闭提示',
+                  },
+                  '×',
+                ),
+              ),
+
             Boolean(session?.applyEnabled) &&
-              pendingChanges.length > 0 &&
+              settingsPopOpen &&
+              h(HotReloadSettingsPanel, {
+                session,
+                policy,
+                policyBusy,
+                policyError,
+                lastAutoReload,
+                onUpdatePolicy: updatePolicy,
+                onClose: () => setSettingsPopOpen(false),
+              }),
+
+            Boolean(session?.applyEnabled) &&
+              (pendingChanges.length > 0 || (needsBlueGreen && Boolean(session?.gatewayEnabled))) &&
               applyPopOpen &&
               (() => {
                 const c = preview?.counts || null
@@ -4591,6 +5662,8 @@ window.__ModuleLoader__.load({
                     label: shortNodeId(rec.id),
                     role: getVisualRole(rec),
                   }))
+                const activeReceipt = rolloutReceipt || applyReceipt
+                const isDirectBlueGreen = needsBlueGreen && Boolean(session?.gatewayEnabled) && !pendingShellDanger
                 return h(
                   'div',
                   { className: 'kc-apply-pop', onClick: (e) => e.stopPropagation() },
@@ -4600,11 +5673,13 @@ window.__ModuleLoader__.load({
                     h(
                       'div',
                       { className: 'kc-apply-pop-title' },
-                      pendingShellDanger || shellN > 0
-                        ? '确认触发壳层重启 (233)？'
+                      needsBlueGreen
+                        ? session?.gatewayEnabled
+                          ? '需要蓝绿滚动（拉起新进程）'
+                          : '需要重启进程生效'
                         : pendingIsSlotCutover || keptN > 0
-                          ? '确认执行 Activation Slot 原子热切？'
-                          : '确认应用待生效变更？',
+                          ? '确认执行进程内代际热切？'
+                          : '确认应用待生效变更（进程内）？',
                     ),
                     pendingResolution.nodeIds.length > 0 &&
                       h(
@@ -4618,58 +5693,80 @@ window.__ModuleLoader__.load({
                         focusImpactedOnly ? '切回全景' : '仅看爆破图',
                       ),
                   ),
-                  h(
-                    'div',
-                    { className: 'kc-apply-pop-blast' },
+                  needsBlueGreen &&
                     h(
                       'div',
-                      { className: 'kc-blast-stat tone-blue' },
-                      h('span', { className: 'kc-blast-stat-val' }, String(changedN)),
-                      h('span', { className: 'kc-blast-stat-lbl' }, '变更源'),
+                      { className: 'kc-bg-callout' },
+                      h('div', { className: 'kc-bg-callout-title' }, '为什么这次不能只用进程内热切：'),
+                      blueGreenReasons.map((r, idx) =>
+                        h(
+                          'div',
+                          { key: r.code || idx },
+                          h('strong', null, `${r.title}：`),
+                          r.detail,
+                        ),
+                      ),
+                      session?.gatewayEnabled &&
+                        h(
+                          'div',
+                          { className: 'kc-bg-callout-note' },
+                          '蓝绿滚动说明：新进程独立启动（旧会话不会阻碍启动），就绪后接管新流量；旧进程进入排空并保留 30 分钟宽限期，旧标签页可继续跑完当前回合，新页面看已落盘历史、待旧回合松锁即可续写。',
+                        ),
                     ),
+                  pendingChanges.length > 0 &&
                     h(
                       'div',
-                      { className: `kc-blast-stat ${reloadN > changedN ? 'tone-orange' : 'tone-green'}` },
-                      h('span', { className: 'kc-blast-stat-val' }, String(reloadN)),
-                      h('span', { className: 'kc-blast-stat-lbl' }, '重载模块'),
-                    ),
-                    h(
-                      'div',
-                      { className: `kc-blast-stat ${keptN > 0 ? 'tone-green' : 'tone-muted'}` },
-                      h('span', { className: 'kc-blast-stat-val' }, String(keptN)),
-                      h('span', { className: 'kc-blast-stat-lbl' }, softN > 0 ? `保活/软${softN}` : '槽位保活'),
-                    ),
-                    h(
-                      'div',
-                      { className: `kc-blast-stat ${shellN > 0 ? 'tone-red' : 'tone-muted'}` },
-                      h('span', { className: 'kc-blast-stat-val' }, String(shellN)),
-                      h('span', { className: 'kc-blast-stat-lbl' }, '壳层 233'),
-                    ),
-                  ),
-                  h(
-                    'div',
-                    { className: 'kc-apply-pop-targets' },
-                    pendingResolution.entries.map((entry, idx) =>
+                      { className: 'kc-apply-pop-blast' },
                       h(
-                        'button',
-                        {
-                          key: entry.change.id || idx,
-                          type: 'button',
-                          className: 'kc-apply-pop-target',
-                          title: entry.nodeId ? `点击查看 ${entry.nodeId} 详情` : entry.change.target,
-                          onClick: () => {
-                            if (entry.nodeId) {
-                              setDetailNodeId(entry.nodeId)
-                              revealNode(entry.nodeId)
-                            }
-                          },
-                        },
-                        h('span', { className: 'kc-apply-pop-target-pkg' }, entry.label),
-                        entry.relFiles.length > 0 &&
-                          h('span', { className: 'kc-apply-pop-target-file' }, entry.relFiles.join(', ')),
+                        'div',
+                        { className: 'kc-blast-stat tone-blue' },
+                        h('span', { className: 'kc-blast-stat-val' }, String(changedN)),
+                        h('span', { className: 'kc-blast-stat-lbl' }, '变更源'),
+                      ),
+                      h(
+                        'div',
+                        { className: `kc-blast-stat ${reloadN > changedN ? 'tone-orange' : 'tone-green'}` },
+                        h('span', { className: 'kc-blast-stat-val' }, String(reloadN)),
+                        h('span', { className: 'kc-blast-stat-lbl' }, '重载模块'),
+                      ),
+                      h(
+                        'div',
+                        { className: `kc-blast-stat ${keptN > 0 ? 'tone-green' : 'tone-muted'}` },
+                        h('span', { className: 'kc-blast-stat-val' }, String(keptN)),
+                        h('span', { className: 'kc-blast-stat-lbl' }, softN > 0 ? `保活/软${softN}` : '槽位保活'),
+                      ),
+                      h(
+                        'div',
+                        { className: `kc-blast-stat ${shellN > 0 ? 'tone-red' : 'tone-muted'}` },
+                        h('span', { className: 'kc-blast-stat-val' }, String(shellN)),
+                        h('span', { className: 'kc-blast-stat-lbl' }, '需蓝绿滚动'),
                       ),
                     ),
-                  ),
+                  pendingChanges.length > 0 &&
+                    h(
+                      'div',
+                      { className: 'kc-apply-pop-targets' },
+                      pendingResolution.entries.map((entry, idx) =>
+                        h(
+                          'button',
+                          {
+                            key: entry.change.id || idx,
+                            type: 'button',
+                            className: 'kc-apply-pop-target',
+                            title: entry.nodeId ? `点击查看 ${entry.nodeId} 详情` : entry.change.target,
+                            onClick: () => {
+                              if (entry.nodeId) {
+                                setDetailNodeId(entry.nodeId)
+                                revealNode(entry.nodeId)
+                              }
+                            },
+                          },
+                          h('span', { className: 'kc-apply-pop-target-pkg' }, entry.label),
+                          entry.relFiles.length > 0 &&
+                            h('span', { className: 'kc-apply-pop-target-file' }, entry.relFiles.join(', ')),
+                        ),
+                      ),
+                    ),
                   extraImpacted.length > 0 &&
                     h(
                       'div',
@@ -4697,11 +5794,24 @@ window.__ModuleLoader__.load({
                         h('span', { className: 'kc-apply-pop-cascade-chip' }, `+${extraImpacted.length - 14} 项`),
                     ),
                   h('div', { className: 'kc-apply-pop-desc' }, confirmSentence),
-                  applyReceipt &&
+                  activeReceipt &&
                     h(
                       'div',
-                      { className: `kc-apply-pop-receipt ${applyReceipt.ok ? '' : 'is-err'}` },
-                      applyReceipt.text,
+                      {
+                        className: `kc-apply-pop-receipt ${activeReceipt.ok ? '' : 'is-err'}`,
+                        style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 },
+                      },
+                      h('span', null, activeReceipt.text),
+                      rolloutReceipt?.ok &&
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'kc-link-btn',
+                            onClick: () => window.location.reload(),
+                          },
+                          '切入新版',
+                        ),
                     ),
                   h(
                     'div',
@@ -4709,21 +5819,25 @@ window.__ModuleLoader__.load({
                     h(
                       'button',
                       { type: 'button', className: 'kc-action-btn', onClick: () => setApplyPopOpen(false) },
-                      applyReceipt ? '关闭' : '取消',
+                      activeReceipt ? '关闭' : '取消',
                     ),
-                    !applyReceipt &&
+                    !activeReceipt &&
                       h(
                         'button',
                         {
                           type: 'button',
-                          className: `kc-apply-btn ${pendingShellDanger || shellN > 0 ? 'is-danger' : pendingIsSlotCutover || keptN > 0 ? 'is-slot' : ''}`,
-                          disabled: applyBusy,
-                          onClick: () => submitApply(null),
+                          className: `kc-apply-btn ${needsBlueGreen ? 'is-danger' : pendingIsSlotCutover || keptN > 0 ? 'is-slot' : ''}`,
+                          disabled: applyBusy || rolloutBusy,
+                          onClick: () => (isDirectBlueGreen ? triggerRollout() : submitApply(null)),
                         },
-                        applyBusy
-                          ? '执行中...'
-                          : pendingShellDanger || shellN > 0
-                            ? '确认重启 233'
+                        applyBusy || rolloutBusy
+                          ? needsBlueGreen
+                            ? '蓝绿滚动中...'
+                            : '执行中...'
+                          : needsBlueGreen
+                            ? session?.gatewayEnabled
+                              ? '确认蓝绿滚动'
+                              : '确认重启进程'
                             : '确认应用',
                       ),
                   ),
@@ -4738,6 +5852,11 @@ window.__ModuleLoader__.load({
           {
             ref: canvasRef,
             className: `kc-canvas ${isPanning ? 'is-panning' : ''}`,
+            onClick: () => {
+              setSettingsPopOpen(false)
+              setApplyPopOpen(false)
+              setSearchOpen(false)
+            },
             onPointerDown: handleCanvasPointerDown,
             onPointerMove: handleCanvasPointerMove,
             onPointerUp: handleCanvasPointerUp,
@@ -4952,13 +6071,13 @@ window.__ModuleLoader__.load({
                 'span',
                 { className: 'kc-leg-item' },
                 h('span', { className: 'kc-leg-line', style: { background: 'var(--kc-orange)' } }),
-                '级联重启',
+                '牵连重载',
               ),
               h(
                 'span',
                 { className: 'kc-leg-item' },
                 h('span', { className: 'kc-leg-line', style: { background: 'var(--kc-red)' } }),
-                '触及 233',
+                '需蓝绿滚动',
               ),
               liveSlotSet.size > 0 &&
                 h(
@@ -5037,7 +6156,7 @@ window.__ModuleLoader__.load({
                   h(
                     'div',
                     { className: 'kc-hover-tip-danger' },
-                    `触及 233：${hoverTipData.metrics.shellTargets.map((s) => shortPkgName(s.packageName)).join('、')}`,
+                    `需蓝绿滚动：${hoverTipData.metrics.shellTargets.map((s) => shortPkgName(s.packageName)).join('、')}`,
                   ),
                 h(
                   'div',
@@ -5118,6 +6237,13 @@ window.__ModuleLoader__.load({
           onTriggerRollout: triggerRollout,
           rolloutBusy,
           rolloutReceipt,
+          blueGreenReasons,
+          onProbeDiskChanges: triggerProbe,
+          probeBusy,
+          probeReceipt,
+          policy,
+          lastAutoReload,
+          onOpenSettings: () => setSettingsPopOpen(true),
         }),
       )
     }
