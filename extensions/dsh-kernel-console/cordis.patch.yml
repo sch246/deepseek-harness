@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-kernel-console
+      name: '@local/dsh-kernel-console'
+      config: {}

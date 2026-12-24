@@ -1,0 +1,39 @@
+{
+  "name": "@local/dsh-kernel-console",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Read-only dependency web, Cordis penetration anatomy, and order-independent impact preview console for DeepSeek Harness.",
+  "scripts": {
+    "check": "node --check index.js && node --check client.js && node --check src/cli.js && node --check src/core/constants.js && node --check src/core/yaml.js && node --check src/core/profile-resolver.js && node --check src/core/ast-scanner.js && node --check src/core/graph-builder.js && node --check src/core/factor-engine.js && node --check src/host/service.js && node --check src/host/http.js && node --check test/kernel-console.test.mjs",
+    "test": "node --test test/*.test.mjs",
+    "scan": "node src/cli.js --summary"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "src/**/*.js",
+    "cordis.patch.yml",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    }
+  }
+}
