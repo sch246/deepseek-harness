@@ -20,7 +20,7 @@
  * - Exit-233 compatibility fallback if active generation exits with code 233 outside rollout
  */
 
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
   appendFileSync,
@@ -47,6 +47,8 @@ const DEFAULT_GRACE_MS = Number(process.env.DSH_DRAIN_GRACE_MS || 60_000)
 const RETIRE_DEBOUNCE_MS = Number(process.env.DSH_RETIRE_DEBOUNCE_MS || 600)
 const READY_TIMEOUT_MS = Number(process.env.DSH_READY_TIMEOUT_MS || 60_000)
 const MAX_RETIRED_GENERATIONS = Number(process.env.DSH_MAX_RETIRED_GENS || 20)
+const SYNC_FILE_PLUGINS_SCRIPT =
+  process.env.DSH_SYNC_FILE_PLUGINS_SCRIPT || '/root/dsh/bin/sync-file-plugins.mjs'
 
 const GATEWAY_PID_FILE = join(INSTANCE_DIR, 'gateway.pid')
 const ACTIVE_PID_FILE = join(INSTANCE_DIR, 'demo.pid')
@@ -448,11 +450,40 @@ async function bootInitialOrReplace(reason = 'startup') {
   return gen
 }
 
+function runSyncFilePluginsHook() {
+  if (!SYNC_FILE_PLUGINS_SCRIPT || !existsSync(SYNC_FILE_PLUGINS_SCRIPT)) {
+    return Promise.resolve({ ran: false })
+  }
+  return new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      [SYNC_FILE_PLUGINS_SCRIPT],
+      {
+        env: { ...process.env, DSH_HOME: HOME_DIR },
+        timeout: 60_000,
+      },
+      (err, stdout, stderr) => {
+        const out = String(stdout || '').trim()
+        const errOut = String(stderr || '').trim()
+        if (err) {
+          log(`Pre-rollout sync-file-plugins warning: ${err.message}${errOut ? ` | ${errOut}` : ''}`)
+          resolve({ ran: true, ok: false, error: err.message })
+          return
+        }
+        if (out) log(`Pre-rollout sync-file-plugins: ${out.replace(/\s+/g, ' ')}`)
+        resolve({ ran: true, ok: true, output: out })
+      },
+    )
+  })
+}
+
 async function performRollout({ reason = 'gateway-rollout', graceTimeoutMs = DEFAULT_GRACE_MS } = {}) {
   if (rolloutPromise) return rolloutPromise
   rolloutPromise = (async () => {
     const oldGen = activeGen
     log(`Starting zero-disconnect rollout (oldGen=${oldGen?.genId ?? 'none'}, reason=${reason}, graceTimeoutMs=${graceTimeoutMs})`)
+
+    await runSyncFilePluginsHook()
 
     const newGen = await spawnGeneration('candidate')
     try {
