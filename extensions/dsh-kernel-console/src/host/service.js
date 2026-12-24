@@ -26,9 +26,9 @@ const FIBER_STATE_LABELS = {
   0: 'pending',
   1: 'loading',
   2: 'active',
-  3: 'disposing',
+  3: 'failed',
   4: 'disposed',
-  5: 'failed',
+  5: 'unloading',
 }
 
 function getKernelFacade(ctx) {
