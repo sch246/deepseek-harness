@@ -181,6 +181,7 @@ export function evaluateAutoReloadEligibility({
   gatewayEnabled = false,
   hasBlockerPenetration = false,
   hasUnresolvedConflict = false,
+  riskInspectionError = null,
 }) {
   const auto = policy?.autoReload
   if (!auto?.enabled) {
@@ -219,6 +220,10 @@ export function evaluateAutoReloadEligibility({
         reason: `outside-include-targets:${outside.join(',')}`,
       }
     }
+  }
+
+  if (riskInspectionError && (auto.blockOnConflict || auto.blockOnBlockerPenetration)) {
+    return { eligible: false, action: 'skip', reason: 'risk-inspection-failed' }
   }
 
   if (auto.blockOnConflict && hasUnresolvedConflict) {

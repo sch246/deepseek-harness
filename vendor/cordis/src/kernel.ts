@@ -302,6 +302,11 @@ export class KernelFacade {
     return this._planner.getPendingPlan()
   }
 
+  /** Return dynamic shell-core target rules currently registered in the pending ledger. */
+  getPendingShellCoreTargets(): readonly string[] {
+    return this._planner.getPendingShellCoreTargets()
+  }
+
   /** Compute an order-independent {@link TransitionPlan} for a selected subset of pending changes. */
   planPendingSubset(selectedChangeIds: readonly string[]): TransitionPlan {
     return this._planner.planPendingSubset(selectedChangeIds)

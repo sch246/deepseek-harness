@@ -200,13 +200,16 @@ export function registerKernelConsoleHttpRoutes(connection, { service }) {
     const probeRaw = url.searchParams.get('probe')
     const shouldProbe = probeRaw === '1' || probeRaw === 'true'
     let probeResult = null
+    let probeError = null
     let probeDenied = false
     if (shouldProbe) {
       const probeGate = canInvokeHttpProbe(req, service.getPolicy())
       if (probeGate.allowed) {
         try {
           probeResult = await service.probeDiskChanges({ force: false })
-        } catch {
+        } catch (err) {
+          probeError = err instanceof Error ? err.message : String(err)
+          service._log?.('warn', 'active disk probe during session request failed', err)
           probeResult = null
         }
       } else {
@@ -241,6 +244,7 @@ export function registerKernelConsoleHttpRoutes(connection, { service }) {
               lastProbe: probeResult.probe ?? null,
             }
           : {}),
+        ...(probeError ? { probeError } : {}),
         ...(probeDenied ? { probeDenied: true } : {}),
         trustedWebUi: trusted,
         tokenHeader: UI_TOKEN_HEADER,
@@ -332,7 +336,9 @@ export function registerKernelConsoleHttpRoutes(connection, { service }) {
       pid: kernelInfo.pid ?? process.pid,
       draining: Boolean(kernelInfo.draining),
       drainedAt: kernelInfo.drainedAt ?? null,
-      runningSessions: drainStatus.runningSessions,
+      drainStatusOk: drainStatus.ok,
+      runningSessions: drainStatus.ok ? drainStatus.runningSessions : null,
+      ...(drainStatus.ok ? {} : { drainStatusError: drainStatus.error }),
       rssMB: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10,
     })
   })
@@ -354,7 +360,8 @@ export function registerKernelConsoleHttpRoutes(connection, { service }) {
         403,
       )
     }
-    return jsonResponse(service.getDrainStatus(), 200)
+    const drainStatus = service.getDrainStatus()
+    return jsonResponse(drainStatus, drainStatus.ok ? 200 : (drainStatus.statusCode || 503))
   })
 
   // POST /api/dsh-kernel-console.internal.drain

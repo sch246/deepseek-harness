@@ -573,6 +573,11 @@ export class FactorTransitionPlanner {
     return this._pendingPlan
   }
 
+  /** Return dynamic shell-core target rules currently registered in the pending ledger, sorted canonically. */
+  getPendingShellCoreTargets(): readonly string[] {
+    return uniqueSorted(this._pendingShellCoreTargets)
+  }
+
   /**
    * Compute an order-independent {@link TransitionPlan} for a selected subset
    * of currently pending changes (matched by `PendingChangeRecord.id` or `target`).

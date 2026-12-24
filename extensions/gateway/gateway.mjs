@@ -163,6 +163,7 @@ export function evaluateDrainRetireDecision({
   activeHttp = 0,
   activeSessionLocks = 0,
   drainProbeUnsupported = false,
+  drainProbeInFlight = false,
   lastDrainProbeOk = false,
   runningSessions = null,
   drainedMs = 0,
@@ -188,6 +189,12 @@ export function evaluateDrainRetireDecision({
 
   if (busy) {
     return { action: 'wait', reason: 'busy', busy: true, nextIdleSince: null }
+  }
+
+  // Never retire on a potentially stale runningSessions=0 while a fresh probe is still in flight,
+  // but preserve idleSince so periodic probes do not perpetually reset the debounce window.
+  if (!drainProbeUnsupported && drainProbeInFlight) {
+    return { action: 'wait', reason: 'probe-in-flight', busy: false, nextIdleSince: idleSince }
   }
 
   if (idleSince === null) {
@@ -316,6 +323,7 @@ async function spawnGeneration(role = 'active') {
     runningSessions: null,
     lastDrainProbeOk: false,
     lastDrainProbeAt: 0,
+    lastDrainProbeAttemptAt: 0,
     drainProbeInFlight: false,
     drainProbeUnsupported: false,
   }
@@ -375,8 +383,21 @@ async function spawnGeneration(role = 'active') {
   return gen
 }
 
-function httpRequestJson(port, method, path, headers = {}, bodyObj = null, timeoutMs = 5000) {
+export function httpRequestJson(port, method, path, headers = {}, bodyObj = null, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
+    let settled = false
+    let gotResponse = false
+    const resolveOnce = (value) => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    const rejectOnce = (err) => {
+      if (settled) return
+      settled = true
+      reject(err instanceof Error ? err : new Error(String(err)))
+    }
+
     const payload = bodyObj !== null ? JSON.stringify(bodyObj) : null
     const req = http.request(
       {
@@ -396,8 +417,18 @@ function httpRequestJson(port, method, path, headers = {}, bodyObj = null, timeo
         },
       },
       (res) => {
+        gotResponse = true
         const chunks = []
         res.on('data', (c) => chunks.push(c))
+        res.on('error', rejectOnce)
+        res.on('aborted', () => {
+          rejectOnce(new Error(`HTTP response aborted prematurely for ${method} ${path}`))
+        })
+        res.on('close', () => {
+          if (!res.complete) {
+            rejectOnce(new Error(`HTTP response closed before end for ${method} ${path}`))
+          }
+        })
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8')
           let json = null
@@ -406,27 +437,83 @@ function httpRequestJson(port, method, path, headers = {}, bodyObj = null, timeo
           } catch {
             // non-JSON response
           }
-          resolve({ status: res.statusCode || 0, text, json })
+          resolveOnce({ status: res.statusCode || 0, text, json })
         })
       },
     )
     req.on('timeout', () => {
       req.destroy(new Error(`HTTP timeout after ${timeoutMs}ms`))
     })
-    req.on('error', reject)
+    req.on('error', rejectOnce)
+    req.on('close', () => {
+      if (!gotResponse) {
+        rejectOnce(new Error(`HTTP request closed before response for ${method} ${path}`))
+      }
+    })
     if (payload !== null) req.write(payload)
     req.end()
   })
 }
 
-async function waitForReady(gen, timeoutMs = READY_TIMEOUT_MS) {
+export function validateReadyResponse(res, { requireHealthyEntries = false } = {}) {
+  if (!res || res.status !== 200 || res.json?.ok !== true) {
+    return { ready: false, fatal: false, failedEntries: [], error: `HTTP ${res?.status ?? 0}` }
+  }
+  const failedEntries = Array.isArray(res.json?.failedEntries)
+    ? res.json.failedEntries.filter((id) => typeof id === 'string' && id.trim())
+    : []
+  if (failedEntries.length > 0 && requireHealthyEntries) {
+    return {
+      ready: false,
+      fatal: true,
+      failedEntries,
+      error: `candidate reported failedEntries: ${failedEntries.join(', ')}`,
+    }
+  }
+  return { ready: true, fatal: false, failedEntries, error: null }
+}
+
+export function validateDrainResponse(res) {
+  if (!res || res.status !== 200) {
+    return {
+      ok: false,
+      draining: false,
+      runningSessions: null,
+      error: `drain endpoint returned HTTP ${res?.status ?? 0}`,
+    }
+  }
+  if (!res.json || res.json.ok !== true || res.json.draining !== true) {
+    return {
+      ok: false,
+      draining: false,
+      runningSessions: null,
+      error: `drain endpoint did not confirm draining state (body=${String(res.text || '').slice(0, 200)})`,
+    }
+  }
+  const runningSessions =
+    typeof res.json.runningSessions === 'number' && Number.isFinite(res.json.runningSessions)
+      ? res.json.runningSessions
+      : null
+  return { ok: true, draining: true, runningSessions, error: null }
+}
+
+export async function waitForReady(
+  gen,
+  timeoutMs = READY_TIMEOUT_MS,
+  {
+    requireHealthyEntries = false,
+    requestJson = httpRequestJson,
+    pollIntervalMs = 250,
+  } = {},
+) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (gen.state === 'retired') {
       throw new Error(`Gen ${gen.genId} exited prematurely (code=${gen.exitCode}) before becoming ready`)
     }
+    let res = null
     try {
-      const res = await httpRequestJson(
+      res = await requestJson(
         gen.port,
         'GET',
         '/api/dsh-kernel-console.session',
@@ -434,61 +521,181 @@ async function waitForReady(gen, timeoutMs = READY_TIMEOUT_MS) {
         null,
         2000,
       )
-      if (res.status === 200) {
-        log(`Gen ${gen.genId} (pid=${gen.pid}, port=${gen.port}) is READY`)
-        return
-      }
     } catch {
       // still booting
+      res = null
     }
-    await new Promise((r) => setTimeout(r, 250))
+    if (res) {
+      const check = validateReadyResponse(res, { requireHealthyEntries })
+      if (check.fatal) {
+        throw new Error(`Gen ${gen.genId} (pid=${gen.pid}, port=${gen.port}) failed readiness check: ${check.error}`)
+      }
+      if (check.ready) {
+        if (check.failedEntries.length > 0) {
+          log(
+            `Warning: Gen ${gen.genId} (pid=${gen.pid}, port=${gen.port}) became ready with failedEntries=[${check.failedEntries.join(', ')}]`,
+          )
+        } else {
+          log(`Gen ${gen.genId} (pid=${gen.pid}, port=${gen.port}) is READY`)
+        }
+        return check
+      }
+    }
+    await new Promise((r) => setTimeout(r, pollIntervalMs))
   }
   throw new Error(`Timed out waiting for Gen ${gen.genId} on port ${gen.port} to become ready`)
 }
 
-async function notifyDraining(gen, reason = 'gateway-rollout') {
+function markGenDraining(gen, runningSessions) {
   gen.state = 'draining'
   gen.drainedAt = new Date().toISOString()
   gen.idleSince = null
-  gen.lastDrainProbeOk = false
-  gen.lastDrainProbeAt = 0
   gen.drainProbeUnsupported = false
-  try {
-    const res = await httpRequestJson(
-      gen.port,
-      'POST',
-      '/api/dsh-kernel-console.internal.drain',
-      {
-        host: `127.0.0.1:${gen.port}`,
-        'x-dsh-gen-control-token': CONTROL_TOKEN,
-      },
-      { reason },
-      3000,
-    )
-    if (res.status === 200 && res.json && typeof res.json.runningSessions === 'number') {
-      gen.runningSessions = res.json.runningSessions
-      gen.lastDrainProbeOk = true
-      gen.lastDrainProbeAt = Date.now()
-    }
-    log(`Notified Gen ${gen.genId} to enter draining (status=${res.status}, body=${res.text.slice(0, 200)})`)
-  } catch (err) {
-    log(`Warning: failed to notify Gen ${gen.genId} drain endpoint: ${err instanceof Error ? err.message : String(err)}`)
+  if (typeof runningSessions === 'number' && Number.isFinite(runningSessions)) {
+    gen.runningSessions = runningSessions
+    gen.lastDrainProbeOk = true
+    const now = Date.now()
+    gen.lastDrainProbeAt = now
+    gen.lastDrainProbeAttemptAt = now
+  } else {
+    gen.runningSessions = null
+    gen.lastDrainProbeOk = false
+    gen.lastDrainProbeAt = 0
+    gen.lastDrainProbeAttemptAt = 0
   }
 }
 
-async function probeGenDrainStatus(gen) {
-  if (!gen || gen.state === 'retired' || gen.retiring || gen.drainProbeUnsupported || gen.drainProbeInFlight) {
-    return
-  }
-  gen.drainProbeInFlight = true
+async function reconcileDrainStateViaProbe(gen, requestJson, controlToken) {
   try {
-    const res = await httpRequestJson(
+    const probeRes = await requestJson(
       gen.port,
       'GET',
       '/api/dsh-kernel-console.internal.drain-status',
       {
         host: `127.0.0.1:${gen.port}`,
-        'x-dsh-gen-control-token': CONTROL_TOKEN,
+        'x-dsh-gen-control-token': controlToken,
+      },
+      null,
+      2000,
+    )
+    if (probeRes && (probeRes.status === 200 || probeRes.status === 503) && probeRes.json && typeof probeRes.json.draining === 'boolean') {
+      const runningSessions =
+        probeRes.status === 200 &&
+        typeof probeRes.json.runningSessions === 'number' &&
+        Number.isFinite(probeRes.json.runningSessions)
+          ? probeRes.json.runningSessions
+          : null
+      return { known: true, draining: probeRes.json.draining, runningSessions }
+    }
+    return { known: false, error: `unexpected drain-status HTTP ${probeRes?.status ?? 0}` }
+  } catch (err) {
+    return { known: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+export async function notifyDraining(
+  gen,
+  reason = 'gateway-rollout',
+  {
+    requestJson = httpRequestJson,
+    controlToken = CONTROL_TOKEN,
+    reconcileProbe = (target) => reconcileDrainStateViaProbe(target, requestJson, controlToken),
+  } = {},
+) {
+  if (!gen || gen.state === 'retired') {
+    return { ok: true, skipped: true, reason: 'already-retired' }
+  }
+
+  let res = null
+  let failureMsg = null
+  let isAmbiguousTransportError = false
+  try {
+    res = await requestJson(
+      gen.port,
+      'POST',
+      '/api/dsh-kernel-console.internal.drain',
+      {
+        host: `127.0.0.1:${gen.port}`,
+        'x-dsh-gen-control-token': controlToken,
+      },
+      { reason },
+      3000,
+    )
+  } catch (err) {
+    isAmbiguousTransportError = true
+    failureMsg = err instanceof Error ? err.message : String(err)
+  }
+
+  if (!isAmbiguousTransportError) {
+    const check = validateDrainResponse(res)
+    if (check.ok) {
+      markGenDraining(gen, check.runningSessions)
+      log(`Notified Gen ${gen.genId} to enter draining (status=${res.status}, runningSessions=${check.runningSessions ?? 'unknown'})`)
+      return { ok: true, draining: true, runningSessions: check.runningSessions }
+    }
+    failureMsg = check.error
+  }
+
+  if (gen.state === 'retired') {
+    log(`Gen ${gen.genId} exited while sending drain notification (${failureMsg}); continuing rollout`)
+    return { ok: true, skipped: true, reason: 'exited-during-drain' }
+  }
+
+  // On transport timeout/disconnect, oldGen may have already committed enterDraining() before replying.
+  // Probe drain-status once to reconcile actual state before deciding whether to cut over or abort.
+  if (isAmbiguousTransportError) {
+    const reconciled = await reconcileProbe(gen)
+    if (gen.state === 'retired') {
+      log(`Gen ${gen.genId} exited during drain reconciliation (${failureMsg}); continuing rollout`)
+      return { ok: true, skipped: true, reason: 'exited-during-drain' }
+    }
+    if (reconciled.known && reconciled.draining === true) {
+      markGenDraining(gen, reconciled.runningSessions)
+      log(
+        `Reconciled Gen ${gen.genId} via drain-status after "${failureMsg}": draining=true, runningSessions=${reconciled.runningSessions ?? 'unknown'}`,
+      )
+      return {
+        ok: true,
+        draining: true,
+        reconciledViaProbe: true,
+        runningSessions: reconciled.runningSessions,
+      }
+    }
+    if (reconciled.known && reconciled.draining === false) {
+      log(
+        `Confirmed Gen ${gen.genId} is NOT draining after "${failureMsg}"; aborting cutover cleanly to keep oldGen active`,
+      )
+      throw new Error(`Failed to notify Gen ${gen.genId} to enter draining (confirmed still active): ${failureMsg}`)
+    }
+    const err = new Error(
+      `Failed to notify Gen ${gen.genId} to enter draining (${failureMsg}); drain-status reconciliation inconclusive (${reconciled.error || 'unknown'})`,
+    )
+    err.drainStateUnknown = true
+    log(`Error: ${err.message}; aborting cutover without marking oldGen drained`)
+    throw err
+  }
+
+  log(`Error: Gen ${gen.genId} did not confirm draining (${failureMsg}); aborting cutover to prevent split-brain`)
+  throw new Error(`Gen ${gen.genId} refused or failed draining: ${failureMsg}`)
+}
+
+export async function probeGenDrainStatus(
+  gen,
+  { requestJson = httpRequestJson, controlToken = CONTROL_TOKEN } = {},
+) {
+  if (!gen || gen.state === 'retired' || gen.retiring || gen.drainProbeUnsupported || gen.drainProbeInFlight) {
+    return
+  }
+  gen.drainProbeInFlight = true
+  gen.lastDrainProbeAttemptAt = Date.now()
+  try {
+    const res = await requestJson(
+      gen.port,
+      'GET',
+      '/api/dsh-kernel-console.internal.drain-status',
+      {
+        host: `127.0.0.1:${gen.port}`,
+        'x-dsh-gen-control-token': controlToken,
       },
       null,
       2000,
@@ -509,12 +716,23 @@ async function probeGenDrainStatus(gen) {
   } catch {
     gen.lastDrainProbeOk = false
   } finally {
+    gen.lastDrainProbeAttemptAt = Date.now()
     gen.drainProbeInFlight = false
   }
 }
 
-function retireGeneration(gen, reason) {
-  if (gen.state === 'retired' || gen.retiring) return
+export function retireGeneration(
+  gen,
+  reason,
+  { allowActive = false, isActiveGen = (g) => g === activeGen } = {},
+) {
+  if (!gen || gen.state === 'retired' || gen.retiring) return false
+  if (!allowActive && (gen.retireLocked || isActiveGen(gen))) {
+    log(
+      `Error: refusing to retire Gen ${gen.genId} (pid=${gen.pid}, reason=${reason}) because it is still activeGen or locked against automatic drain retirement`,
+    )
+    return false
+  }
   gen.retiring = true
   if (gen.monitorInterval) {
     clearInterval(gen.monitorInterval)
@@ -540,32 +758,47 @@ function retireGeneration(gen, reason) {
     }
   }, 5000)
   gen.killTimer.unref()
+  return true
 }
 
-function checkDrainingRetire(gen) {
+export function checkDrainingRetire(
+  gen,
+  {
+    probe = probeGenDrainStatus,
+    retire = retireGeneration,
+    listLocks = listActiveSessionLocks,
+    now = Date.now(),
+    isActiveGen = (g) => g === activeGen,
+  } = {},
+) {
   if (!gen || gen.state !== 'draining' || gen.retiring) return
-  const now = Date.now()
+  if (gen.retireLocked || isActiveGen(gen)) {
+    gen.idleSince = null
+    return
+  }
   const drainedMs = gen.drainedAt ? now - Date.parse(gen.drainedAt) : 0
+  const lastAttemptAt = gen.lastDrainProbeAttemptAt ?? gen.lastDrainProbeAt ?? 0
 
   if (
     !gen.drainProbeUnsupported &&
     !gen.drainProbeInFlight &&
-    now - gen.lastDrainProbeAt >= DRAIN_PROBE_INTERVAL_MS
+    now - lastAttemptAt >= DRAIN_PROBE_INTERVAL_MS
   ) {
-    void probeGenDrainStatus(gen).then(() => {
+    void probe(gen).then(() => {
       if (gen.state === 'draining' && !gen.retiring) {
-        checkDrainingRetire(gen)
+        checkDrainingRetire(gen, { probe, retire, listLocks, isActiveGen })
       }
     })
   }
 
-  const locks = listActiveSessionLocks(gen.pid)
+  const locks = listLocks(gen.pid)
   const decision = evaluateDrainRetireDecision({
     activeWs: gen.activeWs,
     activeStreams: gen.activeStreams,
     activeHttp: gen.activeHttp,
     activeSessionLocks: locks.length,
     drainProbeUnsupported: gen.drainProbeUnsupported,
+    drainProbeInFlight: Boolean(gen.drainProbeInFlight),
     lastDrainProbeOk: gen.lastDrainProbeOk,
     runningSessions: gen.runningSessions,
     drainedMs,
@@ -577,7 +810,7 @@ function checkDrainingRetire(gen) {
 
   gen.idleSince = decision.nextIdleSince
   if (decision.action === 'retire') {
-    retireGeneration(gen, decision.reason)
+    retire(gen, decision.reason)
   }
 }
 
@@ -626,47 +859,104 @@ function runSyncFilePluginsHook() {
   })
 }
 
+export async function executeRolloutSteps({
+  oldGen = null,
+  reason = 'gateway-rollout',
+  graceTimeoutMs = DEFAULT_GRACE_MS,
+  syncHook = runSyncFilePluginsHook,
+  spawnGen = spawnGeneration,
+  waitReady = waitForReady,
+  drainGen = notifyDraining,
+  retireGen = retireGeneration,
+  writePidFile = (pid) => writeFileSync(ACTIVE_PID_FILE, String(pid) + '\n'),
+  activateGen = (newGen) => {
+    newGen.state = 'active'
+    activeGen = newGen
+    try {
+      writePidFile(newGen.pid)
+    } catch (err) {
+      log(
+        `Error: failed to persist active PID file for Gen ${newGen.genId} (pid=${newGen.pid}); continuing with in-memory cutover and drain monitor: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+  },
+  monitorDrain = startDrainMonitor,
+} = {}) {
+  const syncResult = await syncHook()
+  if (syncResult && syncResult.ran && !syncResult.ok) {
+    throw new Error(
+      `Pre-rollout sync-file-plugins failed; aborting rollout before spawning candidate: ${syncResult.error || 'unknown error'}`,
+    )
+  }
+
+  const requireHealthyEntries = Boolean(oldGen && oldGen.state === 'active')
+  const newGen = await spawnGen('candidate')
+  try {
+    await waitReady(newGen, READY_TIMEOUT_MS, { requireHealthyEntries })
+  } catch (err) {
+    retireGen(newGen, 'startup-failed')
+    throw err
+  }
+
+  if (oldGen && oldGen.state === 'active') {
+    try {
+      await drainGen(oldGen, reason)
+    } catch (err) {
+      if (oldGen.state !== 'retired') {
+        retireGen(newGen, err?.drainStateUnknown ? 'drain-state-unknown' : 'drain-notify-failed')
+        throw err
+      }
+      log(`Old Gen ${oldGen.genId} exited during drain failure; proceeding with cutover to Gen ${newGen.genId}`)
+    }
+  }
+
+  if (newGen.state === 'retired' || newGen.retiring) {
+    if (oldGen && oldGen.state === 'draining') {
+      oldGen.retireLocked = true
+      if (oldGen.monitorInterval) {
+        clearInterval(oldGen.monitorInterval)
+        oldGen.monitorInterval = null
+      }
+      oldGen.idleSince = null
+    }
+    const msg =
+      `Candidate Gen ${newGen.genId} exited (code=${newGen.exitCode ?? 'unknown'}) before cutover; ` +
+      `refusing to mark retired candidate active (oldGen=${oldGen?.genId ?? 'none'}, oldState=${oldGen?.state ?? 'none'}). ` +
+      `Old Gen ${oldGen?.genId ?? 'none'} remains active and locked against automatic drain retirement until a subsequent rollout replaces it (note: its HMR watcher is closed).`
+    log(`Error: ${msg}`)
+    throw new Error(msg)
+  }
+
+  try {
+    activateGen(newGen)
+    log(`Atomic cutover complete: activeGen -> Gen ${newGen.genId} (pid=${newGen.pid}, port=${newGen.port})`)
+  } finally {
+    if (newGen.state === 'active' && oldGen && oldGen.state === 'draining') {
+      oldGen.retireLocked = false
+      monitorDrain(oldGen, graceTimeoutMs)
+    }
+  }
+
+  return {
+    ok: true,
+    reason,
+    previousGenId: oldGen?.genId ?? null,
+    previousPid: oldGen?.pid ?? null,
+    previousState: oldGen?.state ?? null,
+    activeGenId: newGen.genId,
+    activePid: newGen.pid,
+    activePort: newGen.port,
+    graceTimeoutMs,
+    timestamp: new Date().toISOString(),
+  }
+}
+
 async function performRollout({ reason = 'gateway-rollout', graceTimeoutMs = DEFAULT_GRACE_MS } = {}) {
   if (rolloutPromise) return rolloutPromise
   rolloutPromise = (async () => {
     const oldGen = activeGen
     log(`Starting zero-disconnect rollout (oldGen=${oldGen?.genId ?? 'none'}, reason=${reason}, graceTimeoutMs=${graceTimeoutMs})`)
-
-    await runSyncFilePluginsHook()
-
-    const newGen = await spawnGeneration('candidate')
-    try {
-      await waitForReady(newGen)
-    } catch (err) {
-      retireGeneration(newGen, 'startup-failed')
-      throw err
-    }
-
-    if (oldGen && oldGen.state === 'active') {
-      await notifyDraining(oldGen, reason)
-    }
-
-    newGen.state = 'active'
-    activeGen = newGen
-    writeFileSync(ACTIVE_PID_FILE, String(newGen.pid) + '\n')
-    log(`Atomic cutover complete: activeGen -> Gen ${newGen.genId} (pid=${newGen.pid}, port=${newGen.port})`)
-
-    if (oldGen && oldGen.state === 'draining') {
-      startDrainMonitor(oldGen, graceTimeoutMs)
-    }
-
-    return {
-      ok: true,
-      reason,
-      previousGenId: oldGen?.genId ?? null,
-      previousPid: oldGen?.pid ?? null,
-      previousState: oldGen?.state ?? null,
-      activeGenId: newGen.genId,
-      activePid: newGen.pid,
-      activePort: newGen.port,
-      graceTimeoutMs,
-      timestamp: new Date().toISOString(),
-    }
+    return await executeRolloutSteps({ oldGen, reason, graceTimeoutMs })
   })()
 
   try {
@@ -813,7 +1103,7 @@ const server = http.createServer(async (req, res) => {
     released = true
     gen.activeHttp = Math.max(0, gen.activeHttp - 1)
     if (isStream) gen.activeStreams = Math.max(0, gen.activeStreams - 1)
-    if (gen.state === 'draining') checkDrainingRetire(gen)
+    if (gen.state === 'draining' && gen !== activeGen && !gen.retireLocked) checkDrainingRetire(gen)
   }
 
   const upstreamHeaders = { ...req.headers }
@@ -885,7 +1175,7 @@ server.on('upgrade', (req, clientSocket, head) => {
     if (closed) return
     closed = true
     gen.activeWs = Math.max(0, gen.activeWs - 1)
-    if (gen.state === 'draining') checkDrainingRetire(gen)
+    if (gen.state === 'draining' && gen !== activeGen && !gen.retireLocked) checkDrainingRetire(gen)
   }
 
   const upstreamSocket = net.connect(gen.port, '127.0.0.1', () => {
@@ -932,7 +1222,7 @@ async function shutdown(sig) {
   server.close()
   const live = [...generations.values()].filter((gen) => gen.state !== 'retired')
   for (const gen of live) {
-    retireGeneration(gen, `gateway-${sig}`)
+    retireGeneration(gen, `gateway-${sig}`, { allowActive: true })
   }
   if (live.length > 0) {
     const deadline = Date.now() + 4500

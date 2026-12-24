@@ -912,7 +912,8 @@ class Hmr extends Service {
     if (profile !== undefined) {
       try {
         roots = profileRoots(profile.dir)
-      } catch {
+      } catch (error) {
+        this.ctx.logger.warn(error)
         roots = []
       }
     }
@@ -1063,39 +1064,65 @@ class Hmr extends Service {
       if (!await this.applicationReady) return
       const selectedTargets = new Set(plan.changedTargets)
       let fullReload = false
+      const matchedExternals: string[] = []
+      const matchedIncludes: Array<{ target: string; include: Include }> = []
+      const matchedStashed: Array<{ target: string; url: string }> = []
       const includes: Include[] = []
-      const stashed: string[] = []
+      const seenIncludes = new Set<Include>()
+      const stashed = new Set<string>()
 
       for (const target of selectedTargets) {
         const externals = this.pendingExternalsByTarget.get(target)
         if (externals && externals.size > 0) {
           fullReload = true
-          this.pendingExternalsByTarget.delete(target)
+          matchedExternals.push(target)
         }
         const targetIncludes = this.pendingIncludesByTarget.get(target)
         if (targetIncludes) {
-          for (const include of targetIncludes) includes.push(include)
-          this.pendingIncludesByTarget.delete(target)
+          for (const include of targetIncludes) {
+            matchedIncludes.push({ target, include })
+            if (!seenIncludes.has(include)) {
+              seenIncludes.add(include)
+              includes.push(include)
+            }
+          }
         }
         const targetStashed = this.pendingStashedByTarget.get(target)
         if (targetStashed) {
-          for (const url of targetStashed) stashed.push(url)
-          this.pendingStashedByTarget.delete(target)
+          for (const url of targetStashed) {
+            matchedStashed.push({ target, url })
+            stashed.add(url)
+          }
         }
+      }
+
+      const consumeEntry = <T>(map: Map<string, Set<T>>, target: string, value: T): void => {
+        const bucket = map.get(target)
+        if (!bucket) return
+        bucket.delete(value)
+        if (bucket.size === 0) map.delete(target)
       }
 
       if (fullReload) {
         this.ctx.loader.exit()
+        for (const target of matchedExternals) this.pendingExternalsByTarget.delete(target)
         return
       }
       for (const include of includes) {
-        try { await include.refresh() } catch (error) { this.ctx.logger.warn(error) }
+        await include.refresh()
       }
-      if (stashed.length > 0) {
+      if (stashed.size > 0) {
         for (const url of stashed) this.stashed.add(url)
         try { await this.partialReload() } finally { this.stashed.clear() }
       }
       await this.ctx.loader.await()
+
+      for (const { target, include } of matchedIncludes) {
+        consumeEntry(this.pendingIncludesByTarget, target, include)
+      }
+      for (const { target, url } of matchedStashed) {
+        consumeEntry(this.pendingStashedByTarget, target, url)
+      }
     })
   }
 

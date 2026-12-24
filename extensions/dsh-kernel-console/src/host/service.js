@@ -38,35 +38,47 @@ const FIBER_STATE_LABELS = {
   5: 'unloading',
 }
 
-function safeGetCordisService(ctx, name) {
-  if (!ctx) return null
-  try {
-    if (typeof ctx.root?.get === 'function') {
+function isUninjectedAccessError(err) {
+  const msg = err instanceof Error ? err.message : String(err)
+  return /without inject/i.test(msg)
+}
+
+function resolveCordisServiceChecked(ctx, name) {
+  if (!ctx) return { service: null, error: null }
+  let lookupError = null
+  if (typeof ctx.root?.get === 'function') {
+    try {
       const val = ctx.root.get(name, false)
-      if (val) return val
+      if (val) return { service: val, error: null }
+    } catch (err) {
+      lookupError = err
     }
-  } catch {
-    // ignore uninjected access
   }
-  try {
-    if (typeof ctx.get === 'function') {
+  if (typeof ctx.get === 'function') {
+    try {
       const val = ctx.get(name, false)
-      if (val) return val
+      if (val) return { service: val, error: null }
+    } catch (err) {
+      if (!lookupError) lookupError = err
     }
-  } catch {
-    // ignore uninjected access
+  }
+  if (ctx.root) {
+    try {
+      if (ctx.root[name]) return { service: ctx.root[name], error: null }
+    } catch (err) {
+      if (!isUninjectedAccessError(err) && !lookupError) lookupError = err
+    }
   }
   try {
-    if (ctx.root && ctx.root[name]) return ctx.root[name]
-  } catch {
-    // ignore uninjected access
+    if (ctx[name]) return { service: ctx[name], error: null }
+  } catch (err) {
+    if (!isUninjectedAccessError(err) && !lookupError) lookupError = err
   }
-  try {
-    if (ctx[name]) return ctx[name]
-  } catch {
-    // ignore uninjected access
-  }
-  return null
+  return { service: null, error: lookupError }
+}
+
+function safeGetCordisService(ctx, name) {
+  return resolveCordisServiceChecked(ctx, name).service
 }
 
 function getKernelFacade(ctx) {
@@ -132,7 +144,8 @@ export function probeKernelState(ctx) {
       .map(summarizeLiveSlot)
       .filter((s) => s.name)
       .sort((a, b) => compareText(a.name, b.name))
-  } catch {
+  } catch (err) {
+    console.warn(`[dsh-kernel-console] failed to read kernel.slots.listSlots(): ${err instanceof Error ? err.message : String(err)}`)
     slots = []
   }
 
@@ -140,7 +153,8 @@ export function probeKernelState(ctx) {
     if (typeof kernel.slots.listOperationCapturedNames === 'function') {
       configuredSlotServices = uniqueSorted(kernel.slots.listOperationCapturedNames() || [])
     }
-  } catch {
+  } catch (err) {
+    console.warn(`[dsh-kernel-console] failed to read kernel.slots.listOperationCapturedNames(): ${err instanceof Error ? err.message : String(err)}`)
     configuredSlotServices = []
   }
 
@@ -156,13 +170,15 @@ export function probeKernelState(ctx) {
         ? kernel.getPendingChanges()
         : kernel.pendingChanges
     pendingChanges = Array.isArray(rawPending) ? [...rawPending] : []
-  } catch {
+  } catch (err) {
+    console.warn(`[dsh-kernel-console] failed to read kernel pending changes: ${err instanceof Error ? err.message : String(err)}`)
     pendingChanges = []
   }
   try {
     pendingPlan =
       typeof kernel.getPendingPlan === 'function' ? kernel.getPendingPlan() || null : null
-  } catch {
+  } catch (err) {
+    console.warn(`[dsh-kernel-console] failed to read kernel pending plan: ${err instanceof Error ? err.message : String(err)}`)
     pendingPlan = null
   }
 
@@ -340,6 +356,24 @@ export class KernelConsoleService {
     })
   }
 
+  _log(level, message, err) {
+    const detail = err !== undefined && err !== null
+      ? `: ${err instanceof Error ? err.message : String(err)}`
+      : ''
+    const line = `[dsh-kernel-console] ${message}${detail}`
+    const logger = safeGetCordisService(this.ctx, 'logger')
+    if (logger && typeof logger[level] === 'function') {
+      try {
+        logger[level](line)
+        return
+      } catch {
+        // fall through to console sink
+      }
+    }
+    if (level === 'error') console.error(line)
+    else console.warn(line)
+  }
+
   _attachPendingWatcher() {
     const kernel = getKernelFacade(this.ctx)
     if (!kernel || typeof kernel.onPendingChange !== 'function') return
@@ -354,7 +388,8 @@ export class KernelConsoleService {
           this._scheduleAutoReload()
         }
       })
-    } catch {
+    } catch (err) {
+      this._log('warn', 'failed to attach kernel pending-change watcher', err)
       this._unsubscribePending = null
     }
   }
@@ -429,8 +464,8 @@ export class KernelConsoleService {
     if (this.policyPath) {
       try {
         savePolicyToDisk(this.policyPath, next)
-      } catch {
-        // Keep updated in-memory policy even if disk write fails in read-only tests.
+      } catch (err) {
+        this._log('warn', `failed to persist policy to ${this.policyPath}`, err)
       }
     }
     if (!next.autoReload.enabled) {
@@ -447,8 +482,9 @@ export class KernelConsoleService {
   _inspectPendingRisk(pendingChanges) {
     let hasBlockerPenetration = false
     let hasUnresolvedConflict = false
+    let riskInspectionError = null
     if (!Array.isArray(pendingChanges) || pendingChanges.length === 0) {
-      return { hasBlockerPenetration, hasUnresolvedConflict }
+      return { hasBlockerPenetration, hasUnresolvedConflict, riskInspectionError }
     }
     try {
       const { graph, runtimeObservation } = this.getGraph({ scope: DISCOVERY_SCOPES.ALL, refresh: false })
@@ -476,7 +512,7 @@ export class KernelConsoleService {
         }
       }
       if (changedIds.length === 0) {
-        return { hasBlockerPenetration, hasUnresolvedConflict }
+        return { hasBlockerPenetration, hasUnresolvedConflict, riskInspectionError }
       }
       const res = previewImpact(graph, changedIds, {
         simulationMode: SIMULATION_MODES.CURRENT_CORDIS,
@@ -497,10 +533,11 @@ export class KernelConsoleService {
           break
         }
       }
-    } catch {
-      // If graph risk inspection fails, fail open on unknown static metadata rather than crashing timer.
+    } catch (err) {
+      riskInspectionError = err instanceof Error ? err.message : String(err)
+      this._log('warn', 'pending risk inspection failed; failing closed for auto-reload', err)
     }
-    return { hasBlockerPenetration, hasUnresolvedConflict }
+    return { hasBlockerPenetration, hasUnresolvedConflict, riskInspectionError }
   }
 
   async _runAutoReloadPass() {
@@ -513,7 +550,7 @@ export class KernelConsoleService {
     const risk =
       this._policy.autoReload.blockOnBlockerPenetration || this._policy.autoReload.blockOnConflict
         ? this._inspectPendingRisk(pendingChanges)
-        : { hasBlockerPenetration: false, hasUnresolvedConflict: false }
+        : { hasBlockerPenetration: false, hasUnresolvedConflict: false, riskInspectionError: null }
 
     const decision = evaluateAutoReloadEligibility({
       policy: this._policy,
@@ -523,6 +560,7 @@ export class KernelConsoleService {
       gatewayEnabled: info.gatewayEnabled,
       hasBlockerPenetration: risk.hasBlockerPenetration,
       hasUnresolvedConflict: risk.hasUnresolvedConflict,
+      riskInspectionError: risk.riskInspectionError,
     })
 
     const targets = pendingChanges.map((c) => c.target)
@@ -655,12 +693,19 @@ export class KernelConsoleService {
     )
     const drainedAt = kernel?.drainedAt ?? null
 
+    const errors = []
+    let nativeReadFailed = false
     const nativeRunningSet = new Set()
     const nativeKnownAgents = new Map()
-    const agentsSvc = safeGetCordisService(this.ctx, 'agents')
-    if (agentsSvc && typeof agentsSvc.list === 'function') {
+    const agentsLookup = resolveCordisServiceChecked(this.ctx, 'agents')
+    if (agentsLookup.error) {
+      nativeReadFailed = true
+      const message = agentsLookup.error instanceof Error ? agentsLookup.error.message : String(agentsLookup.error)
+      errors.push({ source: 'agents.lookup', message })
+      this._log('error', 'getDrainStatus failed to look up agents service; failing closed', agentsLookup.error)
+    } else if (agentsLookup.service && typeof agentsLookup.service.list === 'function') {
       try {
-        for (const agent of agentsSvc.list()) {
+        for (const agent of agentsLookup.service.list()) {
           const id = agent?.id
           if (typeof id !== 'string' || !id) continue
           nativeKnownAgents.set(id, agent.status)
@@ -668,29 +713,43 @@ export class KernelConsoleService {
             nativeRunningSet.add(id)
           }
         }
-      } catch {
-        // ignore transient agent registry read errors
+      } catch (err) {
+        nativeReadFailed = true
+        const message = err instanceof Error ? err.message : String(err)
+        errors.push({ source: 'agents.list', message })
+        this._log('error', 'getDrainStatus failed to read agents.list(); failing closed', err)
       }
     }
 
+    let externalReadFailed = false
     const externalRunningSet = new Set()
-    const sessionController = safeGetCordisService(this.ctx, 'sessionController')
-    const controllerExternal = sessionController?.externalObservedRunning
-    if (controllerExternal && typeof controllerExternal[Symbol.iterator] === 'function') {
+    const controllerLookup = resolveCordisServiceChecked(this.ctx, 'sessionController')
+    if (controllerLookup.error) {
+      externalReadFailed = true
+      const message = controllerLookup.error instanceof Error ? controllerLookup.error.message : String(controllerLookup.error)
+      errors.push({ source: 'sessionController.lookup', message })
+      this._log('error', 'getDrainStatus failed to look up sessionController service; failing closed', controllerLookup.error)
+    } else if (controllerLookup.service) {
       try {
-        for (const id of controllerExternal) {
-          if (typeof id === 'string' && id && !nativeRunningSet.has(id)) {
-            externalRunningSet.add(id)
+        const controllerExternal = controllerLookup.service.externalObservedRunning
+        if (controllerExternal && typeof controllerExternal[Symbol.iterator] === 'function') {
+          for (const id of controllerExternal) {
+            if (typeof id === 'string' && id && !nativeRunningSet.has(id)) {
+              externalRunningSet.add(id)
+            }
           }
         }
-      } catch {
-        // ignore
+      } catch (err) {
+        externalReadFailed = true
+        const message = err instanceof Error ? err.message : String(err)
+        errors.push({ source: 'sessionController.externalObservedRunning', message })
+        this._log('error', 'getDrainStatus failed to read externalObservedRunning; failing closed', err)
       }
     }
     for (const id of this._observedRunningSessions) {
       if (nativeRunningSet.has(id)) continue
       // If a native agent exists and is explicitly no longer running, drop stale observed entry
-      if (nativeKnownAgents.has(id) && nativeKnownAgents.get(id) !== 'running') {
+      if (!nativeReadFailed && nativeKnownAgents.has(id) && nativeKnownAgents.get(id) !== 'running') {
         this._observedRunningSessions.delete(id)
         continue
       }
@@ -698,6 +757,27 @@ export class KernelConsoleService {
     }
 
     const runningSessionIds = uniqueSorted([...nativeRunningSet, ...externalRunningSet])
+    if (errors.length > 0) {
+      return {
+        ok: false,
+        statusCode: 503,
+        error: {
+          code: 'DRAIN_STATUS_UNAVAILABLE',
+          message: `Unable to determine running sessions safely: ${errors.map((e) => `${e.source}: ${e.message}`).join('; ')}`,
+          errors,
+        },
+        generationId,
+        pid: process.pid,
+        draining,
+        drainedAt,
+        runningSessions: null,
+        runningSessionIds: null,
+        observedRunningSessionIds: runningSessionIds,
+        nativeRunningCount: nativeReadFailed ? null : nativeRunningSet.size,
+        externalRunningCount: externalReadFailed ? null : externalRunningSet.size,
+      }
+    }
+
     return {
       ok: true,
       generationId,
@@ -732,14 +812,16 @@ export class KernelConsoleService {
       if (hmr && typeof hmr.watcher?.close === 'function') {
         void hmr.watcher.close()
       }
-    } catch {
-      // ignore watcher close errors during drain
+    } catch (err) {
+      this._log('warn', 'failed to close HMR watcher while entering draining mode', err)
     }
     const drainStatus = this.getDrainStatus()
     return {
       ok: true,
       draining: true,
-      runningSessions: drainStatus.runningSessions,
+      drainStatusOk: drainStatus.ok,
+      runningSessions: drainStatus.ok ? drainStatus.runningSessions : null,
+      ...(drainStatus.ok ? {} : { drainStatusError: drainStatus.error }),
       ...event,
     }
   }
@@ -818,6 +900,91 @@ export class KernelConsoleService {
     }
   }
 
+  _readPendingShellCoreTargets(kernel) {
+    if (!kernel) return []
+    const rules = []
+    if (typeof kernel.getPendingShellCoreTargets === 'function') {
+      const value = kernel.getPendingShellCoreTargets()
+      if (value && typeof value[Symbol.iterator] === 'function') {
+        for (const r of value) {
+          if (typeof r === 'string' && r.trim()) rules.push(r.trim())
+        }
+      }
+      return uniqueSorted(rules)
+    }
+    if (kernel._pendingShellCoreTargets && typeof kernel._pendingShellCoreTargets[Symbol.iterator] === 'function') {
+      for (const r of kernel._pendingShellCoreTargets) {
+        if (typeof r === 'string' && r.trim()) rules.push(r.trim())
+      }
+      return uniqueSorted(rules)
+    }
+    return []
+  }
+
+  async _recoverPendingAfterRolloutFailure(snapshotPending, kernel, hmr, reason, snapshotShellCoreTargets = []) {
+    try {
+      if (hmr && typeof hmr.probeDiskChanges === 'function') {
+        await hmr.probeDiskChanges()
+      }
+    } catch (err) {
+      this._log('warn', `active disk probe during rollout recovery (${reason}) failed`, err)
+    }
+    if (!kernel || typeof kernel.recordPendingChange !== 'function') return
+    const current = probeKernelState(this.ctx).pendingChanges || []
+    const presentTargets = new Set(current.map((c) => c?.target).filter(Boolean))
+    const currentShellCore = new Set(this._readPendingShellCoreTargets(kernel))
+    const missingShellCoreTargets = uniqueSorted(
+      snapshotShellCoreTargets.filter((r) => typeof r === 'string' && r.trim() && !currentShellCore.has(r.trim())),
+    )
+    let shellCoreRestored = missingShellCoreTargets.length === 0
+    let restoredCount = 0
+    for (const rec of snapshotPending) {
+      if (!rec?.target || presentTargets.has(rec.target)) continue
+      try {
+        const mergedShellCore = uniqueSorted([
+          ...(Array.isArray(rec.shellCoreTargets) ? rec.shellCoreTargets : []),
+          ...(!shellCoreRestored ? missingShellCoreTargets : []),
+        ])
+        kernel.recordPendingChange({
+          target: rec.target,
+          source: rec.source || 'hmr',
+          files: Array.isArray(rec.files) ? [...rec.files] : [],
+          ...(mergedShellCore.length > 0 ? { shellCoreTargets: mergedShellCore } : {}),
+          ...(rec.metadata && typeof rec.metadata === 'object' ? { metadata: { ...rec.metadata } } : {}),
+        })
+        shellCoreRestored = true
+        presentTargets.add(rec.target)
+        restoredCount += 1
+      } catch (err) {
+        this._log('warn', `failed to restore pending change "${rec.target}" after rollout failure`, err)
+      }
+    }
+    // If probeDiskChanges() already re-added every target without the dynamic shellCoreTargets rules,
+    // merge the missing rules onto an existing snapshot target so the plan stays shell-reboot-233.
+    if (!shellCoreRestored && snapshotPending.length > 0 && snapshotPending[0]?.target) {
+      const anchor = snapshotPending[0]
+      try {
+        kernel.recordPendingChange({
+          target: anchor.target,
+          source: anchor.source || 'hmr',
+          files: Array.isArray(anchor.files) ? [...anchor.files] : [],
+          shellCoreTargets: missingShellCoreTargets,
+          ...(anchor.metadata && typeof anchor.metadata === 'object' ? { metadata: { ...anchor.metadata } } : {}),
+        })
+        shellCoreRestored = true
+        this._log(
+          'warn',
+          `restored ${missingShellCoreTargets.length} dynamic shellCoreTarget rule(s) after rollout failure (${reason})`,
+        )
+      } catch (err) {
+        this._log('warn', `failed to restore dynamic shellCoreTarget rules after rollout failure`, err)
+      }
+    }
+    if (restoredCount > 0) {
+      this._log('warn', `restored ${restoredCount} cleared pending change(s) after rollout failure (${reason})`)
+    }
+  }
+
   async applyTransition({
     planId = null,
     selectedChangeIds = null,
@@ -878,6 +1045,21 @@ export class KernelConsoleService {
     const gatewayUrl = (process.env.DSH_GATEWAY_URL || '').trim().replace(/\/+$/, '')
     const gatewayToken = (process.env.DSH_GEN_CONTROL_TOKEN || '').trim()
 
+    // Snapshot pending records and dynamic shellCoreTargets before applyTransition clears them on
+    // shell-reboot-233, so an async gateway rollout failure can restore both for retry.
+    const preApplyPending = (probeKernelState(this.ctx).pendingChanges || [])
+      .filter((c) => {
+        if (!normalizedSelection) return true
+        return normalizedSelection.includes(c.id) || normalizedSelection.includes(c.target)
+      })
+      .map((c) => ({
+        ...c,
+        files: Array.isArray(c.files) ? [...c.files] : [],
+        ...(Array.isArray(c.shellCoreTargets) ? { shellCoreTargets: [...c.shellCoreTargets] } : {}),
+        ...(c.metadata && typeof c.metadata === 'object' ? { metadata: { ...c.metadata } } : {}),
+      }))
+    const preApplyShellCoreTargets = this._readPendingShellCoreTargets(kernel)
+
     // Under the dual-generation gateway, trigger zero-disconnect blue/green
     // rollout instead of hard-killing the current process with exit(233).
     // Without a gateway (or when a test injects custom onExit), defer exit(233)
@@ -902,10 +1084,51 @@ export class KernelConsoleService {
                 checkpointPath: effectiveCheckpointPath || null,
                 graceTimeoutMs: 30 * 60 * 1000,
               }),
-            }).catch(() => {
-              // Fallback to 233 exit only if gateway control call itself fails.
-              process.exit(code)
             })
+              .then(async (resp) => {
+                const json = await resp.json().catch(() => null)
+                if (!resp.ok || !json?.ok) {
+                  const message = json?.error || `HTTP ${resp.status}`
+                  this._log(
+                    'error',
+                    `gateway rollout request rejected for plan ${resolvedPlanId ?? 'unknown'}; keeping active generation running`,
+                    message,
+                  )
+                  this.recordAgentAction({
+                    actor: 'kernel-console',
+                    action: 'rollout-async',
+                    planId: resolvedPlanId,
+                    ok: false,
+                    statusCode: resp.status,
+                    error: message,
+                  })
+                  await this._recoverPendingAfterRolloutFailure(preApplyPending, kernel, hmr, message, preApplyShellCoreTargets)
+                  return
+                }
+                this.recordAgentAction({
+                  actor: 'kernel-console',
+                  action: 'rollout-async',
+                  planId: resolvedPlanId,
+                  ok: true,
+                  activeGenId: json.activeGenId ?? null,
+                })
+              })
+              .catch(async (err) => {
+                const message = err instanceof Error ? err.message : String(err)
+                this._log(
+                  'error',
+                  `gateway rollout request failed for plan ${resolvedPlanId ?? 'unknown'}; not killing active generation with exit(${code})`,
+                  err,
+                )
+                this.recordAgentAction({
+                  actor: 'kernel-console',
+                  action: 'rollout-async',
+                  planId: resolvedPlanId,
+                  ok: false,
+                  error: message,
+                })
+                await this._recoverPendingAfterRolloutFailure(preApplyPending, kernel, hmr, message, preApplyShellCoreTargets)
+              })
           }, 120)
           return
         }

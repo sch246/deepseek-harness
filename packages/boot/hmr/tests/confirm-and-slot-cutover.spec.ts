@@ -559,4 +559,105 @@ describe('HMR Activation Slot cutover & confirmBeforeApply', () => {
     expect(probe2.newlyRecordedUrls).toEqual([])
     expect(ctx.kernel.getPendingChanges()).toHaveLength(2)
   })
+
+  it('retains pending HMR queue entries after partialReload fails and rolls back, so retrying actually reloads the fixed module', async () => {
+    const { dir, ctx, imports, registerModule } = await createHmrHarness({
+      root: ['.'],
+      confirmBeforeApply: true,
+      initialFiles: { 'retry-tools.mjs': 'export const v = 1\n' },
+    })
+
+    const ToolsV1: Plugin = {
+      name: 'retry-tools',
+      apply(c) { c.provide('tools', { label: () => 'v1-stable' }) },
+    }
+    const ToolsV2Broken: Plugin = {
+      name: 'retry-tools',
+      apply() { throw new Error('v2-boom-on-apply') },
+    }
+    const ToolsV2Fixed: Plugin = {
+      name: 'retry-tools',
+      apply(c) { c.provide('tools', { label: () => 'v2-fixed' }) },
+    }
+
+    const filePath = join(dir, 'retry-tools.mjs')
+    const job = registerModule('retry-tools.mjs', ToolsV1)
+    await ctx.loader.create({ id: 'retry-tools', name: job.url })
+    await ctx.loader.await()
+
+    let consumerInits = 0
+    let consumerCtx!: Context
+    const consumer = ctx.plugin({
+      name: 'retry-consumer',
+      inject: ['tools'],
+      apply(c) {
+        consumerInits++
+        consumerCtx = c
+      },
+    })
+    await consumer.await()
+    expect((consumerCtx as any).tools.label()).toBe('v1-stable')
+
+    const pendingReady = createDeferred<PendingChangeEvent>()
+    ctx.kernel.onPendingChange((event) => {
+      if (event.pendingChanges.length > 0) pendingReady.resolve(event)
+    })
+
+    // Stage broken v2 and touch disk
+    imports.set(job.url, ToolsV2Broken)
+    writeFileSync(filePath, 'export const v = 2 // broken\n', 'utf8')
+    const pendingEvent = await pendingReady.promise
+    const planId = pendingEvent.plan!.planId
+
+    // First apply MUST reject, roll back to v1, and keep the pending change
+    await expect(ctx.hmr.applyPending(planId)).rejects.toThrow('v2-boom-on-apply')
+    expect((consumerCtx as any).tools.label()).toBe('v1-stable')
+    expect(consumerInits).toBe(1)
+    expect(ctx.kernel.getPendingChanges().map(c => c.target)).toEqual(['retry-tools'])
+
+    // Fix v2 in imports map and retry the same pending plan
+    const reloadSpy = vi.fn()
+    ctx.on('hmr/reload', reloadSpy)
+    imports.set(job.url, ToolsV2Fixed)
+
+    const retryResult = await ctx.hmr.applyPending(planId)
+    expect(retryResult.status).toBe('applied')
+    expect(reloadSpy).toHaveBeenCalledTimes(1)
+    expect((consumerCtx as any).tools.label()).toBe('v2-fixed')
+    expect(consumerInits).toBe(1)
+    expect(ctx.kernel.getPendingChanges()).toHaveLength(0)
+  })
+
+  it('propagates include.refresh() failures in executePendingBatch and retains the pending include for retry', async () => {
+    const { ctx } = await createHmrHarness({
+      root: [],
+      confirmBeforeApply: true,
+    })
+
+    let failOnce = true
+    const refreshSpy = vi.fn(async () => {
+      if (failOnce) {
+        failOnce = false
+        throw new Error('include-refresh-boom')
+      }
+    })
+    const fakeInclude = {
+      filename: join(tmpdir(), 'fake-include.yml'),
+      refresh: refreshSpy,
+    }
+
+    await (ctx.hmr as any).recordDeferredChanges(false, [], new Set([fakeInclude]))
+    const planId = ctx.kernel.getPendingPlan()!.planId
+
+    // First confirmed apply MUST reject rather than swallowing include.refresh error
+    await expect(ctx.hmr.applyPending(planId)).rejects.toThrow('include-refresh-boom')
+    expect(refreshSpy).toHaveBeenCalledTimes(1)
+    expect(ctx.kernel.getPendingChanges()).toHaveLength(1)
+
+    // Retry re-invokes include.refresh() and succeeds
+    const retryRes = await ctx.hmr.applyPending(planId)
+    expect(retryRes.status).toBe('applied')
+    expect(refreshSpy).toHaveBeenCalledTimes(2)
+    expect(ctx.kernel.getPendingChanges()).toHaveLength(0)
+  })
 })
