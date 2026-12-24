@@ -53,8 +53,9 @@ export async function omitsGeneratedPage(mount: (ctx: Context) => Fiber | Promis
   expect(configure).toHaveBeenCalledOnce()
   const [policy, owner] = configure.mock.calls[0] as unknown[]
   expect(policy).toEqual({ auto: false })
+  const ownerFiber = Context.is(owner) ? owner.fiber : owner
   // Identity only: printing a Fiber walks Context proxies.
-  expect(Object.is(owner, fiber)).toBe(true)
+  expect(Object.is(ownerFiber, fiber)).toBe(true)
   await fiber.dispose()
   expect(release).toHaveBeenCalledOnce()
 }

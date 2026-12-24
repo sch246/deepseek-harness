@@ -360,7 +360,7 @@ async function recompose(
       diagnostic: failure.entry.fiber?.uid ? reloadDiagnostic(failure) : undefined,
     }))
     // Removed entries leave the Loader store before their async disposers finish.
-    const previousFibers = [...ctx.loader.entries()].flatMap(row => row.fiber === undefined ? [] : [row.fiber])
+    const previousFibers = ctx.loader.pluginInventory.listEntries().flatMap(row => row.fiber === undefined ? [] : [row.fiber])
     const { patches: previous = [], ...includeConfig } = entry.options.config as Include.Config
     const current = withResolution ? ctx.get('pluginPackages')?.resolution : undefined
     // A plain-data resolution has no inputs to recompute from.
@@ -371,11 +371,11 @@ async function recompose(
       const composed = rowIds(structuredClone(previous))
       // Only rows of the root Include's tree; a nested Include file has its own ids.
       const tree = entry.subgroup?.tree
-      const dropped = [...ctx.loader.entries()]
+      const dropped = ctx.loader.pluginInventory.listEntries()
         .filter(row => row.parent.tree === tree && composed.has(row.options.id) && !listed.has(row.options.id))
       // A dropped group takes its rows with it.
       const ids = new Set(dropped.map(row => row.options.id))
-      const topmost = dropped.filter(row => !ids.has(row.parent.ctx.fiber.entry?.options.id as string))
+      const topmost = dropped.filter(row => !ids.has(row.parentEntryId as string))
       // The Loader marks the options of a row it stops, so the copy taken before is the one restored.
       stopped = topmost.map(row => ({
         group: row.parent, options: structuredClone(row.options),
@@ -403,7 +403,7 @@ async function recompose(
     const parentURL = new URL('.', new URL(includeConfig.path, entry.parent.tree.ctx.baseUrl)).href
     const prepared = prepareProfilePatches(ctx, patches, parentURL, binName)
     applying = true
-    const retried = [...new Set([...running, ...withResolution ? [...ctx.loader.entries()].filter(importFailed) : []])]
+    const retried = [...new Set([...running, ...withResolution ? ctx.loader.pluginInventory.listEntries().filter(importFailed) : []])]
     // Group.update replaces its data array and attempts every row it still lists, including failed imports.
     const priorData = new Map(retried.map(row => [row, row.parent.data]))
     try {
@@ -516,7 +516,7 @@ function enabledEntry(entry: Entry): boolean {
 
 /** Start invalidated entries the Loader still holds without a running fiber, then wait until it settles. */
 async function resume(ctx: Context, invalidated: readonly Entry[]): Promise<void> {
-  const entries = new Set(ctx.loader.entries())
+  const entries = new Set(ctx.loader.pluginInventory.listEntries())
   // A stopped entry starts again on update even with unchanged options; an unchanged Include does not update its rows.
   for (const row of invalidated) if (entries.has(row) && !row.fiber?.uid) await row.update({}, false, true)
   await ctx.loader.await()
@@ -1062,7 +1062,7 @@ async function importFailure(entry: Entry): Promise<unknown> {
 async function inactiveEntries(ctx: Context, importNow = true): Promise<InactiveEntry[]> {
   const failures: InactiveEntry[] = []
   const rejectionReasons: unknown[] = []
-  for (const entry of ctx.loader.entries()) {
+  for (const entry of ctx.loader.pluginInventory.listEntries()) {
     try {
       if (entry.disabled) continue
     } catch (error) {

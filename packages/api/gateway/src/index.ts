@@ -242,7 +242,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
   constructor(ctx: Context, config: Config) {
     super(ctx, 'typertGateway')
     const resolved = config as ResolvedConfig
-    ctx.on('internal/service', () => {
+    ctx.onServiceChange(() => {
       this.srcClaims = undefined
     })
     ctx.inject(['connection'], (connectionCtx) => {

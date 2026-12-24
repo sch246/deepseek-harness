@@ -201,7 +201,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     next,
   ): Promise<PreStepDecision> => {
     const timeContextProjectionHandle = await projectionReady
-    ctx.fiber.assertActive()
+    ctx.assertActive()
     const decision = await next()
     if (decision.kind === 'reject' || signal.aborted) return decision
     const now = Date.now()

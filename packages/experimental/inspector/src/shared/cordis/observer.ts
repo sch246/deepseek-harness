@@ -32,15 +32,12 @@ export function observeCordisTree(
     scheduled = true
     queueMicrotask(publish)
   }
-  const disposers = [
-    ctx.on('internal/plugin', schedule, { global: true }),
-    ctx.on('internal/status', schedule, { global: true }),
-  ]
+  const dispose = ctx.kernel.onTopologyChange(schedule)
   publish()
   return () => {
     if (closed) return
     closed = true
-    for (const dispose of disposers) dispose()
+    dispose()
     collector.close()
   }
 }

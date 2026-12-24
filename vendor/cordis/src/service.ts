@@ -1,5 +1,6 @@
 import { defineProperty } from '@deepseek-ai/cosmokit'
 import { Context } from './context.ts'
+import type { BindingGranularity } from './slot.ts'
 import { createCallable, joinPrototype, symbols, type Tracker } from './utils.ts'
 
 /**
@@ -23,6 +24,11 @@ export abstract class Service<out T = never> {
   static readonly tracker: unique symbol = symbols.tracker
   /** Symbol key of the intercept-config resolution helper below. */
   static readonly resolveConfig: unique symbol = symbols.resolveConfig
+  /**
+   * Optional binding granularity declaration (`'operation-captured'` opts this
+   * service into generational Activation Slot cutover protection).
+   */
+  static bindingGranularity?: BindingGranularity
 
   declare [symbols.config]: T
 
@@ -53,6 +59,11 @@ export abstract class Service<out T = never> {
     self.ctx = ctx
     self.name = name
     defineProperty(self, symbols.tracker, tracker)
+
+    const granularity = (this.constructor as typeof Service).bindingGranularity
+    if (granularity === 'operation-captured') {
+      self.ctx.kernel?.slots.registerOperationCaptured([name])
+    }
 
     self.ctx.reflect.provide(name, self, this[symbols.check])
     return self

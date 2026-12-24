@@ -66,7 +66,7 @@ export class SubagentModelSelectionConfig extends Service {
     const policyReady = ctx.sessionProjections.register(subagentModelSelectionProjectionDefinition)
     ctx.on('agent/created', async ({ agent }) => {
       const policy = await policyReady
-      ctx.fiber.assertActive()
+      ctx.assertActive()
       const target = agent.session
       if (subagentModelSelectionPolicy(policy, target) !== undefined) return
       let allowedModels: AllowedModelRoute[] | undefined

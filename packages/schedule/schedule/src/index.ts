@@ -314,7 +314,13 @@ export class ScheduleService extends TypertRemoteService {
           return this.resolveWebAgent(sessionId)
         })
       this.runtime.requestDrive()
-      return cleanup
+      const disposeDraining = ctx.kernel?.onDraining?.(() => {
+        void this.runtime?.dispose()
+      })
+      return async () => {
+        disposeDraining?.()
+        await cleanup()
+      }
     })
     // Host tasks outlive their Session's Agent, so archive admission reads the
     // stored rows rather than a live runtime: an idle Session that an active task

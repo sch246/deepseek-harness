@@ -138,12 +138,45 @@ async function composeHost(): Promise<Host> {
   context.logger.exporter({ levels: { default: LoggerLevel.WARN }, export: (message) => { if (message.type === 'warn') warnings.push(message.args) } })
   const baseUrl = pathToFileURL(fixtureRoot()).href + '/'
   context.baseUrl = baseUrl
+  const loaderEntries = function* () {
+    for (const name of [NO_EXPORT_ID, ASSETS_ID]) {
+      yield { id: name, options: { name }, fiber: {}, disabled: false, parent: { tree: { ctx: { baseUrl } } } }
+    }
+  }
   context.provide('loader', {
     internal,
-    *entries() {
-      for (const name of [NO_EXPORT_ID, ASSETS_ID]) {
-        yield { options: { name }, fiber: {}, disabled: false, parent: { tree: { ctx: { baseUrl } } } }
-      }
+    entries: loaderEntries,
+    onPluginChange(listener: (event: { entryId: string; name: string; active: boolean }) => void) {
+      return context.on('internal/plugin', (fiber) => {
+        const entry = fiber.entry
+        if (entry === undefined) return
+        listener({ entryId: entry.id ?? entry.options.name, name: entry.options.name, active: fiber.uid !== null })
+      })
+    },
+    pluginInventory: {
+      allEntries() {
+        return [...loaderEntries()].map(entry => ({
+          id: entry.id,
+          name: entry.options.name,
+          baseUrl: entry.parent.tree.ctx.baseUrl,
+          disabled: entry.disabled,
+          active: entry.fiber !== undefined && !entry.disabled,
+        }))
+      },
+      activeEntries(name?: string) {
+        return [...loaderEntries()]
+          .filter(entry => (name === undefined || entry.options.name === name) && entry.fiber !== undefined && !entry.disabled)
+          .map(entry => ({
+            id: entry.id,
+            name: entry.options.name,
+            baseUrl: entry.parent.tree.ctx.baseUrl,
+            disabled: false,
+            active: true,
+          }))
+      },
+      listEntries() {
+        return [...loaderEntries()]
+      },
     },
   })
   await context.plugin(WebServer, { host: '127.0.0.1', port: 0 })

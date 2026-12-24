@@ -430,7 +430,7 @@ export class SessionProjectionRegistry extends Service {
     onEffect(dispose)
     // Observe disposal during the asynchronous registration handoff before exposing a reader.
     await Promise.resolve()
-    this.ctx.fiber.assertActive()
+    this.ctx.assertActive()
     const handle: ProjectionHandle<S> = {
       async dispose() {
         await dispose()

@@ -248,9 +248,21 @@ export class ReflectService {
     return getTraceable(this.ctx, this._getImpl(name, strict)?.value)
   }
 
+  _nextUid() {
+    return ++this._implCounter
+  }
+
   _getImpl(name: string, strict = true) {
     const key = this.ctx[symbols.isolate][name]
-    const impl = key && this.store[key]
+    if (!key) return
+    const slots = this.ctx.kernel?.slots
+    if (slots?.isOperationCaptured(name)) {
+      const slot = slots.getSlot(name, key)
+      if (slot) {
+        return slots.resolveSlotImpl(name, key, strict)
+      }
+    }
+    const impl = this.store[key]
     if (!impl) return
     if (strict && impl.ctx.fiber.state !== FiberState.ACTIVE) return
     return impl
@@ -275,6 +287,7 @@ export class ReflectService {
       throw new Error(`cannot set property "${name}" in multiple fibers`)
     }
     impl.value = value
+    this.ctx.kernel?.slots.onProviderValueUpdated(impl, value)
     return true
   }
 
@@ -306,9 +319,11 @@ export class ReflectService {
       this.store[key] = impl
       this.ctx.fiber.provisions.add(impl)
       if (this.ctx.fiber.state === FiberState.ACTIVE) {
+        this.ctx.kernel?.slots.onProviderActivated(impl)
         this.notify([name])
       }
       return async () => {
+        this.ctx.kernel?.slots.onProviderDeactivated(impl)
         if (this.store[impl.isolate] === impl) delete this.store[impl.isolate]
         this.ctx.isolate(name, impl.isolate).reflect.notify([name])
         // Retired bindings cannot gain new dependents. Wait only for their

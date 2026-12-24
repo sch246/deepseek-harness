@@ -259,12 +259,12 @@ export class SettingsForms extends Service {
 
   /** Register the calling plugin instance's page policy without changing its Config.
    * @param presentation Automatic-page policy for this instance; `auto` defaults to true.
-   * @param owner Plugin instance the policy belongs to; defaults to the calling fiber.
+   * @param owner Plugin context or fiber the policy belongs to; defaults to the calling fiber.
    * @returns Disposer; register it with the calling plugin's effects.
    * @throws If this instance already has a registered policy.
    */
-  configure(presentation: { auto?: boolean }, owner: Fiber = this.ctx.fiber): () => void {
-    const fiber = owner.ctx.fiber
+  configure(presentation: { auto?: boolean }, owner: Context | Fiber = this.ctx.fiber): () => void {
+    const fiber = (Context.is(owner) ? owner.fiber : owner).ctx.fiber
     if (this.presentations.has(fiber)) throw new Error('Settings presentation is already configured for this plugin instance')
     const policy = { ...presentation }
     this.presentations.set(fiber, policy)

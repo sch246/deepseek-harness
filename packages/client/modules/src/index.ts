@@ -37,7 +37,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { Service } from '@deepseek-ai/cordis'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Entry } from '@deepseek-ai/cordis-plugin-loader'
+import type { PluginEntryView } from '@deepseek-ai/cordis-plugin-loader'
 import type { IndexInjection } from '@deepseek-ai/dsh-host-webserver'
 import { PACKAGE_ASSET_SEGMENT, packageAssetMediaType } from './assets.ts'
 import { exactPackageSpecifier, parseDshClient, stripClientSuffix } from './client/manifest.ts'
@@ -675,11 +675,8 @@ export class ClientModuleRegistry extends Service {
     const commit = process.env.DSH_CLIENT_COMMIT_HASH
     this.release = commit === undefined ? { version } : { version, commit }
     // Subscribe before seeding so a fiber arriving mid-activation lands in the
-    // same dirty set (Set idempotence makes the overlap harmless). An entry-less
-    // fiber is a child plugin or a manual mount — never a loader row; O(1) drop.
-    ctx.on('internal/plugin', (fiber) => {
-      const entryName = fiber.entry?.options.name
-      if (entryName === undefined) return
+    // same dirty set (Set idempotence makes the overlap harmless).
+    ctx.loader.onPluginChange(({ name: entryName }) => {
       this.dirty.add(entryName)
       if (this.flushQueued) return
       this.flushQueued = true
@@ -692,7 +689,7 @@ export class ClientModuleRegistry extends Service {
     // Activation pass: the initial scan IS the incremental path over the
     // current entries, flushed synchronously (nothing async between subscribe,
     // seed, and flush).
-    for (const entry of ctx.loader.entries()) this.dirty.add(entry.options.name)
+    for (const entry of ctx.loader.pluginInventory.allEntries()) this.dirty.add(entry.name)
     this.composed = this.compose()
     const failures: Error[] = []
     this.flush(err => failures.push(err))
@@ -1040,10 +1037,10 @@ export class ClientModuleRegistry extends Service {
    * @param onError - receives package reconciliation failures.
    * @returns whether the table changed.
    */
-  private processOne(entryName: string, entries: readonly Entry[], onError: (err: Error) => void): boolean {
+  private processOne(entryName: string, entries: readonly PluginEntryView[], onError: (err: Error) => void): boolean {
     const nextSources = new Map<string, ClientPackageSource>()
     for (const entry of entries) {
-      if (entry.fiber === undefined || entry.disabled) continue
+      if (!entry.active) continue
       const source = this.resolveSource(entry)
       if (source !== undefined) nextSources.set(source.sourceKey, source)
     }
@@ -1069,9 +1066,9 @@ export class ClientModuleRegistry extends Service {
     return changed
   }
 
-  private resolveSource(entry: Entry): ClientPackageSource | undefined {
-    const loaderName = entry.options.name
-    const baseUrl = entry.parent.tree.ctx.baseUrl
+  private resolveSource(entry: PluginEntryView): ClientPackageSource | undefined {
+    const loaderName = entry.name
+    const baseUrl = entry.baseUrl
     if (baseUrl === undefined) {
       throw new Error(`client-modules: loader entry ${loaderName} has no resolution base URL`)
     }
@@ -1117,10 +1114,10 @@ export class ClientModuleRegistry extends Service {
 
   private flush(onError: (err: Error) => void): void {
     if (this.dirty.size === 0) return
-    const entriesByName = new Map<string, Entry[]>()
+    const entriesByName = new Map<string, PluginEntryView[]>()
     try {
-      for (const entry of this.ctx.loader.entries()) {
-        const name = entry.options.name
+      for (const entry of this.ctx.loader.pluginInventory.allEntries()) {
+        const name = entry.name
         const entries = entriesByName.get(name)
         if (entries) entries.push(entry)
         else entriesByName.set(name, [entry])

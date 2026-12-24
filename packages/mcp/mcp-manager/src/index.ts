@@ -246,9 +246,9 @@ export default class McpServerManager extends TypertRemoteService {
       if (taken !== undefined) throw new Error(`servers.${taken}: a plugin already registers this server name — rename the entry key`)
       return raw
     })
-    this.ctx.on('internal/plugin', (fiber) => {
-      if (fiber === owner && fiber.uid === null) this.stop()
-    }, { global: true })
+    this.ctx.onTeardownStart(() => {
+      this.stop()
+    })
     this.ctx.on('loader/volatile-update', () => { void this.entriesChanged('config reconcile') })
     // The service is visible to dependents only once this fiber is ACTIVE, so
     // the first reconcile waits for activation instead of racing it.

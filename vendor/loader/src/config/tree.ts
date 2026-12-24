@@ -40,6 +40,16 @@ function members(entry: Entry): Entry[] {
   return result
 }
 
+/** Construction options for {@link EntryTree}. */
+export interface EntryTreeOptions {
+  /**
+   * Attach this tree as `subtree` on the owning loader entry (default `true`).
+   * Pass `false` for in-memory subtrees hosted inside a plugin that should not
+   * mutate its own loader entry's `subtree`/`subgroup` metadata.
+   */
+  attachToOwnerEntry?: boolean
+}
+
 /** Mutable tree of loader entries. Persistence is supplied by subclasses. */
 export abstract class EntryTree {
   static readonly sep = ':'
@@ -49,11 +59,28 @@ export abstract class EntryTree {
   public root: EntryGroup
   public store: Dict<Entry> = Object.create(null)
 
-  constructor(ctx: Context) {
+  constructor(ctx: Context, options?: EntryTreeOptions) {
     this.ctx = ctx.extend({ baseUrl: ctx.baseUrl })
+    const attach = options?.attachToOwnerEntry !== false
+    const owner = attach ? undefined : this.ctx.fiber.entry
+    const prevSubtree = owner?.subtree
+    const prevSubgroup = owner?.subgroup
     this.root = new EntryGroup(this.ctx, this)
-    const entry = this.ctx.fiber.entry
-    if (entry) entry.subtree = this
+    if (attach) {
+      const entry = this.ctx.fiber.entry
+      if (entry) entry.subtree = this
+    } else if (owner !== undefined) {
+      if (prevSubtree === undefined) delete owner.subtree
+      else owner.subtree = prevSubtree
+      if (prevSubgroup === undefined) delete owner.subgroup
+      else owner.subgroup = prevSubgroup
+    }
+  }
+
+  /** Entry-id prefix inherited from the owning loader entry, or `''` at root. */
+  get idPrefix(): string {
+    const owner = this.ctx.fiber.entry
+    return owner === undefined ? '' : `${owner.id}${EntryTree.sep}`
   }
 
   get context(): Context {

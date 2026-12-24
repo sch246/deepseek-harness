@@ -189,8 +189,7 @@ export function definitionComposition(
  */
 export function mountedCompositionRows(tree: EntryTree): AgentPresetCompositionRow[] {
   const found: AgentPresetCompositionRow[] = []
-  const owner = tree.ctx.fiber.entry
-  const prefix = owner === undefined ? '' : `${owner.id}:`
+  const prefix = tree.idPrefix
   for (const entry of tree.entries()) {
     if (entry.options.group) continue
     found.push({

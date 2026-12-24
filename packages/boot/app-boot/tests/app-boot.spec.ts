@@ -484,17 +484,19 @@ describe('installFailLoud', () => {
     installFailLoud(NAME, proc)
     const error = new Error('assembled activation failure')
     const warn = vi.fn()
+    const entries = ['broken-a', 'broken-b'].map(name => ({
+      options: { id: name, name },
+      fiber: {
+        state: 3,
+        inject: {},
+        ctx: { get: () => undefined },
+        await: async () => { throw error },
+      },
+    }))
     const audit = auditStartupEntries({
       loader: {
-        entries: () => ['broken-a', 'broken-b'].map(name => ({
-          options: { id: name, name },
-          fiber: {
-            state: 3,
-            inject: {},
-            ctx: { get: () => undefined },
-            await: async () => { throw error },
-          },
-        })),
+        entries: () => entries,
+        pluginInventory: { listEntries: () => entries },
       },
     } as unknown as Context, NAME, warn)
     await Promise.resolve()
@@ -632,7 +634,10 @@ describe('auditStartupEntries', () => {
   }
 
   const ctxWith = (entries: FakeEntry[]): Context => ({
-    loader: { entries: () => entries.values() },
+    loader: {
+      entries: () => entries.values(),
+      pluginInventory: { listEntries: () => [...entries] },
+    },
   }) as unknown as Context
 
   const fiber = (

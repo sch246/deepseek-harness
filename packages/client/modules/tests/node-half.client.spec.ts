@@ -82,7 +82,11 @@ afterEach(async () => {
 it.each([false, true])('tracks the Web carrier lifetime when server-first is %s', async (serverFirst) => {
   const ctx = new Context()
   contexts.push({ ctx })
-  ctx.provide('loader', { entries: () => [] })
+  ctx.provide('loader', {
+    entries: () => [],
+    onPluginChange: () => () => true,
+    pluginInventory: { allEntries: () => [], activeEntries: () => [], listEntries: () => [] },
+  })
   const routes = new Set<WebRoute>()
   const mountServer = () => ctx.plugin((serverCtx) => {
     serverCtx.provide('webServer', {
@@ -118,7 +122,11 @@ it('publishes this package version and the build commit as the Host release in e
     vi.stubEnv('DSH_CLIENT_COMMIT_HASH', commit)
     const ctx = new Context()
     contexts.push({ ctx })
-    ctx.provide('loader', { entries: () => [] })
+    ctx.provide('loader', {
+    entries: () => [],
+    onPluginChange: () => () => true,
+    pluginInventory: { allEntries: () => [], activeEntries: () => [], listEntries: () => [] },
+  })
     await ctx.plugin(ClientModuleRegistry)
     vi.unstubAllEnvs()
     return ctx.get('clientModules')!.graph()
@@ -171,18 +179,52 @@ function constructWithRoute(
   const owned: typeof contexts[number] = { ctx }
   contexts.push(owned)
   ctx.baseUrl = options.contextBaseUrl ?? pathToFileURL(root!).href + '/'
+  const loaderEntries = function* () {
+    options.onEntries?.()
+    for (const packageName of packageNames) {
+      yield {
+        id: packageName,
+        options: { name: packageName },
+        fiber: {},
+        disabled: false,
+        parent: { tree: { ctx: { baseUrl: options.entryBaseUrl ?? ctx.baseUrl } } },
+      }
+    }
+  }
   ctx.provide('loader', {
     internal: options.internal,
-    *entries() {
-      options.onEntries?.()
-      for (const packageName of packageNames) {
-        yield {
-          options: { name: packageName },
-          fiber: {},
-          disabled: false,
-          parent: { tree: { ctx: { baseUrl: options.entryBaseUrl ?? ctx.baseUrl } } },
-        }
-      }
+    entries: loaderEntries,
+    onPluginChange(listener: (event: { entryId: string; name: string; active: boolean }) => void) {
+      return ctx.on('internal/plugin', (fiber) => {
+        const entry = fiber.entry
+        if (entry === undefined) return
+        listener({ entryId: entry.id ?? entry.options.name, name: entry.options.name, active: fiber.uid !== null })
+      })
+    },
+    pluginInventory: {
+      allEntries() {
+        return [...loaderEntries()].map(entry => ({
+          id: entry.id,
+          name: entry.options.name,
+          baseUrl: entry.parent.tree.ctx.baseUrl,
+          disabled: entry.disabled,
+          active: entry.fiber !== undefined && !entry.disabled,
+        }))
+      },
+      activeEntries(name?: string) {
+        return [...loaderEntries()]
+          .filter(entry => (name === undefined || entry.options.name === name) && entry.fiber !== undefined && !entry.disabled)
+          .map(entry => ({
+            id: entry.id,
+            name: entry.options.name,
+            baseUrl: entry.parent.tree.ctx.baseUrl,
+            disabled: false,
+            active: true,
+          }))
+      },
+      listEntries() {
+        return [...loaderEntries()]
+      },
     },
   })
   const route = Promise.withResolvers<WebResourceRoute>()

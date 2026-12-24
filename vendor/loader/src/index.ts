@@ -54,6 +54,40 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
+/** Read-only summary of one loader plugin entry. */
+export interface PluginEntryView {
+  /** Full entry id (including nested tree prefix). */
+  readonly id: string
+  /** Configured module specifier name (`entry.options.name`). */
+  readonly name: string
+  /** Resolution base URL of the entry's owning tree. */
+  readonly baseUrl: string | undefined
+  /** Effective disabled state of this entry. */
+  readonly disabled: boolean
+  /** True when the entry has a live fiber and is not disabled. */
+  readonly active: boolean
+}
+
+/** Event payload emitted by {@link Loader.onPluginChange}. */
+export interface PluginChangeEvent {
+  /** Full loader entry id. */
+  readonly entryId: string
+  /** Configured module specifier name (`entry.options.name`). */
+  readonly name: string
+  /** Whether the entry's fiber is currently live (false during disposal). */
+  readonly active: boolean
+}
+
+/** Read-only inventory facade over loader entries. */
+export interface PluginInventory {
+  /** Return read-only views of active entries (`!disabled` and mounted), optionally filtered by specifier name. */
+  activeEntries(name?: string): PluginEntryView[]
+  /** Return read-only views of all configured entries across trees. */
+  allEntries(): PluginEntryView[]
+  /** Return raw Entry objects across trees for host bootstrap/reload management. */
+  listEntries(): Entry[]
+}
+
 /** Loader config and dependency intercept namespace. */
 export namespace Loader {
   /** Root loader configuration. */
@@ -86,12 +120,43 @@ export class Loader extends EntryTree {
 
   public builtins: Dict<any> = Object.create(null)
 
+  /** Public read-only plugin entry inventory facade. */
+  public readonly pluginInventory: PluginInventory
+
   constructor(ctx: Context, public config: Loader.Config = {}) {
     super(ctx)
     if (config.baseUrl) {
       this.ctx.baseUrl = config.baseUrl
     }
     const self = this
+
+    const toView = (entry: Entry): PluginEntryView => ({
+      get id() { return entry.id },
+      get name() { return entry.options.name },
+      get baseUrl() { return entry.parent.tree.ctx.baseUrl },
+      get disabled() { return entry.disabled },
+      get active() { return entry.fiber !== undefined && !entry.disabled },
+    })
+
+    this.pluginInventory = {
+      activeEntries: (name?: string) => {
+        const result: PluginEntryView[] = []
+        for (const entry of self.entries()) {
+          if (name !== undefined && entry.options.name !== name) continue
+          if (entry.fiber === undefined || entry.disabled) continue
+          result.push({
+            id: entry.id,
+            name: entry.options.name,
+            baseUrl: entry.parent.tree.ctx.baseUrl,
+            disabled: false,
+            active: true,
+          })
+        }
+        return result
+      },
+      allEntries: () => [...self.entries()].map(toView),
+      listEntries: () => [...self.entries()],
+    }
 
     defineProperty(this, Service.tracker, {
       associate: 'loader',
@@ -189,6 +254,24 @@ export class Loader extends EntryTree {
   showLog(entry: Entry, type: string) {
     if (entry.options.group || !entry.parent.tree.enableLogs) return
     this.ctx.root.logger?.('loader').info('%s plugin %C', type, entry.options.name)
+  }
+
+  /**
+   * Subscribe to lifecycle transitions of loader-managed plugin entries.
+   * Non-entry child fibers are filtered out automatically.
+   * @param listener - Invoked when a loader entry mounts or disposes.
+   * @returns Disposer unregistering the listener.
+   */
+  onPluginChange(listener: (event: PluginChangeEvent) => void): () => boolean {
+    return this.ctx.on('internal/plugin', (fiber) => {
+      const entry = fiber.entry
+      if (entry === undefined) return
+      listener({
+        entryId: entry.id,
+        name: entry.options.name,
+        active: fiber.uid !== null,
+      })
+    })
   }
 
   /** Return the loader entry id that owns `fiber`, if any. */

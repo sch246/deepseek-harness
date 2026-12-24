@@ -310,6 +310,8 @@ export class AgentLoop extends Service implements AgentFactory {
   private readonly ownership: FactoryOwnership
   /** Plain holder prevents Cordis from re-tracing the factory's dependency context through a caller shadow. */
   private readonly runtime: { ctx: Context }
+  private readonly trackedAgents = new Map<SessionId, { agent: ReactLoopAgent; dispose: () => Promise<void> }>()
+  private readonly drainReleaseTimers = new Map<SessionId, ReturnType<typeof setTimeout>>()
   private modelProjectionHandle!: ProjectionHandle<ModelSelectionProjectionState>
   private inboxProjectionHandle!: ProjectionHandle<InboxState>
 
@@ -329,7 +331,25 @@ export class AgentLoop extends Service implements AgentFactory {
     const ctx = this.runtime.ctx
     const ownership = this.ownership
     // Agent projections remain readable until teardown finishes.
-    ctx.effect(() => () => ownership.dispose(), 'agentLoop.transactions()')
+    ctx.effect(() => () => {
+      for (const timer of this.drainReleaseTimers.values()) clearTimeout(timer)
+      this.drainReleaseTimers.clear()
+      return ownership.dispose()
+    }, 'agentLoop.transactions()')
+    ctx.effect(() => {
+      const disposeDraining = ctx.kernel?.onDraining?.(() => {
+        this.releaseIdleAgentsForDrain()
+      })
+      const disposeStatus = ctx.on('agent/status', ({ agent, status }) => {
+        if (status === 'idle' && ctx.kernel?.isDraining === true) {
+          this.scheduleDrainIdleRelease(agent.id, 0)
+        }
+      })
+      return () => {
+        disposeDraining?.()
+        disposeStatus()
+      }
+    }, 'agentLoop.drainingIdleRelease()')
     this.modelProjectionHandle = await ctx.sessionProjections.register(modelSelectionProjectionDefinition)
     this.inboxProjectionHandle = await ctx.sessionProjections.register(inboxProjectionDefinition)
     ctx.effect(() => ctx.agents.setFactory(this), 'agentLoop.setFactory()')
@@ -540,6 +560,8 @@ export class AgentLoop extends Service implements AgentFactory {
         detachAgent?.()
         detachSession?.()
       } finally {
+        this.clearDrainReleaseTimer(id)
+        this.trackedAgents.delete(id)
         untrack()
       }
       throwCollectedFailures(failures, `agent "${id}" disposal failed`)
@@ -556,7 +578,7 @@ export class AgentLoop extends Service implements AgentFactory {
     const untrack = this.ownership.track(dispose)
     try {
       assertAgentOptions(agentOptions)
-      ownerCtx.fiber.assertActive()
+      ownerCtx.assertActive()
       // Factory dispatch and resume's load barrier already require a live owner.
       /* v8 ignore next -- unreachable backstop for factory ownership */
       if (!this.ownership.isActive()) throw new Error('agent loop is not active')
@@ -638,6 +660,13 @@ export class AgentLoop extends Service implements AgentFactory {
           await loopCtx.agents.announce(agent, source, abort.signal)
           assertLive()
           ready = true
+          this.trackedAgents.set(id, { agent, dispose })
+          if (loopCtx.kernel?.isDraining === true) {
+            // A late on-demand resume on a draining generation (e.g. a pinned
+            // tab performing a quick rename) keeps its agent briefly for the
+            // immediate operation, then releases session.lock once idle.
+            this.scheduleDrainIdleRelease(id, 150)
+          }
           callerSignal?.removeEventListener('abort', onCallerAbort)
           return { agent, dispose }
         } catch (error: unknown) {
@@ -655,6 +684,58 @@ export class AgentLoop extends Service implements AgentFactory {
       })
       throw error
     }
+  }
+
+  /** Clear any scheduled idle-release timer for a single session. */
+  private clearDrainReleaseTimer(id: SessionId): void {
+    const existing = this.drainReleaseTimers.get(id)
+    if (existing === undefined) return
+    clearTimeout(existing)
+    this.drainReleaseTimers.delete(id)
+  }
+
+  /**
+   * Release all idle live agents immediately when the host generation enters
+   * `draining` mode so their `session.lock` descriptors close promptly without
+   * interrupting any agent currently running a turn.
+   */
+  private releaseIdleAgentsForDrain(): void {
+    for (const [id, entry] of [...this.trackedAgents.entries()]) {
+      if (entry.agent.status === 'idle' && !entry.agent.inbox.hasPending) {
+        this.disposeIdleDrainingAgent(id, entry)
+      }
+    }
+  }
+
+  /** Schedule an idle check for a session while this host generation is draining. */
+  private scheduleDrainIdleRelease(id: SessionId, delayMs: number): void {
+    if (!this.trackedAgents.has(id)) return
+    this.clearDrainReleaseTimer(id)
+    const run = (): void => {
+      this.drainReleaseTimers.delete(id)
+      if (this.runtime.ctx.kernel?.isDraining !== true) return
+      const entry = this.trackedAgents.get(id)
+      if (entry === undefined) return
+      if (entry.agent.status !== 'idle' || entry.agent.inbox.hasPending) return
+      this.disposeIdleDrainingAgent(id, entry)
+    }
+    if (delayMs <= 0) {
+      queueMicrotask(run)
+      return
+    }
+    const timer = setTimeout(run, delayMs)
+    timer.unref?.()
+    this.drainReleaseTimers.set(id, timer)
+  }
+
+  private disposeIdleDrainingAgent(
+    id: SessionId,
+    entry: { agent: ReactLoopAgent; dispose: () => Promise<void> },
+  ): void {
+    this.clearDrainReleaseTimer(id)
+    void entry.dispose().catch((error: unknown) => {
+      this.runtime.ctx.logger.warn(`agent "${id}": idle draining release failed: ${errorChain(error)}`)
+    })
   }
 
   /**
@@ -813,7 +894,7 @@ export class AgentLoop extends Service implements AgentFactory {
         } finally {
           await unfollowOwner()
         }
-        ownerCtx.fiber.assertActive()
+        ownerCtx.assertActive()
         if (!this.ownership.isActive()) throw new Error('agent loop is not active')
         const owned = stored
         handle = undefined // initializeAgent owns the write handle through rollback and teardown.

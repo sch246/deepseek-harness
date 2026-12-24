@@ -1,6 +1,6 @@
 /** Shared Host/Client projection from live Cordis objects to a bounded semantic tree. */
 
-import { Context, type Fiber } from '@deepseek-ai/cordis'
+import type { Context, Fiber, RuntimeContextNode } from '@deepseek-ai/cordis'
 import { jsonByteLength, type InspectorJsonValue } from '../json.ts'
 import {
   CORDIS_TREE_SCHEMA_VERSION,
@@ -11,18 +11,10 @@ import {
 import type { InspectorObjectHandle } from './ids.ts'
 import { RealmObjectRegistry } from './object-registry.ts'
 
-const SHADOW = Symbol.for('cordis.shadow')
-
 /** Bounds applied before one snapshot enters a source frame. */
 export interface CordisTreeLimits {
   readonly maxNodes: number
   readonly maxBytes: number
-}
-
-interface ContextInfo {
-  readonly value: Context
-  readonly children: ContextInfo[]
-  readonly fiber: Fiber | undefined
 }
 
 interface MutableContextNode extends Omit<CordisContextTreeNode, 'children'> {
@@ -48,13 +40,13 @@ export class CordisTreeCollector {
    * @returns A detached JSON snapshot whose retained objects replace the prior generation atomically.
    */
   snapshot(): CordisTreeSnapshot {
-    const collected = collectContexts(this.root)
+    const collected = this.root.kernel.inspectRuntimeTree()
     const tree = collected.root
     const objects = this.objects.begin()
     let nodeCount = 0
     let truncated = collected.truncated
 
-    const contextNode = (info: ContextInfo): MutableContextNode | undefined => {
+    const contextNode = (info: RuntimeContextNode): MutableContextNode | undefined => {
       if (nodeCount >= this.limits.maxNodes) {
         truncated = true
         return undefined
@@ -62,11 +54,11 @@ export class CordisTreeCollector {
       nodeCount++
       const node: MutableContextNode = {
         kind: 'context',
-        objectHandle: objects.retain(info.value).handle,
+        objectHandle: objects.retain(info.context).handle,
         children: [],
       }
       for (const child of info.children) {
-        if (child.fiber !== undefined && unwrapContext(child.fiber.ctx) === child.value) {
+        if (child.fiber !== undefined && child.ownsFiber) {
           const projected = fiberNode(child.fiber, child)
           if (projected !== undefined) node.children.push(projected)
         } else {
@@ -76,7 +68,7 @@ export class CordisTreeCollector {
       }
       return node
     }
-    const fiberNode = (fiber: Fiber, owned: ContextInfo): MutableFiberNode | undefined => {
+    const fiberNode = (fiber: Fiber, owned: RuntimeContextNode): MutableFiberNode | undefined => {
       if (fiber.uid === null) return undefined
       if (nodeCount + 2 > this.limits.maxNodes) {
         truncated = true
@@ -118,67 +110,6 @@ export class CordisTreeCollector {
   close(): void {
     this.objects.close()
   }
-}
-
-function collectContexts(root: Context): { readonly root: ContextInfo; readonly truncated: boolean } {
-  const contexts = new Map<Context, ContextInfo>()
-  let truncated = false
-  const ensure = (candidate: unknown, depth = 0): ContextInfo | undefined => {
-    if (depth > 100) {
-      truncated = true
-      return undefined
-    }
-    const value = unwrapContext(candidate)
-    if (!Context.is(value)) return undefined
-    const existing = contexts.get(value)
-    if (existing !== undefined) return existing
-    if (value === root) {
-      const info = describeContext(value)
-      contexts.set(value, info)
-      return info
-    }
-    const prototype = unwrapContext(Object.getPrototypeOf(value) as unknown)
-    const parent = ensure(prototype, depth + 1)
-    if (parent === undefined) return undefined
-    const info = describeContext(value)
-    contexts.set(value, info)
-    parent.children.push(info)
-    return info
-  }
-
-  const rootInfo = ensure(root) as ContextInfo
-  for (const runtime of root.registry.values()) {
-    for (const fiber of runtime.fibers) {
-      if (fiber.uid === null) continue
-      ensure(fiber.parent)
-      ensure(fiber.ctx)
-    }
-  }
-  for (const key of Reflect.ownKeys(root.events._hooks)) {
-    for (const hook of root.events._hooks[key] ?? []) ensure(hook.ctx)
-  }
-  const order = (info: ContextInfo): number => info.fiber?.uid ?? Number.MAX_SAFE_INTEGER
-  for (const info of contexts.values()) {
-    info.children.sort((left, right) => order(left) - order(right))
-  }
-  return { root: rootInfo, truncated }
-}
-
-function describeContext(value: Context): ContextInfo {
-  const fiber = ownValue(value, 'fiber') as Fiber | undefined
-  return { value, children: [], fiber }
-}
-
-function ownValue(value: object, key: PropertyKey): unknown {
-  return Reflect.getOwnPropertyDescriptor(value, key)?.value
-}
-
-function unwrapContext(value: unknown): unknown {
-  let current = value
-  while (typeof current === 'object' && current !== null && Object.hasOwn(current, SHADOW)) {
-    current = Object.getPrototypeOf(current)
-  }
-  return current
 }
 
 function pruneLast(context: MutableContextNode): InspectorObjectHandle[] {

@@ -51,7 +51,7 @@ export default class ProductAnalytics extends TypertRemoteService {
       await this.environment
     })
     ctx.on('loader/volatile-update', () => { for (const listener of this.listeners) listener() })
-    ctx.inject(['settings'], (child) => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
+    ctx.inject(['settings'], (child) => { child.effect(() => child.settings.configure({ auto: false }, ctx)) })
     ctx.on('session/event', (session, event) => {
       if (event.type !== 'compaction/start') return
       void this.report({ eventName: 'context_compression', timestamp: Date.now(),

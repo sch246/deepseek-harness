@@ -157,7 +157,7 @@ export class WorkingDirectoryService extends Service {
       const target = await this.ctx.fs.resolve(current, { signal: control })
       const info = await this.ctx.fs.stat(target, control)
       control.throwIfAborted()
-      agent.ctx.fiber.assertActive()
+      agent.ctx.assertActive()
       if (info?.type === 'directory') {
         if (this.workingDirectoryProjectionHandle.stateOf(agent.session) === null) {
           agent.session.append('working-directory/change', { cwd: current })
@@ -216,7 +216,7 @@ export class WorkingDirectoryService extends Service {
 
   private commit(agent: Agent, directory: string, recovered: boolean, signal: AbortSignal): void {
     signal.throwIfAborted()
-    agent.ctx.fiber.assertActive()
+    agent.ctx.assertActive()
     const previous = this.get(agent.session)
     if (previous === directory) return
     agent.session.append('working-directory/change', { cwd: directory })
@@ -243,7 +243,7 @@ export class WorkingDirectoryService extends Service {
       : AbortSignal.any([this.lifecycle.signal, signal])
     const operation = (this.pending.get(session) ?? Promise.resolve()).then(() => {
       control.throwIfAborted()
-      agent.ctx.fiber.assertActive()
+      agent.ctx.assertActive()
       return action(control)
     })
     const settled = operation.finally(() => this.operations.delete(settled))

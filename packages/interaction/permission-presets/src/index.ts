@@ -203,7 +203,7 @@ export class PermissionPresetService extends TypertRemoteService {
   constructor(ctx: Context, config: Config) {
     super(ctx, 'permissionPresets')
 
-    ctx.inject(['settings'], (child) => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
+    ctx.inject(['settings'], (child) => { child.effect(() => child.settings.configure({ auto: false }, ctx)) })
     // The schema defaulted the table — the cast records that runtime fact.
     this.presets = config.presets
     if (CUSTOM_PRESET in this.presets) {

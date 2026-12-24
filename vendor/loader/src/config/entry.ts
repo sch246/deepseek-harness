@@ -72,6 +72,11 @@ export class Entry {
     return id
   }
 
+  /** Local option id of the enclosing parent loader entry, if any. */
+  get parentEntryId(): string | undefined {
+    return this.parent.ctx.fiber.entry?.options.id
+  }
+
   /** True when this entry or any owning parent entry is disabled. */
   get disabled() {
     // group is always enabled

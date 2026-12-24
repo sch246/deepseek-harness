@@ -8,16 +8,7 @@ import { scopeOf, type ScopeKey } from '@deepseek-ai/dsh-scope'
 /** In-memory Loader tree; only the profile configuration editor persists definitions. */
 class PresetTree extends EntryTree {
   constructor(ctx: Context) {
-    const owner = ctx.fiber.entry
-    const subtree = owner?.subtree
-    const subgroup = owner?.subgroup
-    super(ctx)
-    if (owner !== undefined) {
-      if (subtree === undefined) delete owner.subtree
-      else owner.subtree = subtree
-      if (subgroup === undefined) delete owner.subgroup
-      else owner.subgroup = subgroup
-    }
+    super(ctx, { attachToOwnerEntry: false })
   }
 
   override commit(_change: EntryChange): void {}
@@ -36,59 +27,21 @@ export interface PresetMount {
 }
 
 /**
- * Whether `fiber` is `root` itself or is mounted anywhere inside its subtree.
- *
- * Membership is object identity. `uid` looks like a cheaper key but is a
- * per-registry counter, so fibers in two different roots collide on it and a
- * subtree in one runtime would be blamed for a service published in another.
- * @param fiber - the fiber to locate.
- * @param root - the subtree root to test membership against.
- * @returns true when `fiber` belongs to `root`'s subtree.
- */
-function withinFiber(fiber: Fiber, root: Fiber): boolean {
-  let current = fiber
-  while (true) {
-    if (current === root) return true
-    const parent = current.parent.fiber
-    if (parent === current) return false
-    current = parent
-  }
-}
-
-/**
  * Service names the mounted subtree published into the root realm.
  *
  * A provider without an `isolate` realm stores its implementation under the
- * root's symbol for that name, which is exactly the comparison below; a
- * provider inside an `isolate` realm stores under a realm-private symbol and
- * is correctly absent here.
+ * root's symbol for that name; a provider inside an `isolate` realm is
+ * excluded.
  * @param ctx - any context of the runtime whose service store is inspected.
  * @param mount - the mounted subtree's fiber.
  * @returns the leaked service names in lexical order.
  */
 export function leakedServices(ctx: Context, mount: Fiber): string[] {
-  const store = ctx.reflect.store
-  const rootIsolate = ctx.root[Context.isolate]
-  const leaked: string[] = []
-  for (const key of Object.getOwnPropertySymbols(store)) {
-    const impl = store[key]
-    /* v8 ignore next -- cordis deletes a store slot on disposal rather than
-       clearing it, so an own symbol always resolves; the guard exists only
-       because the store's index signature is optional. */
-    if (impl === undefined) continue
-    if (!withinFiber(impl.ctx.fiber, mount)) continue
-    if (rootIsolate[impl.name] === key) leaked.push(impl.name)
-  }
-  return leaked.sort((left, right) => left.localeCompare(right))
+  return ctx.kernel.scopedServices.listProvided(mount, { rootOnly: true })
 }
 
 /**
  * Read a service implementation owned by one retained preset, including isolated realms.
- *
- * Ownership is the same relation {@link leakedServices} reads, inverted: there
- * it names implementations a subtree published into the ROOT realm, here it
- * names the one this subtree published anywhere. Fiber membership is object
- * identity for the reason stated on {@link withinFiber}.
  *
  * @param ctx - any context of the runtime whose service store is inspected.
  * @param mount - the retained revision whose subtree owns the service.
@@ -100,15 +53,7 @@ export function serviceForMount<K extends string & keyof Context>(
   mount: PresetMount,
   name: K,
 ): Context[K] | undefined {
-  const store = ctx.reflect.store
-  for (const key of Object.getOwnPropertySymbols(store)) {
-    const impl = store[key]
-    /* v8 ignore next -- cordis deletes a store slot on disposal rather than clearing it */
-    if (impl === undefined) continue
-    if (impl.name !== name) continue
-    if (withinFiber(impl.ctx.fiber, mount.fiber)) return impl.value as Context[K]
-  }
-  return undefined
+  return ctx.kernel.scopedServices.getForScope(mount.fiber, name)
 }
 
 /** Rows that did not reach a usable state, each rendered as one diagnostic line. */

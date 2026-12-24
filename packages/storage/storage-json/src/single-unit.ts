@@ -151,6 +151,13 @@ class SingleJsonUnit implements KvUnit {
   }
 
   private async publish(): Promise<void> {
+    // Dual-generation draining barrier: once a retiring generation has yielded
+    // leadership to its successor, suppress global JSON file writes (such as
+    // workspace.json / schedule.json) so it cannot clobber the active generation's
+    // state on disk. Session JSONL persistence uses its own backend and stays live.
+    if ((globalThis as Record<PropertyKey, unknown>)[Symbol.for('dsh.kernel.draining')] === true) {
+      return
+    }
     const write = writeAtomic(this.path, serialize(this.descriptor.name, this.state))
     this.inFlight.add(write)
     // Swallow only on the tracking branch: the caller still awaits `write`

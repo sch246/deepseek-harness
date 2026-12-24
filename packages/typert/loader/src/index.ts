@@ -423,10 +423,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
 
   const qualifies = (entryName: string): boolean => {
     if (configured.has(entryName)) return true
-    for (const entry of ctx.loader.entries()) {
-      if (entry.options.name === entryName && entry.fiber !== undefined && !entry.disabled) return true
-    }
-    return false
+    return ctx.loader.pluginInventory.activeEntries(entryName).length > 0
   }
 
   /** Reconcile one entry name against the live loader entries; a mount returns its async task. */
@@ -471,11 +468,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   }
 
   // Subscribe before seeding so an entry arriving mid-activation lands in the
-  // same dirty set (Set idempotence makes the overlap harmless). An entry-less
-  // fiber is a child plugin or a manual mount — never a loader row; O(1) drop.
-  ctx.on('internal/plugin', (fiber) => {
-    const entryName = fiber.entry?.options.name
-    if (entryName === undefined) return
+  // same dirty set (Set idempotence makes the overlap harmless).
+  ctx.loader.onPluginChange(({ name: entryName }) => {
     dirty.add(entryName)
     if (flushQueued) return
     flushQueued = true
@@ -490,7 +484,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // entries; a malformed typert contributor among the already-loaded entries
   // aggregates into one loud throw (FAILED loader fiber; the boot sweep reports it).
   for (const packageName of configured) dirty.add(packageName)
-  for (const entry of ctx.loader.entries()) dirty.add(entry.options.name)
+  for (const entry of ctx.loader.pluginInventory.allEntries()) dirty.add(entry.name)
   const failures: Error[] = []
   await Promise.all(flush((err) => { failures.push(err) }))
   if (failures.length > 0) {

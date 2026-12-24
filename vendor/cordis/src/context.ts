@@ -1,5 +1,6 @@
 import type { Dict } from '@deepseek-ai/cosmokit'
 import { EventsService } from './events.ts'
+import { KernelFacade } from './kernel.ts'
 import { LoggerService } from './logger.ts'
 import { ReflectService } from './reflect.ts'
 import { RegistryService, type InjectKey } from './registry.ts'
@@ -30,6 +31,8 @@ export interface Context {
   reflect: ReflectService
   /** The plugin registry. Its methods are mixed onto `ctx` (`ctx.plugin`, `ctx.inject`). */
   registry: RegistryService
+  /** Public read-only diagnostic, topology observation, and scoped-service facade. */
+  kernel: KernelFacade
 }
 
 /**
@@ -79,8 +82,41 @@ export class Context {
     this.registry = new RegistryService(self)
     this.events = new EventsService(self)
     this.logger = new LoggerService(self)
+    this.kernel = new KernelFacade(self)
     this.fiber._disposables.clear()
     return self
+  }
+
+  /**
+   * Throw if this context's owning fiber has already been disposed.
+   * @throws {CordisError} `INACTIVE_EFFECT` when the context is no longer active.
+   */
+  assertActive(): void {
+    this.fiber.assertActive()
+  }
+
+  /**
+   * Subscribe to service availability or implementation changes visible to this context.
+   * @param listener - Invoked with the changed service name.
+   * @returns Disposer unregistering the listener.
+   */
+  onServiceChange(listener: (name: string) => void): () => boolean {
+    return this.on('internal/service', (name) => {
+      listener(name)
+    })
+  }
+
+  /**
+   * Subscribe to the start of teardown for this context's owning plugin instance,
+   * before async child disposers finish.
+   * @param listener - Invoked synchronously when teardown begins.
+   * @returns Disposer unregistering the listener.
+   */
+  onTeardownStart(listener: () => void): () => boolean {
+    const owner = this.fiber
+    return this.on('internal/plugin', (fiber) => {
+      if (fiber === owner && fiber.uid === null) listener()
+    }, { global: true })
   }
 
   [Symbol.for('nodejs.util.inspect.custom')]() {

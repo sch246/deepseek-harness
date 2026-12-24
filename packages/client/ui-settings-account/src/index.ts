@@ -43,7 +43,7 @@ export const Config = z.object({
  */
 export function apply(ctx: Context, config: Config): void {
   ctx.inject(['settings'], (scope) => {
-    scope.effect(() => scope.settings.configure({ auto: false }, ctx.fiber))
+    scope.effect(() => scope.settings.configure({ auto: false }, ctx))
   })
   ctx.on('webserver/index-inject', (table) => {
     table.push({ kind: 'global', name: CONTACT_CONFIG_GLOBAL, value: {

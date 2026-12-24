@@ -56,6 +56,7 @@ export const symbols = {
   metadata: Symbol.for('cordis.metadata'),
   initHooks: Symbol.for('cordis.initHooks'),
   checkProto: Symbol.for('cordis.checkProto'),
+  slot: Symbol.for('cordis.slot'),
 
   // context symbols
   effect: Symbol.for('cordis.effect') as typeof Context.effect,

@@ -50,7 +50,7 @@ export const Config = z.object({
  * @param config Validated live theme preferences.
  */
 export function apply(ctx: Context, config: Config): void {
-  ctx.inject(['settings'], (child) => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
+  ctx.inject(['settings'], (child) => { child.effect(() => child.settings.configure({ auto: false }, ctx)) })
   ctx.on('webserver/index-inject', (table) => {
     table.push(...bootThemeInjections(config.preference.get(), {
       text: config.fontSize.get(),

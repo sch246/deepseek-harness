@@ -125,7 +125,7 @@ export class WorktreeService extends Service {
       await Promise.allSettled(this.pending)
     })
     // The Forge panel draws the retain switch on this row's Plugins page.
-    ctx.inject(['settings'], (child) => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
+    ctx.inject(['settings'], (child) => { child.effect(() => child.settings.configure({ auto: false }, ctx)) })
   }
 
   protected async [Service.init](): Promise<void> {

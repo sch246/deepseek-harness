@@ -252,6 +252,9 @@ export class PerRecordJsonUnit implements KvUnit {
    * @param keys - Validated, de-duplicated record keys.
    */
   private async removeDocuments(dir: string, keys: readonly string[]): Promise<void> {
+    if ((globalThis as Record<PropertyKey, unknown>)[Symbol.for('dsh.kernel.draining')] === true) {
+      return
+    }
     const staged: Array<{ from: string; to: string }> = []
     try {
       for (const key of keys) {
@@ -350,6 +353,9 @@ export class PerRecordJsonUnit implements KvUnit {
 
   /** Durably replace one document, creating its parent directory. */
   private async writeDocument(path: string, value: unknown): Promise<void> {
+    if ((globalThis as Record<PropertyKey, unknown>)[Symbol.for('dsh.kernel.draining')] === true) {
+      return
+    }
     const text = serializeRecord(this.descriptor.version, value)
     await mkdir(dirname(path), { recursive: true, mode: 0o700 })
     await writeAtomic(path, text)

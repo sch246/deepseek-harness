@@ -2,7 +2,17 @@
 import assert from 'node:assert/strict'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { watchConfig as watchExactConfig } from './watch-config.ts'
-import { Context, FiberState, Inject, Service, type Fiber, type Plugin } from '@deepseek-ai/cordis'
+import {
+  Context,
+  FiberState,
+  Inject,
+  Service,
+  type ApplyTransitionOptions,
+  type ApplyTransitionResult,
+  type Fiber,
+  type Plugin,
+  type TransitionPlan,
+} from '@deepseek-ai/cordis'
 import type { Entry, ModuleLoader, ModuleJob, ResolveResult } from '@deepseek-ai/cordis-plugin-loader'
 import type { Include } from '@deepseek-ai/cordis-plugin-include'
 import { FSWatcher, watch, type ChokidarOptions } from 'chokidar'
@@ -62,6 +72,13 @@ export interface HmrConfig extends ChokidarOptions {
   debounce: number
   /** Glob patterns excluded from module watching. */
   ignored: string[]
+  /**
+   * When `true`, file changes are perceived and recorded into `ctx.kernel.pendingChanges`
+   * with a computed `TransitionPlan` instead of automatically reloading or exiting.
+   */
+  confirmBeforeApply?: boolean
+  /** Optional path where a Bot-style `exit 233` continuation checkpoint JSON is written. */
+  checkpointPath?: string
 }
 
 /**
@@ -222,6 +239,8 @@ class Hmr extends Service {
       'data',
     ]),
     debounce: z.natural().role('ms').default(100),
+    confirmBeforeApply: z.boolean().default(false),
+    checkpointPath: z.string(),
   })
 
   /** Absolute base directory used to resolve module watch roots. */
@@ -251,6 +270,10 @@ class Hmr extends Service {
 
   /** Stashed file changes waiting to be processed */
   private stashed = new Set<string>()
+  /** Perceived changes held until explicit confirmation when `confirmBeforeApply` is enabled. */
+  private readonly pendingExternalsByTarget = new Map<string, Set<string>>()
+  private readonly pendingIncludesByTarget = new Map<string, Set<Include>>()
+  private readonly pendingStashedByTarget = new Map<string, Set<string>>()
   private operations: Promise<unknown> = Promise.resolve()
   private readonly executing = new AsyncLocalStorage<boolean>()
   private applicationReady: Promise<boolean> = Promise.resolve(true)
@@ -356,12 +379,22 @@ class Hmr extends Service {
     const mainJob = this.mainJob()
     let host: Promise<Set<string>> | undefined
     this.hostModules = () => host ??= mainJob === undefined ? Promise.resolve(new Set()) : loadDependencies(mainJob, new Set(), true)
-    yield async () => {
+    const disposeDraining = this.ctx.kernel?.onDraining?.(() => {
       this.closing = true
+      void this.watcher?.close()
+    })
+    yield async () => {
+      disposeDraining?.()
+      this.closing = true
+      this.ctx.kernel.setTransitionExecutor(undefined)
       await this.watcher?.close()
       // A configuration reload may remove its own HMR entry.
       if (!this.executing.getStore()) await this.operations
       this.manifests.dispose()
+    }
+
+    if (this.config.confirmBeforeApply) {
+      this.ctx.kernel.setTransitionExecutor((plan) => this.executePendingBatch(plan))
     }
 
     const profile = this.ownerContext.get('profileContext')
@@ -440,6 +473,7 @@ class Hmr extends Service {
         const batch = [...changed]
         changed.clear()
         const includes = new Set<Include>()
+        const fullReloadUrls: string[] = []
         let fullReload = false
         for (const path of batch) {
           const filename = canonicalPath(resolve(watchBaseDir, path))
@@ -452,6 +486,7 @@ class Hmr extends Service {
           const url = pathToFileURL(filename).href
           if (this.externals.has(url)) {
             fullReload = true
+            fullReloadUrls.push(url)
             continue
           }
           if (this.esmHas(url) || this.esmHas(url, 'json')) {
@@ -465,6 +500,10 @@ class Hmr extends Service {
           else this.ctx.emit('hmr/change', url)
         }
         if (!fullReload && includes.size === 0 && this.stashed.size === 0) return
+        if (this.config.confirmBeforeApply) {
+          this.recordDeferredChanges(fullReload, fullReloadUrls, includes)
+          return
+        }
         if (fullReload) {
           loader.exit()
           return
@@ -695,28 +734,30 @@ class Hmr extends Service {
 
     const removed = new Set<Plugin>()
     try {
-      for (const { previous: plugin, replacement, filename, runtime, fibers, replacements, activated } of attempts) {
-        if (!runtime) continue
-        const path = relative(this.baseDir, fileURLToPath(filename))
+      await this.ctx.kernel.slots.runAtomicCutover(async () => {
+        for (const { previous: plugin, replacement, filename, runtime, fibers, replacements, activated } of attempts) {
+          if (!runtime) continue
+          const path = relative(this.baseDir, fileURLToPath(filename))
 
-        removed.add(plugin)
-        try {
-          this.ctx.registry.delete(plugin)
-          await Promise.all(fibers.map(({ fiber }) => fiber.await()))
-        } catch (err) {
-          this.ctx.logger.warn('failed to dispose plugin at %C', path)
-          this.ctx.logger.warn(err)
-        }
+          removed.add(plugin)
+          try {
+            this.ctx.registry.delete(plugin)
+            await Promise.all(fibers.map(({ fiber }) => fiber.await()))
+          } catch (err) {
+            this.ctx.logger.warn('failed to dispose plugin at %C', path)
+            this.ctx.logger.warn(err)
+          }
 
-        try {
-          await reload(replacement, fibers, replacements, activated)
-          this.ctx.logger.info('reload plugin at %C', path)
-        } catch (err) {
-          this.ctx.logger.warn('failed to reload plugin at %C', path)
-          this.ctx.logger.warn(err)
-          throw err
+          try {
+            await reload(replacement, fibers, replacements, activated)
+            this.ctx.logger.info('reload plugin at %C', path)
+          } catch (err) {
+            this.ctx.logger.warn('failed to reload plugin at %C', path)
+            this.ctx.logger.warn(err)
+            throw err
+          }
         }
-      }
+      })
     } catch (error) {
       // Restore caches and re-register old plugins after a replacement failure.
       rollback()
@@ -746,6 +787,140 @@ class Hmr extends Service {
     this.ctx.emit('hmr/reload', reloads)
     this.files.refresh(this.accepted)
     this.stashed = new Set()
+  }
+
+  /**
+   * Apply a confirmed pending transition plan (or a selected subset of pending
+   * change IDs/targets) through the real HMR reload path, or trigger the
+   * Bot-style 233 continuation checkpoint & exit on shell-core changes.
+   */
+  applyPending(
+    planIdOrSelected?: string | readonly string[],
+    options: ApplyTransitionOptions = {},
+  ): Promise<ApplyTransitionResult> {
+    let planId: string
+    let selectedChangeIds = options.selectedChangeIds
+    if (Array.isArray(planIdOrSelected)) {
+      selectedChangeIds = planIdOrSelected
+      planId = this.ctx.kernel.getPendingPlan()?.planId ?? ''
+    } else if (typeof planIdOrSelected === 'string') {
+      planId = planIdOrSelected
+    } else {
+      planId = this.ctx.kernel.getPendingPlan()?.planId ?? ''
+    }
+    return this.ctx.kernel.applyTransition(planId, {
+      ...this.config.checkpointPath !== undefined && options.checkpointPath === undefined
+        ? { checkpointPath: this.config.checkpointPath }
+        : {},
+      ...options,
+      ...(selectedChangeIds !== undefined ? { selectedChangeIds } : {}),
+      executor: options.executor ?? ((plan) => this.executePendingBatch(plan)),
+    })
+  }
+
+  /** Record perceived changes into `ctx.kernel.pendingChanges` without applying them. */
+  private recordDeferredChanges(
+    fullReload: boolean,
+    fullReloadUrls: readonly string[],
+    includes: ReadonlySet<Include>,
+  ): void {
+    const addToMap = <T>(map: Map<string, Set<T>>, target: string, value: T): void => {
+      let bucket = map.get(target)
+      if (!bucket) {
+        bucket = new Set<T>()
+        map.set(target, bucket)
+      }
+      bucket.add(value)
+    }
+
+    if (fullReload) {
+      for (const url of fullReloadUrls) {
+        const target = this.resolveTargetLabel(url)
+        addToMap(this.pendingExternalsByTarget, target, url)
+        this.ctx.kernel.recordPendingChange({
+          target,
+          source: 'hmr',
+          files: [url],
+          shellCoreTargets: [target],
+          metadata: { external: true },
+        })
+      }
+    }
+
+    for (const include of includes) {
+      const target = include.filename ? relative(this.baseDir, include.filename) : 'cordis:include'
+      addToMap(this.pendingIncludesByTarget, target, include)
+      this.ctx.kernel.recordPendingChange({
+        target,
+        source: 'hmr',
+        files: include.filename ? [include.filename] : [],
+        metadata: { include: true },
+      })
+    }
+
+    for (const url of this.stashed) {
+      const target = this.resolveTargetLabel(url)
+      addToMap(this.pendingStashedByTarget, target, url)
+      this.ctx.kernel.recordPendingChange({
+        target,
+        source: 'hmr',
+        files: [url],
+      })
+    }
+    this.stashed.clear()
+  }
+
+  private resolveTargetLabel(url: string): string {
+    const moduleUrls = EntryNamespaces.getModuleUrls(this.internal)
+    for (const entry of this.ctx.loader.entries()) {
+      const entryUrl = moduleUrls.get(entry.moduleNamespace)
+      if (entryUrl === url) return entry.id
+    }
+    if (url.startsWith('file:')) {
+      return relative(this.baseDir, fileURLToPath(url)).replace(/\\/g, '/')
+    }
+    return url
+  }
+
+  private executePendingBatch(plan: TransitionPlan): Promise<void> {
+    return this.runExclusive(async () => {
+      if (!await this.applicationReady) return
+      const selectedTargets = new Set(plan.changedTargets)
+      let fullReload = false
+      const includes: Include[] = []
+      const stashed: string[] = []
+
+      for (const target of selectedTargets) {
+        const externals = this.pendingExternalsByTarget.get(target)
+        if (externals && externals.size > 0) {
+          fullReload = true
+          this.pendingExternalsByTarget.delete(target)
+        }
+        const targetIncludes = this.pendingIncludesByTarget.get(target)
+        if (targetIncludes) {
+          for (const include of targetIncludes) includes.push(include)
+          this.pendingIncludesByTarget.delete(target)
+        }
+        const targetStashed = this.pendingStashedByTarget.get(target)
+        if (targetStashed) {
+          for (const url of targetStashed) stashed.push(url)
+          this.pendingStashedByTarget.delete(target)
+        }
+      }
+
+      if (fullReload) {
+        this.ctx.loader.exit()
+        return
+      }
+      for (const include of includes) {
+        try { await include.refresh() } catch (error) { this.ctx.logger.warn(error) }
+      }
+      if (stashed.length > 0) {
+        for (const url of stashed) this.stashed.add(url)
+        try { await this.partialReload() } finally { this.stashed.clear() }
+      }
+      await this.ctx.loader.await()
+    })
   }
 
   /**
