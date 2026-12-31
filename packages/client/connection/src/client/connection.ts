@@ -1,5 +1,6 @@
 /** Connection generation readiness, cancellation, and continuous recovery. */
 import { resolveConnectionConfig, type ConnectionRecoveryConfig } from '../recovery-config.ts'
+import type { GatewayEpoch, GatewayGenId } from '../rpc.ts'
 
 export type { ConnectionRecoveryConfig } from '../recovery-config.ts'
 
@@ -7,6 +8,10 @@ export type { ConnectionRecoveryConfig } from '../recovery-config.ts'
 export interface ConnectionHostInfo {
   /** Host account home used only to abbreviate displayed filesystem paths. */
   readonly home: string
+  /** Opaque gateway process epoch scoping {@link gatewayGenId}, when served via dual-gen gateway. */
+  readonly gatewayEpoch?: GatewayEpoch
+  /** Host generation identity serving this WebSocket stream. */
+  readonly gatewayGenId?: GatewayGenId
 }
 
 /** One successfully established Host generation. */

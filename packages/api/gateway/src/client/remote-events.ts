@@ -5,6 +5,8 @@ import type {
   ConnectionGenerationSource,
   ConnectionHostInfo,
   ConnectionHandle,
+  GatewayEpoch,
+  GatewayGenId,
 } from '@deepseek-ai/dsh-client-connection/client'
 import type {
   TypertClientEventListener,
@@ -14,6 +16,7 @@ import type {
 import { isRemoteJsonValue, isTypertOwnedValue } from '@deepseek-ai/dsh-typert-protocol'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import {
+  REMOTE_EVENT_HOST_GENERATION_EVENT,
   REMOTE_EVENT_RESULT_ENDPOINT,
   REMOTE_EVENT_STREAM_ENDPOINT,
   REMOTE_EVENT_STREAM_PAYLOAD,
@@ -125,6 +128,7 @@ export class ClientRemoteEvents {
     ready: (host: ConnectionHostInfo) => void,
   ): Promise<void> {
     let clientId: RemoteEventClientId | undefined
+    let streamHost: ConnectionHostInfo | undefined
     const failed = new AbortController()
     const generationSignal = AbortSignal.any([signal, failed.signal])
     const active = new Map<string, AbortController>()
@@ -141,6 +145,7 @@ export class ClientRemoteEvents {
         if (clientId === undefined) {
           const opening = parseRemoteEventReady(value)
           clientId = opening.clientId
+          streamHost = opening.host
           ready(opening.host)
           continue
         }
@@ -150,13 +155,25 @@ export class ClientRemoteEvents {
           continue
         }
         if (frame.type === 'emit') {
+          if (frame.event === REMOTE_EVENT_HOST_GENERATION_EVENT) {
+            const meta = parseHostGenerationNotification(frame.args)
+            if (meta !== undefined) {
+              streamHost = {
+                home: streamHost?.home ?? '',
+                ...(meta.gatewayEpoch === undefined ? {} : { gatewayEpoch: meta.gatewayEpoch }),
+                gatewayGenId: meta.gatewayGenId,
+              }
+              this.connection.observeWsGeneration?.(meta.gatewayEpoch, meta.gatewayGenId)
+            }
+            continue
+          }
           this.deliver(frame)
           continue
         }
         const controller = new AbortController()
         active.set(frame.eventId, controller)
         const deliverySignal = AbortSignal.any([generationSignal, controller.signal])
-        const task = this.answer(frame, clientId, deliverySignal)
+        const task = this.answer(frame, clientId, streamHost, deliverySignal)
           .catch((error: unknown) => {
             if (!deliverySignal.aborted) failed.abort(error)
           })
@@ -186,6 +203,7 @@ export class ClientRemoteEvents {
   private async answer(
     frame: RemoteEventInvocationFrame,
     clientId: RemoteEventClientId,
+    streamHost: ConnectionHostInfo | undefined,
     signal: AbortSignal,
   ): Promise<void> {
     const adapter = this.ownerCtx.typert.contexts.getClient('agent')
@@ -215,12 +233,15 @@ export class ClientRemoteEvents {
           ? { kind: 'result' }
           : outcome,
       }
-      const response = await this.connection.rpc.call(
-        '/api',
-        REMOTE_EVENT_RESULT_ENDPOINT,
-        { args: result },
-        signal,
-      )
+      const callOptions = streamHost?.gatewayGenId !== undefined
+        ? {
+          targetGenId: streamHost.gatewayGenId,
+          ...(streamHost.gatewayEpoch === undefined ? {} : { targetEpoch: streamHost.gatewayEpoch }),
+        }
+        : undefined
+      const response = callOptions === undefined
+        ? await this.connection.rpc.call('/api', REMOTE_EVENT_RESULT_ENDPOINT, { args: result }, signal)
+        : await this.connection.rpc.call('/api', REMOTE_EVENT_RESULT_ENDPOINT, { args: result }, signal, callOptions)
       if (!response.ok) throw new Error(response.error.message)
     } finally {
       owned?.[Symbol.dispose]()
@@ -261,6 +282,35 @@ export class ClientRemoteEvents {
   }
 }
 
+function parseGatewayEpoch(value: unknown): GatewayEpoch | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > 128 || /[\r\n\0]/.test(trimmed)) return undefined
+  return trimmed as GatewayEpoch
+}
+
+function parseGatewayGenId(value: unknown): GatewayGenId | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > 16 || !/^[1-9]\d*$/.test(trimmed)) return undefined
+  return trimmed as GatewayGenId
+}
+
+function parseHostGenerationNotification(args: readonly unknown[]): {
+  readonly gatewayEpoch?: GatewayEpoch
+  readonly gatewayGenId: GatewayGenId
+} | undefined {
+  if (args.length !== 1 || !isRemoteEventRecord(args[0])) return undefined
+  const record = args[0]
+  const gatewayGenId = parseGatewayGenId(record.gatewayGenId)
+  if (gatewayGenId === undefined) return undefined
+  const gatewayEpoch = parseGatewayEpoch(record.gatewayEpoch)
+  return {
+    ...(gatewayEpoch === undefined ? {} : { gatewayEpoch }),
+    gatewayGenId,
+  }
+}
+
 /** Validate and return one generation's Client identity and Host facts. */
 function parseRemoteEventReady(value: unknown): {
   readonly clientId: RemoteEventClientId
@@ -271,11 +321,32 @@ function parseRemoteEventReady(value: unknown): {
     || value.type !== 'ready'
     || !isRemoteEventClientId(value.clientId)
     || !isRemoteEventRecord(value.host)
-    || !hasExactRemoteEventKeys(value.host, ['home'])
+    || !hasOnlyRemoteEventKeys(value.host, ['home'], ['gatewayEpoch', 'gatewayGenId'])
     || typeof value.host.home !== 'string') {
     throw new TypeError('client api: forwarded Remote event stream did not begin with ready')
   }
-  return { clientId: value.clientId, host: { home: value.host.home } }
+  let gatewayEpoch: GatewayEpoch | undefined
+  if (Object.hasOwn(value.host, 'gatewayEpoch')) {
+    gatewayEpoch = parseGatewayEpoch(value.host.gatewayEpoch)
+    if (gatewayEpoch === undefined) {
+      throw new TypeError('client api: forwarded Remote event stream did not begin with ready')
+    }
+  }
+  let gatewayGenId: GatewayGenId | undefined
+  if (Object.hasOwn(value.host, 'gatewayGenId')) {
+    gatewayGenId = parseGatewayGenId(value.host.gatewayGenId)
+    if (gatewayGenId === undefined) {
+      throw new TypeError('client api: forwarded Remote event stream did not begin with ready')
+    }
+  }
+  return {
+    clientId: value.clientId,
+    host: {
+      home: value.host.home,
+      ...(gatewayEpoch === undefined ? {} : { gatewayEpoch }),
+      ...(gatewayGenId === undefined ? {} : { gatewayGenId }),
+    },
+  }
 }
 
 /** Validate one untrusted value from the Gateway-internal forwarded-event stream. */
@@ -322,6 +393,16 @@ function isRemoteEventRecord(value: unknown): value is Record<string, unknown> {
 function hasExactRemoteEventKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
   const ownKeys = Reflect.ownKeys(value)
   return ownKeys.length === keys.length && keys.every(key => Object.hasOwn(value, key))
+}
+
+function hasOnlyRemoteEventKeys(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+): boolean {
+  const ownKeys = Reflect.ownKeys(value)
+  return required.every(key => Object.hasOwn(value, key))
+    && ownKeys.every(key => typeof key === 'string' && (required.includes(key) || optional.includes(key)))
 }
 
 function validRemoteEventName(value: unknown): value is string {

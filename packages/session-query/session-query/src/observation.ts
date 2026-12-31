@@ -46,6 +46,13 @@ export interface SessionObservationOptions {
   readonly signal?: AbortSignal
   /** Whether to compute every projection or leave projection state untouched. */
   readonly projectionMode?: 'all' | 'none'
+  /**
+   * Whether a cold read appends synthetic `interruptedTurnClosers` for open turns.
+   * Defaults to `true`. Set `false` when observing a session owned by another live
+   * host generation so the observation reflects the exact physical committed cursor
+   * and bypasses the repaired-log cache.
+   */
+  readonly includeInterruptedClosers?: boolean
 }
 
 /**
@@ -125,7 +132,7 @@ export class SessionObservationReader {
     sessionId: SessionId,
     options: SessionObservationOptions,
   ): Promise<{ observation: SessionObservation; session: Session }> {
-    const { signal, projectionMode = 'all' } = options
+    const { signal, projectionMode = 'all', includeInterruptedClosers = true } = options
     for (;;) {
       throwIfObservationAborted(signal)
       const live = this.ctx.sessions.get(sessionId)
@@ -138,9 +145,11 @@ export class SessionObservationReader {
       if (attachedDuringStat !== undefined) {
         return { observation: this.live(attachedDuringStat, projectionMode), session: attachedDuringStat }
       }
-      let entry = this.cachedEntry(persistence.identity, sessionId, snapshot.revision)
+      let entry = includeInterruptedClosers
+        ? this.cachedEntry(persistence.identity, sessionId, snapshot.revision)
+        : undefined
       if (entry === undefined) {
-        const loaded = await this.loadSource(persistence, sessionId, signal)
+        const loaded = await this.loadSource(persistence, sessionId, signal, includeInterruptedClosers)
         throwIfObservationAborted(signal)
         const attached = this.ctx.sessions.get(sessionId)
         if (attached !== undefined) return { observation: this.live(attached, projectionMode), session: attached }
@@ -173,7 +182,9 @@ export class SessionObservationReader {
           events: Object.freeze(seed),
           refs: 0,
         }
-        this.store(sessionId, entry)
+        if (includeInterruptedClosers) {
+          this.store(sessionId, entry)
+        }
       }
 
       let projections: ProjectionSnapshot | undefined
@@ -214,14 +225,18 @@ export class SessionObservationReader {
     return snapshot
   }
 
-  /** Read the complete balanced cold log, mapping backend failures to the query taxonomy. */
+  /** Read the complete cold log, mapping backend failures to the query taxonomy. */
   private async loadSource(
     persistence: SessionPersistence,
     sessionId: SessionId,
     signal: AbortSignal | undefined,
+    includeInterruptedClosers: boolean,
   ): Promise<ColdSessionLog> {
     try {
-      return await readColdSessionLog(persistence, sessionId, signal)
+      return await readColdSessionLog(persistence, sessionId, {
+        ...signal === undefined ? {} : { signal },
+        includeInterruptedClosers,
+      })
     } catch (error: unknown) {
       throwIfObservationAborted(signal)
       throw mapPersistenceFailure(sessionId, error)

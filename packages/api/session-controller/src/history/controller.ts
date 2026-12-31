@@ -144,32 +144,52 @@ export class HistoryController {
 
   /**
    * Acquire a read without activating a Session; projections are opt-in.
-   * @param request - Session identity and whether to compute projections.
+   * @param request - Session identity, projection toggle, and optional interrupted-closer toggle.
    * @param signal - read cancellation.
    * @param callback - omitted to transfer lease ownership to the caller.
    * @returns a lease the caller must dispose.
    */
   usingObservation(
-    request: { readonly sessionId: SessionId; readonly projection: boolean }, signal: AbortSignal, callback?: undefined,
+    request: {
+      readonly sessionId: SessionId
+      readonly projection: boolean
+      readonly includeInterruptedClosers?: boolean
+    },
+    signal: AbortSignal,
+    callback?: undefined,
   ): Promise<SessionObservation>
   /**
    * Keep the borrowed lease alive until the callback settles, then dispose it.
-   * @param request - Session identity and whether to compute projections.
+   * @param request - Session identity, projection toggle, and optional interrupted-closer toggle.
    * @param signal - read cancellation.
    * @param callback - synchronous or asynchronous computation; retain a separate lease if it must escape.
    * @returns the callback result; read and callback failures propagate.
    */
   usingObservation<T>(
-    request: { readonly sessionId: SessionId; readonly projection: boolean }, signal: AbortSignal,
+    request: {
+      readonly sessionId: SessionId
+      readonly projection: boolean
+      readonly includeInterruptedClosers?: boolean
+    },
+    signal: AbortSignal,
     callback: (observation: SessionObservation) => T,
   ): Promise<Awaited<T>>
   async usingObservation<T>(
-    { sessionId, projection }: { readonly sessionId: SessionId; readonly projection: boolean }, signal: AbortSignal,
+    { sessionId, projection, includeInterruptedClosers }: {
+      readonly sessionId: SessionId
+      readonly projection: boolean
+      readonly includeInterruptedClosers?: boolean
+    },
+    signal: AbortSignal,
     callback?: (observation: SessionObservation) => T,
   ): Promise<SessionObservation | Awaited<T>> {
     let observation: SessionObservation
     try {
-      observation = await this.ctx.sessionQuery.observeSession(sessionId, { signal, projectionMode: projection ? 'all' : 'none' })
+      observation = await this.ctx.sessionQuery.observeSession(sessionId, {
+        signal,
+        projectionMode: projection ? 'all' : 'none',
+        ...(includeInterruptedClosers === undefined ? {} : { includeInterruptedClosers }),
+      })
     } catch (error: unknown) {
       const code = (error as { readonly code?: unknown } | null | undefined)?.code
       if (code === 'SESSION_QUERY_SESSION_NOT_FOUND') {

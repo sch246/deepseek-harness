@@ -33,6 +33,11 @@ import type { Dirent } from 'node:fs'
 import { StorageError } from '@deepseek-ai/dsh-storage'
 import type { KvUnit, KvUnitDescriptor } from '@deepseek-ai/dsh-storage'
 import { fsyncDirectory, writeAtomic } from './atomic.ts'
+import {
+  assertWritableWhileNotDraining,
+  isKernelDraining,
+  registerStorageDrainWaiter,
+} from './draining.ts'
 import { parseRecord, serializeRecord } from './format.ts'
 import type { UnitState } from './format.ts'
 
@@ -150,9 +155,11 @@ async function bootstrapLegacyUnit(descriptor: KvUnitDescriptor, dir: string, st
     const target = state.tables.get(table)
     if (target === undefined) continue
     for (const [key, value] of Object.entries(records)) {
-      const path = join(dir, table, `${key}.json`)
-      await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-      await writeAtomic(path, serializeRecord(descriptor.version, value))
+      if (!isKernelDraining()) {
+        const path = join(dir, table, `${key}.json`)
+        await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+        await writeAtomic(path, serializeRecord(descriptor.version, value))
+      }
       target.set(key, value)
     }
   }
@@ -194,14 +201,17 @@ export class PerRecordJsonUnit implements KvUnit {
   private closed = false
   /** Set when a failed batch could not restore its staged documents. */
   private unusable: StorageError | undefined
-  /** In-flight durable writes; close() drains them before releasing the unit. */
+  /** In-flight durable writes; close() and draining barrier both drain them. */
   private readonly inFlight = new Set<Promise<void>>()
+  private readonly unregisterDrainWaiter: () => void
 
   constructor(
     private readonly descriptor: KvUnitDescriptor,
     private readonly dir: string,
     private readonly onClose: () => void,
-  ) {}
+  ) {
+    this.unregisterDrainWaiter = registerStorageDrainWaiter(this.inFlight)
+  }
 
   /** Re-read the tree: the directory is the authoritative state. */
   async loadAll(): Promise<{ tables: Record<string, Record<string, unknown>>; global: unknown }> {
@@ -216,7 +226,7 @@ export class PerRecordJsonUnit implements KvUnit {
 
   /** Durably replace one record: its own document, atomically. */
   async putRecord(table: string, key: string, value: unknown): Promise<void> {
-    this.assertOpen()
+    this.assertWritable()
     assertSafeKey(this.descriptor.name, key)
     await this.tracked(this.writeDocument(join(this.tableDir(table), `${key}.json`), value))
   }
@@ -238,7 +248,7 @@ export class PerRecordJsonUnit implements KvUnit {
    * is not readable (`open` reads `*.json` documents only).
    */
   async deleteRecords(table: string, keys: readonly string[]): Promise<void> {
-    this.assertOpen()
+    this.assertWritable()
     const dir = this.tableDir(table)
     const unique = [...new Set(keys)]
     for (const key of unique) assertSafeKey(this.descriptor.name, key)
@@ -252,9 +262,7 @@ export class PerRecordJsonUnit implements KvUnit {
    * @param keys - Validated, de-duplicated record keys.
    */
   private async removeDocuments(dir: string, keys: readonly string[]): Promise<void> {
-    if ((globalThis as Record<PropertyKey, unknown>)[Symbol.for('dsh.kernel.draining')] === true) {
-      return
-    }
+    assertWritableWhileNotDraining(this.descriptor.name)
     const staged: Array<{ from: string; to: string }> = []
     try {
       for (const key of keys) {
@@ -306,7 +314,7 @@ export class PerRecordJsonUnit implements KvUnit {
    * keeping).
    */
   async backupRecord(table: string, key: string): Promise<string> {
-    this.assertOpen()
+    this.assertWritable()
     assertSafeKey(this.descriptor.name, key)
     const path = join(this.tableDir(table), `${key}.json`)
     const moved = `${path}.bak.${backupStamp(new Date())}`
@@ -316,7 +324,7 @@ export class PerRecordJsonUnit implements KvUnit {
 
   /** Durably replace the global singleton. Only valid when declared. */
   async setGlobal(value: unknown): Promise<void> {
-    this.assertOpen()
+    this.assertWritable()
     if (!this.descriptor.hasGlobal) {
       throw new Error(`unit '${this.descriptor.name}' does not declare a global slot`)
     }
@@ -332,6 +340,7 @@ export class PerRecordJsonUnit implements KvUnit {
     }
     this.closed = true
     await Promise.allSettled(this.inFlight)
+    this.unregisterDrainWaiter()
     this.onClose()
   }
 
@@ -340,6 +349,11 @@ export class PerRecordJsonUnit implements KvUnit {
       throw new StorageError('closed', `unit '${this.descriptor.name}' is closed`)
     }
     if (this.unusable !== undefined) throw this.unusable
+  }
+
+  private assertWritable(): void {
+    this.assertOpen()
+    assertWritableWhileNotDraining(this.descriptor.name)
   }
   /* jscpd:ignore-end */
 
@@ -353,9 +367,7 @@ export class PerRecordJsonUnit implements KvUnit {
 
   /** Durably replace one document, creating its parent directory. */
   private async writeDocument(path: string, value: unknown): Promise<void> {
-    if ((globalThis as Record<PropertyKey, unknown>)[Symbol.for('dsh.kernel.draining')] === true) {
-      return
-    }
+    assertWritableWhileNotDraining(this.descriptor.name)
     const text = serializeRecord(this.descriptor.version, value)
     await mkdir(dirname(path), { recursive: true, mode: 0o700 })
     await writeAtomic(path, text)

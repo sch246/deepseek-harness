@@ -2,7 +2,11 @@
 
 import {
   RpcId,
+  parseGatewayEpoch,
+  parseGatewayGenId,
   type ClientRequest,
+  type GatewayEpoch,
+  type GatewayGenId,
   type RpcId as RpcIdType,
 } from '../rpc.ts'
 import type { ClientConnectionRpc, ConnectionRpcResult } from '../rpc.ts'
@@ -25,16 +29,96 @@ export type RpcStreamOpen = (
   uplink?: AsyncIterable<unknown>,
 ) => AsyncIterable<unknown>
 
+/** Generation routing metadata observed on HTTP RPC responses from the Gateway. */
+export interface RpcGenerationSignal {
+  readonly epoch?: GatewayEpoch
+  readonly genId?: GatewayGenId
+  readonly cutoverGenId?: GatewayGenId
+  readonly crossGen: boolean
+}
+
+const MAX_ROUTE_SESSION_IDS = 4
+
+function isSafeRouteSessionId(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.length > 0
+    && value.length <= 256
+    && !value.includes(',')
+    && !value.includes('/')
+    && !value.includes('\\')
+    && !value.includes('\0')
+    && !value.includes('\r')
+    && !value.includes('\n')
+    && !value.includes('..')
+}
+
+/**
+ * Extract safe Session routing identities from a unary RPC payload so the
+ * dual-generation gateway can route large/streamed bodies without 64 KiB prefix heuristics.
+ */
+function extractRouteSessionHeader(payload: unknown): string | undefined {
+  if (!isRecord(payload)) return undefined
+  const args = isRecord(payload.args) ? payload.args : payload
+  const request = isRecord(args.request) ? args.request : undefined
+  const address = isRecord(args.address) ? args.address : (request !== undefined && isRecord(request.address) ? request.address : undefined)
+  const target = isRecord(args.target) ? args.target : undefined
+  const candidates: unknown[] = [
+    request?.sessionId,
+    request?.childSessionId,
+    args.sessionId,
+    args.childSessionId,
+    args.agentId,
+    args.lead,
+    args.sourceSessionId,
+    typeof args.target === 'string' ? args.target : target?.sessionId,
+    address?.childSessionId,
+    address?.sessionId,
+    args.id,
+  ]
+  const unique: string[] = []
+  for (const candidate of candidates) {
+    if (!isSafeRouteSessionId(candidate)) continue
+    if (unique.includes(candidate)) continue
+    unique.push(candidate)
+    if (unique.length >= MAX_ROUTE_SESSION_IDS) break
+  }
+  return unique.length > 0 ? unique.join(',') : undefined
+}
+
+/**
+ * Extract gateway generation signal headers from an HTTP Headers object.
+ * @param headers - HTTP response headers carrying optional `x-dsh-gen*` signals.
+ * @returns parsed generation signal, or `undefined` when no valid generation headers are present.
+ */
+export function readGenerationSignalFromHeaders(headers: Headers): RpcGenerationSignal | undefined {
+  const epoch = parseGatewayEpoch(headers.get('x-dsh-gen-epoch'))
+  const genId = parseGatewayGenId(headers.get('x-dsh-gen'))
+  const cutoverGenId = parseGatewayGenId(headers.get('x-dsh-gen-cutover'))
+  const crossGen = headers.get('x-dsh-gen-cross-gen') === '1'
+  if (genId === undefined && cutoverGenId === undefined && epoch === undefined) return undefined
+  return {
+    ...(epoch === undefined ? {} : { epoch }),
+    ...(genId === undefined ? {} : { genId }),
+    ...(cutoverGenId === undefined ? {} : { cutoverGenId }),
+    crossGen,
+  }
+}
+
 /**
  * Create the browser-backed generic RPC caller.
  * @param doFetch - transport override; defaults to the page's global fetch.
  * @param openStream - optional worker-local Gateway stream carrier.
+ * @param onGenerationSignal - optional observer for Gateway generation cutover headers.
  * @returns caller that owns request correlation and response-envelope validation.
  */
-export function createWebConnectionRpc(doFetch?: RpcFetch, openStream?: RpcStreamOpen): ClientConnectionRpc {
+export function createWebConnectionRpc(
+  doFetch?: RpcFetch,
+  openStream?: RpcStreamOpen,
+  onGenerationSignal?: (signal: RpcGenerationSignal) => void,
+): ClientConnectionRpc {
   const send: RpcFetch = doFetch ?? ((input, init) => globalThis.fetch(input, init))
   return {
-    async call(channel, endpoint, payload, signal) {
+    async call(channel, endpoint, payload, signal, options) {
       assertTarget(channel, endpoint)
       const rpcId = RpcId(randomUuid())
       const message: ClientRequest = {
@@ -43,6 +127,15 @@ export function createWebConnectionRpc(doFetch?: RpcFetch, openStream?: RpcStrea
         method: endpoint,
         payload,
       }
+      const headers: Record<string, string> = { 'content-type': 'application/json' }
+      const routeSession = extractRouteSessionHeader(payload)
+      if (routeSession !== undefined) headers['x-dsh-route-session'] = routeSession
+      if (options?.targetGenId !== undefined && options.targetGenId.length > 0) {
+        headers['x-dsh-target-gen'] = options.targetGenId
+      }
+      if (options?.targetEpoch !== undefined && options.targetEpoch.length > 0) {
+        headers['x-dsh-target-epoch'] = options.targetEpoch
+      }
       // The channel key is absolute; a page posts the document-relative form, and
       // a carrier that resolves against the Host root accepts the same form.
       const route = `${channel}/${endpoint}`.slice(1)
@@ -50,11 +143,21 @@ export function createWebConnectionRpc(doFetch?: RpcFetch, openStream?: RpcStrea
         route,
         {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers,
           body: JSON.stringify(message),
           ...signal === undefined ? {} : { signal },
         },
       )
+      if (onGenerationSignal !== undefined && response.status < 500) {
+        const genSignal = readGenerationSignalFromHeaders(response.headers)
+        if (genSignal !== undefined) {
+          try {
+            onGenerationSignal(genSignal)
+          } catch (_signalError: unknown) {
+            // Generation cutover signaling is best-effort and must never break an RPC response.
+          }
+        }
+      }
       if (!response.ok) {
         throw new Error(`transport failure for ${channel}/${endpoint}: HTTP ${response.status}`)
       }

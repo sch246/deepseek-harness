@@ -21,9 +21,39 @@ interface FileUploadRequest {
   readonly onProgress?: (progress: { readonly loaded: number; readonly total?: number }) => void
 }
 
+/** Raw unbranded generation headers posted across the Blob Worker boundary. */
+interface RawUploadGenerationSignal {
+  readonly epoch?: string
+  readonly genId?: string
+  readonly cutoverGenId?: string
+  readonly crossGen: boolean
+}
+
 interface FileUploadResponse {
   readonly status: number
   readonly body: string
+  readonly generationSignal?: RawUploadGenerationSignal
+}
+
+interface ConnectionSignalObserver {
+  observeGenerationSignal?(signal: RawUploadGenerationSignal): void
+}
+
+const POSITIVE_GEN_ID_PATTERN = /^[1-9]\d*$/u
+
+function validateUploadGenerationSignal(raw: RawUploadGenerationSignal): RawUploadGenerationSignal | undefined {
+  const epoch = typeof raw.epoch === 'string' && raw.epoch.trim().length > 0 ? raw.epoch.trim() : undefined
+  const genId = typeof raw.genId === 'string' && POSITIVE_GEN_ID_PATTERN.test(raw.genId.trim()) ? raw.genId.trim() : undefined
+  const cutoverGenId = typeof raw.cutoverGenId === 'string' && POSITIVE_GEN_ID_PATTERN.test(raw.cutoverGenId.trim())
+    ? raw.cutoverGenId.trim()
+    : undefined
+  if (epoch === undefined && genId === undefined && cutoverGenId === undefined) return undefined
+  return {
+    ...(epoch === undefined ? {} : { epoch }),
+    ...(genId === undefined ? {} : { genId }),
+    ...(cutoverGenId === undefined ? {} : { cutoverGenId }),
+    crossGen: raw.crossGen,
+  }
 }
 
 interface FileUploadRemoteContext extends Context {
@@ -46,7 +76,12 @@ interface UploadWorkerStart {
 
 type UploadWorkerOutput =
   | { readonly kind: 'progress'; readonly loaded: number; readonly total?: number }
-  | { readonly kind: 'complete'; readonly status: number; readonly body: string }
+  | {
+    readonly kind: 'complete'
+    readonly status: number
+    readonly body: string
+    readonly generationSignal?: RawUploadGenerationSignal
+  }
   | { readonly kind: 'error'; readonly message: string }
 
 interface UploadWorkerScope {
@@ -63,6 +98,7 @@ interface UploadXhr {
   onerror: ((event: ProgressEvent) => void) | null
   open(method: string, url: string): void
   setRequestHeader(name: string, value: string): void
+  getResponseHeader?(name: string): string | null
   send(body: Blob): void
 }
 
@@ -82,6 +118,19 @@ export function fileUploadWorker(
   createXhr: () => UploadXhr = () => new XMLHttpRequest(),
   doFetch: UploadWorkerFetch = (input, init) => fetch(input, init),
 ): void {
+  const readSignal = (getHeader: (name: string) => string | null): RawUploadGenerationSignal | undefined => {
+    const epoch = getHeader('x-dsh-gen-epoch')?.trim() || undefined
+    const genId = getHeader('x-dsh-gen')?.trim() || undefined
+    const cutoverGenId = getHeader('x-dsh-gen-cutover')?.trim() || undefined
+    const crossGen = getHeader('x-dsh-gen-cross-gen') === '1'
+    if (epoch === undefined && genId === undefined && cutoverGenId === undefined) return undefined
+    return {
+      ...(epoch === undefined ? {} : { epoch }),
+      ...(genId === undefined ? {} : { genId }),
+      ...(cutoverGenId === undefined ? {} : { cutoverGenId }),
+      crossGen,
+    }
+  }
   scope.onmessage = (event: MessageEvent<UploadWorkerStart>) => {
     const request = event.data
     if (request.body instanceof Blob) {
@@ -97,7 +146,15 @@ export function fileUploadWorker(
         } satisfies UploadWorkerOutput)
       }
       xhr.onload = () => {
-        scope.postMessage({ kind: 'complete', status: xhr.status, body: xhr.responseText } satisfies UploadWorkerOutput)
+        const generationSignal = typeof xhr.getResponseHeader === 'function'
+          ? readSignal(name => xhr.getResponseHeader!(name))
+          : undefined
+        scope.postMessage({
+          kind: 'complete',
+          status: xhr.status,
+          body: xhr.responseText,
+          ...(generationSignal === undefined ? {} : { generationSignal }),
+        } satisfies UploadWorkerOutput)
       }
       xhr.onerror = () => {
         scope.postMessage({ kind: 'error', message: 'background upload transport failed' } satisfies UploadWorkerOutput)
@@ -138,10 +195,12 @@ export function fileUploadWorker(
         body,
         duplex: 'half',
       })
+      const generationSignal = readSignal(name => response.headers.get(name))
       scope.postMessage({
         kind: 'complete',
         status: response.status,
         body: await response.text(),
+        ...(generationSignal === undefined ? {} : { generationSignal }),
       })
     })().catch((error: unknown) => {
       scope.postMessage({
@@ -176,8 +235,20 @@ export class FileUploadRuntime extends Service implements FileUploadService {
    * @param request - target, body, cancellation, and progress observer.
    * @returns the response status and text body.
    */
-  post(request: FileUploadRequest): Promise<FileUploadResponse> {
-    return this.transport.post(request)
+  async post(request: FileUploadRequest): Promise<FileUploadResponse> {
+    const response = await this.transport.post(request)
+    if (response.status < 500 && response.generationSignal !== undefined) {
+      const validated = validateUploadGenerationSignal(response.generationSignal)
+      if (validated !== undefined) {
+        const connection = this.ctx.get('connection') as ConnectionSignalObserver | undefined
+        try {
+          connection?.observeGenerationSignal?.(validated)
+        } catch (_signalError: unknown) {
+          // Generation cutover signaling is best-effort and must never break an upload response.
+        }
+      }
+    }
+    return response
   }
 
   /**
@@ -266,7 +337,12 @@ function customTransport(customFetch: FileUploadFetch): FileUploadTransport {
         ...(request.signal === undefined ? {} : { signal: request.signal }),
       }
       const response = await customFetch(request.path, init)
-      return { status: response.status, body: await response.text() }
+      const generationSignal = extractResponseGenerationSignal(response.headers)
+      return {
+        status: response.status,
+        body: await response.text(),
+        ...(generationSignal === undefined ? {} : { generationSignal }),
+      }
     },
   }
 }
@@ -305,7 +381,13 @@ function workerTransport(): FileUploadTransport {
               ...(output.total === undefined ? {} : { total: output.total }),
             })
           } else if (output.kind === 'complete') {
-            finish(() => { resolve({ status: output.status, body: output.body }) })
+            finish(() => {
+              resolve({
+                status: output.status,
+                body: output.body,
+                ...(output.generationSignal === undefined ? {} : { generationSignal: output.generationSignal }),
+              })
+            })
           } else {
             finish(() => { reject(new Error(output.message)) })
           }
@@ -403,4 +485,18 @@ function isDimensions(value: unknown): value is { width: number; height: number 
 
 function isRecord(value: unknown): value is Record<PropertyKey, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function extractResponseGenerationSignal(headers: Headers): RawUploadGenerationSignal | undefined {
+  const epoch = headers.get('x-dsh-gen-epoch')?.trim() || undefined
+  const genId = headers.get('x-dsh-gen')?.trim() || undefined
+  const cutoverGenId = headers.get('x-dsh-gen-cutover')?.trim() || undefined
+  const crossGen = headers.get('x-dsh-gen-cross-gen') === '1'
+  if (epoch === undefined && genId === undefined && cutoverGenId === undefined) return undefined
+  return {
+    ...(epoch === undefined ? {} : { epoch }),
+    ...(genId === undefined ? {} : { genId }),
+    ...(cutoverGenId === undefined ? {} : { cutoverGenId }),
+    crossGen,
+  }
 }

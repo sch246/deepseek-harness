@@ -12,6 +12,12 @@ import {
 } from './factor-plan.ts'
 import type { Fiber, FiberState } from './fiber.ts'
 import {
+  GenerationSlotRegistry,
+  type GenerationSlot,
+  type GenerationSlotOptions,
+  type GenerationSlotSnapshot,
+} from './generation-slot.ts'
+import {
   SlotRegistry,
   type SlotCutoverEvent,
   type SlotRetiredEvent,
@@ -124,6 +130,8 @@ export class KernelFacade {
   readonly scopedServices: ScopedServicesFacade
   /** Generational Activation Slot registry for `operation-captured` services. */
   readonly slots: SlotRegistry
+  /** Thin in-process micro-generation slot registry for stable-shell plugins. */
+  readonly generations: GenerationSlotRegistry
   private readonly _planner: FactorTransitionPlanner
   private _draining = false
   private _drainedAt: string | null = null
@@ -138,6 +146,7 @@ export class KernelFacade {
     })
 
     this.slots = new SlotRegistry(ctx.root)
+    this.generations = new GenerationSlotRegistry()
     this._planner = new FactorTransitionPlanner(ctx.root, this.slots)
 
     const facade = this
@@ -300,6 +309,11 @@ export class KernelFacade {
   /** Return the latest aggregate {@link TransitionPlan} derived from pending changes. */
   getPendingPlan(): TransitionPlan | undefined {
     return this._planner.getPendingPlan()
+  }
+
+  /** Return a previously computed {@link TransitionPlan} by its `planId`, if known. */
+  getPlan(planId: string): TransitionPlan | undefined {
+    return this._planner.getPlan(planId)
   }
 
   /** Return dynamic shell-core target rules currently registered in the pending ledger. */

@@ -301,9 +301,15 @@ export class ReactLoopAgent implements Agent {
     if (this.phase.kind !== 'running') throw new Error(`agent "${this.id}": pre-step outside running phase`)
     const signal = this.phase.abort.signal
     const claimed = this.inbox.claim(target, position.turn)
-    const hasClaimedHuman = claimed.some(message => message.source.kind === 'user')
+    // Recovered inbox entries from a pre-rollout generation may lack a source.
+    // Treat those as non-human notices instead of crashing before the first step.
+    const sourceKindOf = (message: UserMessage): unknown => {
+      const source: unknown = message.source
+      return typeof source === 'object' && source !== null && 'kind' in source ? source.kind : undefined
+    }
+    const hasClaimedHuman = claimed.some(message => sourceKindOf(message) === 'user')
     const wakingMessageIds: string[] = position.step === 1 && (target === 'next-turn' || !hasClaimedHuman)
-      ? claimed.filter(message => message.source.kind !== 'user').map(message => String(message.id))
+      ? claimed.filter(message => sourceKindOf(message) !== 'user').map(message => String(message.id))
       : []
     const selection = this.model.current()
     if (selection === undefined) {
@@ -313,7 +319,7 @@ export class ReactLoopAgent implements Agent {
     try {
       const assembly = await this.loopCtx.systemPrompt.assemble({ ...assembleContextFor(this, signal), modelSelection: selection, toolSet })
       signal.throwIfAborted()
-      const decision = await this.dispatch.waterfall(
+      const rawDecision: unknown = await this.dispatch.waterfall(
         'agent/pre-step', { messages: claimed, ...position, signal, modelSelection: selection },
         (): Promise<PreStepDecision> => {
           const sections = renderContextSections(assembly)
@@ -325,6 +331,17 @@ export class ReactLoopAgent implements Agent {
         },
       )
       signal.throwIfAborted()
+      if (
+        typeof rawDecision !== 'object'
+        || rawDecision === null
+        || !('kind' in rawDecision)
+        || (rawDecision.kind !== 'enter' && rawDecision.kind !== 'reject')
+      ) {
+        throw new Error(
+          `agent "${this.id}": agent/pre-step waterfall returned an invalid decision (a listener likely omitted return next())`,
+        )
+      }
+      const decision = rawDecision as PreStepDecision
       if (decision.kind === 'reject') {
         toolSet.dispose()
         return decision
@@ -543,11 +560,11 @@ export class ReactLoopAgent implements Agent {
         const lineage =
           this.session.header.parentSession !== undefined || this.session.header.isSeeded
             ? {
-                ...(this.session.header.parentSession !== undefined
-                  ? { parentSessionId: this.session.header.parentSession }
-                  : {}),
-                ...(this.session.header.isSeeded ? { isSeeded: true } : {}),
-              }
+              ...(this.session.header.parentSession !== undefined
+                ? { parentSessionId: this.session.header.parentSession }
+                : {}),
+              ...(this.session.header.isSeeded ? { isSeeded: true } : {}),
+            }
             : undefined
         const prepared = await contextProvider.prepareStep({
           sessionId: this.session.id,

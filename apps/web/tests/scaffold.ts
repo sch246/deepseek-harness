@@ -448,14 +448,26 @@ export interface LaunchOptions {
   }
   /** Reuse an existing harness home so a second Host can verify user settings across origins. */
   harnessHome?: string
+  /** Reuse an existing workspace directory so a second Host generation shares `.dsh-storages` and cwd; caller owns cleanup. */
+  workspaceCwd?: string
+  /** Reuse an existing session persistence root so a second Host generation shares JSONL transcripts and `session.lock`; caller owns cleanup. */
+  persistenceRoot?: string
 }
 
-/** Dispose the booted tree and remove both owned temp roots, reporting every independent cleanup failure. */
-async function cleanupScaffoldWorld(ctx: Context, workspaceCwd: string, persistenceRoot: string): Promise<unknown[]> {
+/** Dispose the booted tree and remove owned temp roots, reporting every independent cleanup failure. */
+async function cleanupScaffoldWorld(
+  ctx: Context,
+  workspaceCwd: string | undefined,
+  persistenceRoot: string | undefined,
+): Promise<unknown[]> {
   const failures: unknown[] = []
   await Promise.resolve(ctx.fiber.dispose()).catch((error: unknown) => failures.push(error))
-  await rm(workspaceCwd, { recursive: true, force: true }).catch((error: unknown) => failures.push(error))
-  await rm(persistenceRoot, { recursive: true, force: true }).catch((error: unknown) => failures.push(error))
+  if (workspaceCwd !== undefined) {
+    await rm(workspaceCwd, { recursive: true, force: true }).catch((error: unknown) => failures.push(error))
+  }
+  if (persistenceRoot !== undefined) {
+    await rm(persistenceRoot, { recursive: true, force: true }).catch((error: unknown) => failures.push(error))
+  }
   return failures
 }
 
@@ -521,7 +533,10 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
     if (paddingLength < 0) throw new Error('compaction snapshot temporary root exceeds its fixed cwd text length')
     workspacePrefix += '-'.repeat(paddingLength)
   }
-  const workspaceCwd = await realpath(await mkdtemp(join(workspaceParent, workspacePrefix)))
+  const ownsWorkspaceCwd = options.workspaceCwd === undefined
+  const workspaceCwd = ownsWorkspaceCwd
+    ? await realpath(await mkdtemp(join(workspaceParent, workspacePrefix)))
+    : await realpath(options.workspaceCwd!)
   // Isolated harness home: the settings/credentials rows resolve $DSH_HOME
   // paths at load, and an in-process boot must NEVER touch the developer's
   // real ~/.dsh document or credential file.
@@ -554,12 +569,17 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
     }
   }
   Object.assign(process.env, skillRootEnvironment)
+  const ownsPersistenceRoot = options.persistenceRoot === undefined
   let persistenceRoot: string
   try {
-    persistenceRoot = await mkdtemp(join(tmpdir(), 'dsh-web-e2e-sessions-'))
+    persistenceRoot = ownsPersistenceRoot
+      ? await mkdtemp(join(tmpdir(), 'dsh-web-e2e-sessions-'))
+      : options.persistenceRoot!
   } catch (error) {
     const failures: unknown[] = [error]
-    await rm(workspaceCwd, { recursive: true, force: true }).catch((cleanupError: unknown) => failures.push(cleanupError))
+    if (ownsWorkspaceCwd) {
+      await rm(workspaceCwd, { recursive: true, force: true }).catch((cleanupError: unknown) => failures.push(cleanupError))
+    }
     restoreSkillRootEnvironment()
     if (failures.length > 1) throw new AggregateError(failures, 'web scaffold temp-root setup failed')
     throw error
@@ -930,22 +950,28 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
       baseUrl = `http://${publicHost}:${String(publicProxy.port)}${publicPrefix}`
     }
     authenticatedUrl = ctx.connection.authenticatedUrl(baseUrl)
-    // Chromium resolves *.localhost itself; Node may not. Both scaffold
-    // listeners bind loopback, including the optional prefix proxy.
-    const loginUrl = new URL(authenticatedUrl)
-    loginUrl.hostname = '127.0.0.1'
-    const login = await fetch(loginUrl, { redirect: 'manual' })
-    const setCookie = login.headers.get('set-cookie')
-    if (login.status !== 303 || login.headers.get('location') !== './' || setCookie === null) {
-      throw new Error('web e2e scaffold: browser token exchange did not return its session cookie')
-    }
-    cookieHeader = setCookie.split(';', 1)[0] ?? ''
-    if (cookieHeader.length === 0) {
-      throw new Error('web e2e scaffold: browser token exchange returned an empty session cookie')
+    if (authenticatedUrl !== baseUrl) {
+      // Chromium resolves *.localhost itself; Node may not. Both scaffold
+      // listeners bind loopback, including the optional prefix proxy.
+      const loginUrl = new URL(authenticatedUrl)
+      loginUrl.hostname = '127.0.0.1'
+      const login = await fetch(loginUrl, { redirect: 'manual' })
+      const setCookie = login.headers.get('set-cookie')
+      if (login.status !== 303 || login.headers.get('location') !== './' || setCookie === null) {
+        throw new Error('web e2e scaffold: browser token exchange did not return its session cookie')
+      }
+      cookieHeader = setCookie.split(';', 1)[0] ?? ''
+      if (cookieHeader.length === 0) {
+        throw new Error('web e2e scaffold: browser token exchange returned an empty session cookie')
+      }
     }
   } catch (error) {
     if (process.cwd() !== originalCwd) process.chdir(originalCwd)
-    const cleanupFailures = await cleanupScaffoldWorld(ctx, workspaceCwd, persistenceRoot)
+    const cleanupFailures = await cleanupScaffoldWorld(
+      ctx,
+      ownsWorkspaceCwd ? workspaceCwd : undefined,
+      ownsPersistenceRoot ? persistenceRoot : undefined,
+    )
     if (publicProxy !== undefined) {
       await publicProxy.close().catch((closeError: unknown) => cleanupFailures.push(closeError))
     }
@@ -969,7 +995,7 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
     persistenceRoot,
     hostFetch(path: string, init: RequestInit = {}): Promise<Response> {
       const headers = new Headers(init.headers)
-      headers.set('cookie', cookieHeader)
+      if (cookieHeader.length > 0) headers.set('cookie', cookieHeader)
       return fetch(new URL(path, baseUrl), { ...init, headers })
     },
     // Barrier stack: the in-process turn/end identifies the session, its
@@ -1021,7 +1047,11 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
       }
       try {
         stopObservingSessions()
-        failures.push(...await cleanupScaffoldWorld(ctx, workspaceCwd, persistenceRoot))
+        failures.push(...await cleanupScaffoldWorld(
+          ctx,
+          ownsWorkspaceCwd ? workspaceCwd : undefined,
+          ownsPersistenceRoot ? persistenceRoot : undefined,
+        ))
         if (publicProxy !== undefined) {
           try {
             await publicProxy.close()

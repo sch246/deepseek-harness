@@ -158,6 +158,7 @@ export class ConversationController extends Service implements IConversation {
   /** Live upload state per draft that uploads when added: every file draft and every uploaded image draft. */
   readonly fileUploads: SnapshotStore<Record<string, DraftFileUpload>> = createSnapshotStore<Record<string, DraftFileUpload>>({})
   private readonly draftAttachments = new Map<DraftAttachmentId, ComposerAttachment>()
+  private readonly draftUploadTargets = new Map<DraftAttachmentId, SessionId>()
   private readonly fileUploadOperations = new Map<DraftAttachmentId, {
     readonly controller: AbortController
     readonly done: Promise<void>
@@ -186,6 +187,25 @@ export class ConversationController extends Service implements IConversation {
     this.input = config.input
     this.blocks = config.blocks
     this.maxConcurrentFileUploads = config.maxConcurrentFileUploads
+    // Host staged-file receipts live in process memory (`WeakMap<Session, ...>`),
+    // so when the WebSocket reconnects to a new Host generation, re-stage any
+    // draft attachments proactively using their browser-owned File handles.
+    const connection = (ctx.get('connection' as never) as {
+      readonly generation?: {
+        getSnapshot(): unknown
+        subscribe(listener: () => void): () => void
+      }
+    } | undefined)
+    if (connection?.generation !== undefined) {
+      let lastGeneration = connection.generation.getSnapshot()
+      ctx.effect(() => connection.generation!.subscribe(() => {
+        const nextGeneration = connection.generation!.getSnapshot()
+        if (nextGeneration === undefined) return
+        const reconnected = lastGeneration !== undefined && nextGeneration !== lastGeneration
+        lastGeneration = nextGeneration
+        if (reconnected) this.restageDraftUploadsAfterReconnect()
+      }), 'conversation draft restage on reconnect')
+    }
     ctx.effect(() => async () => {
       const operations = [...this.fileUploadOperations.values()]
       for (const operation of operations) operation.controller.abort()
@@ -196,6 +216,7 @@ export class ConversationController extends Service implements IConversation {
         if (attachment.kind === 'image') revokePreview(attachment.previewUrl)
       }
       this.draftAttachments.clear()
+      this.draftUploadTargets.clear()
       this.fileUploads.set({})
     }, 'conversation draft attachments')
   }
@@ -268,50 +289,77 @@ export class ConversationController extends Service implements IConversation {
         },
       }
       : { type: 'file' as const, value: storedFileOf(attachment) })
-    const serializeAttachments = (): Promise<Parameters<SessionFace['prompt']>[0]> => Promise.all(
-      attachments.map(async (attachment) => {
-        if (attachment.kind === 'file') return { type: 'file' as const, receiptId: uploadFor(attachment).receiptId }
-        const receiptId = imageReceipts.get(attachment.id)
-        return receiptId === undefined
-          ? { type: 'image' as const, ...await this.encodeImage(attachment.file) }
-          : { type: 'file' as const, receiptId }
-      }),
-    )
-    // The composer owns the attachments until the Host accepts the prompt.
-    const ownership = { accepted: false, retiredUnobserved: false }
-    const acceptance = Promise.withResolvers<undefined>()
-    const submission = session.beginSubmission({
-      mode,
-      text,
-      attachments: pendingAttachments,
-      onAccept: () => {
-        ownership.accepted = true
-        accept?.()
-        acceptance.resolve(undefined)
-      },
-      onRetire: (settlement) => {
-        if (settlement.reason === 'observed') this.settleSubmittedAttachments(session.sessionId, attachments, settlement)
-        else if (ownership.accepted) this.releaseDraftAttachments(attachments)
-        else ownership.retiredUnobserved = true
-      },
-    })
-    let content: Parameters<SessionFace['prompt']>[0]
-    try {
-      await nextPaint()
-      const uploaded = await serializeAttachments()
-      content = [...uploaded, ...(text === '' ? [] : [{ type: 'text' as const, text }])]
-    } catch (error) {
-      submission.abandon()
-      throw error
+
+    const attemptSubmit = async (): Promise<{ kind: 'success' } | { kind: 'error'; error?: unknown }> => {
+      const currentUploads = this.fileUploads.getSnapshot()
+      const currentUploadFor = (attachment: ComposerAttachment): Extract<DraftFileUpload, { status: 'ready' }> => {
+        const upload = currentUploads[attachment.id]
+        if (upload === undefined || upload.status !== 'ready') {
+          throw new Error('conversation.sendSession: one or more files have not finished uploading')
+        }
+        return upload
+      }
+      const serializeAttachments = (): Promise<Parameters<SessionFace['prompt']>[0]> => Promise.all(
+        attachments.map(async (attachment) => {
+          if (attachment.kind === 'file') return { type: 'file' as const, receiptId: currentUploadFor(attachment).receiptId }
+          if (currentUploads[attachment.id] !== undefined) {
+            return { type: 'file' as const, receiptId: currentUploadFor(attachment).receiptId }
+          }
+          return { type: 'image' as const, ...await this.encodeImage(attachment.file) }
+        }),
+      )
+      // The composer owns the attachments until the Host accepts the prompt.
+      const ownership = { accepted: false, retiredUnobserved: false }
+      const acceptance = Promise.withResolvers<undefined>()
+      const submission = session.beginSubmission({
+        mode,
+        text,
+        attachments: pendingAttachments,
+        onAccept: () => {
+          ownership.accepted = true
+          accept?.()
+          acceptance.resolve(undefined)
+        },
+        onRetire: (settlement) => {
+          if (settlement.reason === 'observed') this.settleSubmittedAttachments(session.sessionId, attachments, settlement)
+          else if (ownership.accepted) this.releaseDraftAttachments(attachments)
+          else ownership.retiredUnobserved = true
+        },
+      })
+      let content: Parameters<SessionFace['prompt']>[0]
+      try {
+        await nextPaint()
+        const uploaded = await serializeAttachments()
+        content = [...uploaded, ...(text === '' ? [] : [{ type: 'text' as const, text }])]
+      } catch (error) {
+        submission.abandon()
+        throw error
+      }
+      // An Inbox row can show the acceptance before the receipt; a receipt that fails afterwards changes
+      // nothing here because the Host already holds the message.
+      const result = await Promise.race([session.prompt(content, mode, signal, submission.requestId), acceptance.promise])
+      if (result !== undefined && !result.ok) return { kind: 'error', error: result.error }
+      ownership.accepted = true
+      // An accepted prompt whose echo already retired unobserved, as when its queue entry was removed.
+      if (ownership.retiredUnobserved) this.releaseDraftAttachments(attachments)
+      return { kind: 'success' }
     }
-    // An Inbox row can show the acceptance before the receipt; a receipt that fails afterwards changes
-    // nothing here because the Host already holds the message.
-    const result = await Promise.race([session.prompt(content, mode, signal, submission.requestId), acceptance.promise])
-    if (result !== undefined && !result.ok) return { kind: 'error' }
-    ownership.accepted = true
-    // An accepted prompt whose echo already retired unobserved, as when its queue entry was removed.
-    if (ownership.retiredUnobserved) this.releaseDraftAttachments(attachments)
-    return { kind: 'success' }
+
+    const first = await attemptSubmit()
+    if (first.kind === 'success') return { kind: 'success' }
+    // If the Host restarted or evicted in-memory staged receipts (`FILE_NOT_STAGED`),
+    // transparently re-stage the browser-held File objects once and retry submission.
+    const stagedAttachments = attachments.filter(attachment =>
+      attachment.kind === 'file' || imageReceipts.has(attachment.id),
+    )
+    if (stagedAttachments.length > 0 && !isAborted(signal) && isFileNotStagedError(first.error)) {
+      const restaged = await this.restageAttachmentsAndWait(session.sessionId, stagedAttachments, signal)
+      if (restaged && !isAborted(signal)) {
+        const retry = await attemptSubmit()
+        if (retry.kind === 'success') return { kind: 'success' }
+      }
+    }
+    return { kind: 'error' }
   }
 
   /**
@@ -375,6 +423,7 @@ export class ConversationController extends Service implements IConversation {
   }
 
   private beginFileUpload(sessionId: SessionId, attachment: ComposerAttachment): void {
+    this.draftUploadTargets.set(attachment.id, sessionId)
     this.fileUploadOperations.get(attachment.id)?.controller.abort()
     const controller = new AbortController()
     this.fileUploads.update((draft) => {
@@ -509,8 +558,56 @@ export class ConversationController extends Service implements IConversation {
     this.dropUpload(id)
   }
 
+  /** Re-stage draft attachments whose receipts belonged to a previous Host generation. */
+  private restageDraftUploadsAfterReconnect(): void {
+    const uploads = this.fileUploads.getSnapshot()
+    for (const [id, sessionId] of [...this.draftUploadTargets]) {
+      const attachment = this.draftAttachments.get(id)
+      if (attachment === undefined) {
+        this.draftUploadTargets.delete(id)
+        continue
+      }
+      const upload = uploads[id]
+      // Skip permanent Host validation refusals; retrying identical bytes cannot succeed.
+      if (upload?.status === 'error' && upload.reason !== undefined) continue
+      if (upload?.status === 'ready' || upload?.status === 'error') {
+        this.beginFileUpload(sessionId, attachment)
+      }
+    }
+  }
+
+  /** Re-stage a set of draft attachments and await completion before retrying prompt admission. */
+  private async restageAttachmentsAndWait(
+    sessionId: SessionId,
+    attachments: readonly ComposerAttachment[],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const completions: Promise<void>[] = []
+    for (const attachment of attachments) {
+      if (!this.draftAttachments.has(attachment.id)) return false
+      this.beginFileUpload(sessionId, attachment)
+      const op = this.fileUploadOperations.get(attachment.id)
+      if (op !== undefined) completions.push(op.done)
+    }
+    if (isAborted(signal)) return false
+    if (signal === undefined) {
+      await Promise.all(completions)
+    } else {
+      await Promise.race([
+        Promise.all(completions),
+        new Promise<void>((resolve) => {
+          signal.addEventListener('abort', () => { resolve() }, { once: true })
+        }),
+      ])
+    }
+    if (isAborted(signal)) return false
+    const uploads = this.fileUploads.getSnapshot()
+    return attachments.every(attachment => uploads[attachment.id]?.status === 'ready')
+  }
+
   /** Abort one draft's active upload and drop its upload state. */
   private dropUpload(id: DraftAttachmentId): void {
+    this.draftUploadTargets.delete(id)
     const operation = this.fileUploadOperations.get(id)
     this.fileUploadOperations.delete(id)
     operation?.controller.abort()
@@ -605,6 +702,7 @@ export class ConversationController extends Service implements IConversation {
         continue
       }
       this.draftAttachments.delete(attachment.id)
+      this.draftUploadTargets.delete(attachment.id)
       this.forgetUpload(attachment.id)
       if (ref !== undefined && 'mediaType' in ref
         && uiConversation?.seedImageUrl(sessionId, ref, attachment.previewUrl) === true) continue
@@ -645,4 +743,16 @@ export function isImageMediaType(value: string): boolean {
 
 function revokePreview(url: string): void {
   if (url.startsWith('blob:')) URL.revokeObjectURL(url)
+}
+
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true
+}
+
+function isFileNotStagedError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const candidate = error as { readonly code?: unknown; readonly details?: unknown }
+  if (candidate.code !== 'session/attachment-invalid') return false
+  const details = candidate.details as { readonly reason?: unknown } | undefined
+  return details?.reason === 'FILE_NOT_STAGED'
 }

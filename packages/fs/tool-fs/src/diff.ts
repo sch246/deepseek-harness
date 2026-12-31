@@ -6,9 +6,89 @@
 
 import { structuredPatch } from 'diff'
 import type { FileDiff } from '@deepseek-ai/dsh-tools'
+import { READ_MAX_LINE_LENGTH } from './read-render.ts'
 
 /** Context lines shown on each side of an applied hunk. */
 export const DIFF_CONTEXT = 3
+
+/** Maximum numbered lines rendered in a post-mutation confirmation window. */
+export const MUTATION_PREVIEW_MAX_LINES = 40
+
+function splitFileLines(text: string): string[] {
+  if (text.length === 0) return []
+  const normalized = text.replace(/\r\n/g, '\n')
+  const trimmed = normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized
+  return trimmed.length === 0 && normalized === '\n' ? [''] : trimmed.split('\n')
+}
+
+function truncatePreviewLine(line: string, maxLineLength: number): string {
+  return line.length > maxLineLength ? `${line.slice(0, maxLineLength)}... (line truncated to ${maxLineLength} chars)` : line
+}
+
+/**
+ * Render a compact 1-based line-numbered confirmation window (`N: text`) after an edit or write.
+ * For overwrites/edits, shows `±DIFF_CONTEXT` lines around changed hunks; for creates, shows the
+ * leading lines. Always capped at `maxLines` (default 40) so mutations never bloat context.
+ */
+export function formatMutationWindow(
+  before: string | null,
+  after: string,
+  options?: { contextLines?: number; maxLines?: number; maxLineLength?: number },
+): string {
+  const contextLines = options?.contextLines ?? DIFF_CONTEXT
+  const maxLines = options?.maxLines ?? MUTATION_PREVIEW_MAX_LINES
+  const maxLineLength = options?.maxLineLength ?? READ_MAX_LINE_LENGTH
+  const afterLines = splitFileLines(after)
+  const totalLines = afterLines.length
+  if (totalLines === 0) return ''
+
+  let ranges: [number, number][]
+  if (before === null) {
+    ranges = [[1, Math.min(totalLines, maxLines)]]
+  } else {
+    const patch = structuredPatch('', '', before, after, undefined, undefined, { context: contextLines })
+    if (patch.hunks.length === 0) return ''
+    const rawRanges: [number, number][] = patch.hunks.map((hunk) => {
+      if (hunk.newLines <= 0) {
+        const anchor = Math.max(1, Math.min(totalLines, hunk.newStart || 1))
+        return [Math.max(1, anchor - contextLines), Math.min(totalLines, anchor + contextLines)]
+      }
+      const start = Math.max(1, hunk.newStart)
+      const end = Math.min(totalLines, hunk.newStart + hunk.newLines - 1)
+      return [start, Math.max(start, end)]
+    })
+    ranges = []
+    for (const [start, end] of rawRanges.sort((a, b) => a[0] - b[0])) {
+      const last = ranges.at(-1)
+      if (last && start <= last[1] + 1) last[1] = Math.max(last[1], end)
+      else ranges.push([start, end])
+    }
+  }
+
+  const out: string[] = []
+  let emitted = 0
+  let clipped = false
+  for (let i = 0; i < ranges.length; i++) {
+    const [start, end] = ranges[i]!
+    if (i > 0) out.push('...')
+    for (let lineNo = start; lineNo <= end; lineNo++) {
+      if (emitted >= maxLines) {
+        clipped = true
+        break
+      }
+      out.push(`${lineNo}: ${truncatePreviewLine(afterLines[lineNo - 1] ?? '', maxLineLength)}`)
+      emitted++
+    }
+    if (clipped) break
+  }
+
+  if (before === null && totalLines > emitted) {
+    out.push(`... (${totalLines - emitted} more lines, total ${totalLines} lines)`)
+  } else if (clipped) {
+    out.push(`... (preview capped at ${maxLines} lines, total ${totalLines} lines)`)
+  }
+  return out.join('\n')
+}
 
 /**
  * The `write`/`edit` tools' private `tool/result` `meta` payload: the applied

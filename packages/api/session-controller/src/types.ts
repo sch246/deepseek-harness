@@ -197,6 +197,11 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'session/agent-busy': { readonly reason: string }
     'session/invalid-time-zone': { readonly value: string }
     'session/workspace-attach-failed': { readonly sessionId: SessionId; readonly workspaceId: string }
+    /** This host generation is draining during a blue-green rollout and refuses new sessions or uncertain archive verification. */
+    'session/host-draining': {
+      readonly operation: 'create' | 'fork' | 'archive'
+      readonly sessionId?: SessionId
+    }
     'agent-preset/conflict': {
       readonly sessionId: SessionId
       readonly requestedPreset: string

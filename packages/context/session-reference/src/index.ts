@@ -126,7 +126,18 @@ export class SessionReferenceResolver extends TypertRemoteService {
       )
     }
     ctx.on('agent/pre-step', async ({ agent, signal, modelSelection }, next): Promise<PreStepDecision> => {
-      const decision = await next()
+      const rawDecision: unknown = await next()
+      if (
+        typeof rawDecision !== 'object'
+        || rawDecision === null
+        || !('kind' in rawDecision)
+        || (rawDecision.kind !== 'enter' && rawDecision.kind !== 'reject')
+      ) {
+        throw new Error(
+          'session-reference: agent/pre-step waterfall returned an invalid decision (a listener likely omitted return next())',
+        )
+      }
+      const decision = rawDecision as PreStepDecision
       if (decision.kind === 'reject') return decision
       return {
         ...decision,
@@ -151,7 +162,10 @@ export class SessionReferenceResolver extends TypertRemoteService {
     signal: AbortSignal,
   ): Promise<UserMessage[]> {
     const prepared = await Promise.all(messages.map(async (message): Promise<UserMessage[]> => {
-      if (message.source.kind !== 'user') return [message]
+      // Recovered inbox messages from older session formats may omit `source`.
+      // Treat them safely instead of crashing before `step/start` is emitted.
+      const source: unknown = message.source
+      if (typeof source !== 'object' || source === null || !('kind' in source) || source.kind !== 'user') return [message]
       const references: SessionReferenceInput[] = []
       const content = message.content.map((block): ContentBlock => {
         if (block.type !== 'text') return block

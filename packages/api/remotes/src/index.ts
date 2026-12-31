@@ -3,6 +3,7 @@
 import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { GatewayEpoch, GatewayGenId } from '@deepseek-ai/dsh-client-connection'
 import type {
   TypertRemoteEventDispatch,
   TypertRemoteEventInvocation,
@@ -37,10 +38,30 @@ export type { ApiRemoteForwardedEvent } from './types.ts'
 /** Required Host service: the Gateway owns the physical Remote stream mux. */
 export const inject = ['typertGateway']
 
+function parseGatewayEpoch(value: unknown): GatewayEpoch | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > 128 || /[\r\n\0]/.test(trimmed)) return undefined
+  return trimmed as GatewayEpoch
+}
+
+function parseGatewayGenId(value: unknown): GatewayGenId | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > 16 || !/^[1-9]\d*$/.test(trimmed)) return undefined
+  return trimmed as GatewayGenId
+}
+
 /** Host plugin body registering this application's selected Cordis event source. */
 export function apply(ctx: Context): void {
+  const gatewayEpoch = parseGatewayEpoch(process.env.DSH_GATEWAY_EPOCH)
+  const gatewayGenId = parseGatewayGenId(process.env.DSH_GENERATION_ID)
   ctx.effect(
-    () => ctx.typertGateway.registerRemoteEvents(remoteEventSource(ctx), { home: homedir() }),
+    () => ctx.typertGateway.registerRemoteEvents(remoteEventSource(ctx), {
+      home: homedir(),
+      ...(gatewayEpoch === undefined ? {} : { gatewayEpoch }),
+      ...(gatewayGenId === undefined ? {} : { gatewayGenId }),
+    }),
     'api-remotes: forwarded Cordis event source',
   )
 }

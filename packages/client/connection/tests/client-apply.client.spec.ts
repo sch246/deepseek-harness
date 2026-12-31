@@ -625,4 +625,245 @@ describe('connection client apply', () => {
     }
   })
 
+  it('reconnects WS once on gateway generation cutover or forward x-dsh-gen, ignoring cross-gen, stale, and 5xx headers', async () => {
+    ;(globalThis as Win).location = { hostname: 'localhost' }
+    const handle = await mount()
+    const probe = installGeneration(handle)
+    const reconnects = vi.fn()
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const original = globalThis.fetch
+
+    let nextHeaders: Record<string, string> = {}
+    let nextStatus = 200
+    globalThis.fetch = async (_input: URL | RequestInfo, init?: RequestInit) => {
+      if (typeof init?.body !== 'string') throw new TypeError('expected JSON body')
+      const req = JSON.parse(init.body) as { rpcId: string }
+      if (nextStatus >= 500) {
+        return new Response('upstream error', { status: nextStatus, headers: nextHeaders })
+      }
+      return Response.json(
+        { type: 'server-response', rpcId: req.rpcId, result: { ok: true, value: { ok: true } } },
+        { status: nextStatus, headers: nextHeaders },
+      )
+    }
+
+    const loop = handle.start({ onReconnectRequested: reconnects }, {
+      backoffBaseMs: 10,
+      backoffFactor: 2,
+      backoffMaxMs: 40,
+      generationReadyTimeoutMs: 500,
+    })
+    try {
+      await vi.waitFor(() => { expect(handle.generation.getSnapshot()?.id).toBe(1) })
+
+      // 1. Explicit cutover on the very first RPC triggers immediate reconnect once (deduped across repeats).
+      nextStatus = 200
+      nextHeaders = { 'x-dsh-gen': '2', 'x-dsh-gen-cutover': '2' }
+      await handle.rpc.call('/api', 'session/create', { args: {} })
+      await vi.waitFor(() => { expect(handle.generation.getSnapshot()?.id).toBe(2) })
+      expect(reconnects).toHaveBeenCalledTimes(1)
+
+      await handle.rpc.call('/api', 'session/create', { args: {} })
+      expect(reconnects).toHaveBeenCalledTimes(1)
+
+      // 2. Cross-gen response (e.g. Cancel routed to draining Gen 1) is ignored and keeps Gen 2 baseline.
+      nextHeaders = { 'x-dsh-gen': '1', 'x-dsh-gen-cross-gen': '1' }
+      await handle.rpc.call('/api', 'session/cancel', { args: {} })
+      expect(reconnects).toHaveBeenCalledTimes(1)
+
+      // 3. Stale downward x-dsh-gen (late in-flight response from Gen 1) does NOT reconnect.
+      nextHeaders = { 'x-dsh-gen': '1' }
+      await handle.rpc.call('/api', 'session/list', { args: {} })
+      expect(reconnects).toHaveBeenCalledTimes(1)
+
+      // 4. HTTP 5xx does NOT trigger cutover reconnect.
+      nextStatus = 502
+      nextHeaders = { 'x-dsh-gen': '3', 'x-dsh-gen-cutover': '3' }
+      await expect(handle.rpc.call('/api', 'session/list', { args: {} })).rejects.toThrow('HTTP 502')
+      expect(reconnects).toHaveBeenCalledTimes(1)
+
+      // 5. Monotonic forward x-dsh-gen without explicit cutover header (e.g. after binary upload updated cookie) reconnects once.
+      nextStatus = 200
+      nextHeaders = { 'x-dsh-gen': '3' }
+      await handle.rpc.call('/api', 'session/prompt', { args: {} })
+      await vi.waitFor(() => { expect(handle.generation.getSnapshot()?.id).toBe(3) })
+      expect(reconnects).toHaveBeenCalledTimes(2)
+
+      // 6. Unsolicited WS drop/reconnect (e.g. gateway restart resetting genId to 1) clears baseline,
+      //    so Gen 1 establishes fresh baseline without reconnecting, then Gen 2 reconnects cleanly.
+      probe.end()
+      await vi.waitFor(() => { expect(handle.generation.getSnapshot()?.id).toBe(4) })
+      expect(reconnects).toHaveBeenCalledTimes(3)
+
+      nextHeaders = { 'x-dsh-gen': '1' }
+      await handle.rpc.call('/api', 'session/list', { args: {} })
+      expect(reconnects).toHaveBeenCalledTimes(3)
+
+      nextHeaders = { 'x-dsh-gen': '2' }
+      await handle.rpc.call('/api', 'session/list', { args: {} })
+      await vi.waitFor(() => { expect(handle.generation.getSnapshot()?.id).toBe(5) })
+      expect(reconnects).toHaveBeenCalledTimes(4)
+    } finally {
+      globalThis.fetch = original
+      loop.stop()
+      warnSpy.mockRestore()
+    }
+  })
+
+  it('uses authoritative WS host (epoch, genId) for immediate first-HTTP mismatch, ignores reverse-order cutover, handles epoch resets, and attaches route/target headers', async () => {
+    ;(globalThis as Win).location = { hostname: 'localhost' }
+    const handle = await mount()
+    let readyHost: { home: string; gatewayEpoch?: string; gatewayGenId?: string } = {
+      home: '/h',
+      gatewayEpoch: 'ep-1',
+      gatewayGenId: '1',
+    }
+    const source: ConnectionGenerationSource = (signal, ready) => new Promise<void>((resolve) => {
+      ready(readyHost)
+      signal.addEventListener('abort', () => { resolve() }, { once: true })
+    })
+    handle.registerGenerationSource(source)
+
+    const reconnects = vi.fn()
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const original = globalThis.fetch
+    const seenHeaders: Array<Record<string, string>> = []
+    let nextHeaders: Record<string, string> = {}
+    let nextStatus = 200
+    globalThis.fetch = async (_input: URL | RequestInfo, init?: RequestInit) => {
+      if (typeof init?.body !== 'string') throw new TypeError('expected JSON body')
+      seenHeaders.push((init.headers as Record<string, string>) ?? {})
+      const req = JSON.parse(init.body) as { rpcId: string }
+      if (nextStatus >= 500) {
+        return new Response('upstream error', { status: nextStatus, headers: nextHeaders })
+      }
+      return Response.json(
+        { type: 'server-response', rpcId: req.rpcId, result: { ok: true, value: { ok: true } } },
+        { status: nextStatus, headers: nextHeaders },
+      )
+    }
+
+    const loop = handle.start({ onReconnectRequested: reconnects }, {
+      backoffBaseMs: 10,
+      backoffFactor: 2,
+      backoffMaxMs: 40,
+      generationReadyTimeoutMs: 500,
+    })
+    try {
+      await vi.waitFor(() => { expect(handle.generation.getSnapshot()?.id).toBe(1) })
+
+      // 1. Authoritative WS ready (ep-1, gen=1) -> VERY FIRST HTTP returning gen=2 (without cutover header)
+      //    immediately triggers reconnect!
+      readyHost = { home: '/h', gatewayEpoch: 'ep-1', gatewayGenId: '2' }
+      nextHeaders = { 'x-dsh-gen-epoch': 'ep-1', 'x-dsh-gen': '2' }
+      await handle.rpc.call('/api', 'session/prompt', {
+        args: { request: { sessionId: 'sess-alpha' } },
+      })
+      await vi.waitFor(() => { expect(handle.generation.getSnapshot()?.id).toBe(2) })
+      expect(reconnects).toHaveBeenCalledTimes(1)
+      // Attaches x-dsh-route-session (NEVER x-dsh-session-id).
+      expect(seenHeaders[0]?.['x-dsh-route-session']).toBe('sess-alpha')
+      expect(seenHeaders[0]?.['x-dsh-session-id']).toBeUndefined()
+
+      // 2. Forward to gen=3 via external observeGenerationSignal (e.g. file upload transport).
+      readyHost = { home: '/h', gatewayEpoch: 'ep-1', gatewayGenId: '3' }
+      expect(handle.observeGenerationSignal).toBeDefined()
+      handle.observeGenerationSignal?.({ epoch: 'ep-1', genId: '3', crossGen: false })
+      await vi.waitFor(() => { expect(handle.generation.getSnapshot()?.id).toBe(3) })
+      expect(reconnects).toHaveBeenCalledTimes(2)
+
+      // 3. Reverse-order late response carrying explicit cutoverGenId=2 within same ep-1 MUST be ignored.
+      nextHeaders = { 'x-dsh-gen-epoch': 'ep-1', 'x-dsh-gen': '2', 'x-dsh-gen-cutover': '2' }
+      await handle.rpc.call('/api', 'dshAcp/setTeamMemberModel', {
+        args: { lead: 'sess-lead', sessionId: 'sess-member', model: 'm1' },
+      })
+      expect(reconnects).toHaveBeenCalledTimes(2)
+      expect(seenHeaders[1]?.['x-dsh-route-session']).toBe('sess-member,sess-lead')
+
+      // 4. Target gen/epoch options forward x-dsh-target-gen & x-dsh-target-epoch for $events/result.
+      nextHeaders = { 'x-dsh-gen-epoch': 'ep-1', 'x-dsh-gen': '1', 'x-dsh-gen-cross-gen': '1' }
+      await handle.rpc.call('/api', '$events/result', { args: { eventId: 'ev-1' } }, undefined, {
+        targetGenId: '1',
+        targetEpoch: 'ep-1',
+      })
+      expect(seenHeaders[2]?.['x-dsh-target-gen']).toBe('1')
+      expect(seenHeaders[2]?.['x-dsh-target-epoch']).toBe('ep-1')
+      expect(reconnects).toHaveBeenCalledTimes(2)
+
+      // 5. Gateway restart changes epoch (ep-2, gen=1 < old gen=3): resets baseline and reconnects cleanly.
+      readyHost = { home: '/h', gatewayEpoch: 'ep-2', gatewayGenId: '1' }
+      nextHeaders = { 'x-dsh-gen-epoch': 'ep-2', 'x-dsh-gen': '1' }
+      await handle.rpc.call('/api', 'session/list', { args: {} })
+      await vi.waitFor(() => { expect(handle.generation.getSnapshot()?.id).toBe(4) })
+      expect(reconnects).toHaveBeenCalledTimes(3)
+
+      // 6. Synthetic 502 without x-dsh-gen and upstream 500 with x-dsh-gen do not reconnect.
+      nextStatus = 502
+      nextHeaders = {}
+      await expect(handle.rpc.call('/api', 'session/list', { args: {} })).rejects.toThrow('HTTP 502')
+      nextStatus = 500
+      nextHeaders = { 'x-dsh-gen-epoch': 'ep-2', 'x-dsh-gen': '2' }
+      await expect(handle.rpc.call('/api', 'session/list', { args: {} })).rejects.toThrow('HTTP 500')
+      expect(reconnects).toHaveBeenCalledTimes(3)
+    } finally {
+      globalThis.fetch = original
+      loop.stop()
+      warnSpy.mockRestore()
+    }
+  })
+
+  it('triggers immediate reconnect when observeWsGeneration reports a WS behind an earlier HTTP generation and validates branded generation ids', async () => {
+    const { parseGatewayEpoch, parseGatewayGenId } = await import('../src/rpc.ts')
+    expect(parseGatewayEpoch('ep-1')).toBe('ep-1')
+    expect(parseGatewayEpoch('   ')).toBeUndefined()
+    expect(parseGatewayEpoch(null)).toBeUndefined()
+    expect(parseGatewayGenId('42')).toBe('42')
+    expect(parseGatewayGenId('0')).toBeUndefined()
+    expect(parseGatewayGenId('-1')).toBeUndefined()
+    expect(parseGatewayGenId('abc')).toBeUndefined()
+
+    ;(globalThis as Win).location = { hostname: 'localhost' }
+    const handle = await mount()
+    // Simulate a legacy-compatible Frame 1 ready (home only) followed by delayed Frame 2
+    // observeWsGeneration AFTER an HTTP response from Gen 2 already landed.
+    const source: ConnectionGenerationSource = (signal, ready) => new Promise<void>((resolve) => {
+      ready({ home: '/h' })
+      signal.addEventListener('abort', () => { resolve() }, { once: true })
+    })
+    handle.registerGenerationSource(source)
+
+    const reconnects = vi.fn()
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const original = globalThis.fetch
+    globalThis.fetch = async (_input: URL | RequestInfo, init?: RequestInit) => {
+      if (typeof init?.body !== 'string') throw new TypeError('expected JSON body')
+      const req = JSON.parse(init.body) as { rpcId: string }
+      return Response.json(
+        { type: 'server-response', rpcId: req.rpcId, result: { ok: true, value: { ok: true } } },
+        { status: 200, headers: { 'x-dsh-gen-epoch': 'ep-race', 'x-dsh-gen': '2' } },
+      )
+    }
+    const loop = handle.start({ onReconnectRequested: reconnects }, {
+      backoffBaseMs: 10,
+      backoffFactor: 2,
+      backoffMaxMs: 40,
+      generationReadyTimeoutMs: 500,
+    })
+    try {
+      await vi.waitFor(() => { expect(handle.generation.getSnapshot()?.id).toBe(1) })
+      // First HTTP lands from Gen 2 before Frame 2 arrives -> establishes fallback baseline without reconnect yet.
+      await handle.rpc.call('/api', 'session/list', { args: {} })
+      expect(reconnects).toHaveBeenCalledTimes(0)
+
+      // Frame 2 now reveals the open WS is actually attached to Gen 1 -> immediately reconnects!
+      handle.observeWsGeneration?.(parseGatewayEpoch('ep-race'), parseGatewayGenId('1')!)
+      await vi.waitFor(() => { expect(handle.generation.getSnapshot()?.id).toBe(2) })
+      expect(reconnects).toHaveBeenCalledTimes(1)
+    } finally {
+      globalThis.fetch = original
+      loop.stop()
+      warnSpy.mockRestore()
+    }
+  })
+
 })

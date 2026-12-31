@@ -228,8 +228,11 @@ export function registerKernelConsoleHttpRoutes(connection, { service }) {
         draining: Boolean(kernelInfo.draining),
         drainedAt: kernelInfo.drainedAt ?? null,
         gatewayEnabled: Boolean(kernelInfo.gatewayEnabled),
+        coreServicesReady: kernelInfo.coreServicesReady ?? null,
+        missingCoreServices: kernelInfo.missingCoreServices ?? [],
         liveSlotServices: kernelInfo.liveSlotServices,
         liveSlots: kernelInfo.liveSlots,
+        generationSlots: kernelInfo.generationSlots ?? [],
         pendingChanges: kernelInfo.pendingChanges,
         pendingPlan: kernelInfo.pendingPlan,
         failedEntries: kernelInfo.failedEntries ?? [],
@@ -336,6 +339,8 @@ export function registerKernelConsoleHttpRoutes(connection, { service }) {
       pid: kernelInfo.pid ?? process.pid,
       draining: Boolean(kernelInfo.draining),
       drainedAt: kernelInfo.drainedAt ?? null,
+      coreServicesReady: kernelInfo.coreServicesReady ?? null,
+      missingCoreServices: kernelInfo.missingCoreServices ?? [],
       drainStatusOk: drainStatus.ok,
       runningSessions: drainStatus.ok ? drainStatus.runningSessions : null,
       ...(drainStatus.ok ? {} : { drainStatusError: drainStatus.error }),
@@ -364,8 +369,10 @@ export function registerKernelConsoleHttpRoutes(connection, { service }) {
     return jsonResponse(drainStatus, drainStatus.ok ? 200 : (drainStatus.statusCode || 503))
   })
 
-  // POST /api/dsh-kernel-console.internal.drain
-  mount('/api/dsh-kernel-console.internal.drain', ['POST'], async (req) => {
+  // POST /api/dsh-kernel-console.internal.probe-prestep
+  // Zero-LLM, zero-side-effect in-process verification that the `agent/pre-step`
+  // waterfall chain forwards `next()` and returns a valid PreStepDecision across all loaded plugins.
+  mount('/api/dsh-kernel-console.internal.probe-prestep', ['POST'], async (req) => {
     const expectedToken = (process.env.DSH_GEN_CONTROL_TOKEN || '').trim()
     const providedToken = (req.headers.get(GEN_CONTROL_TOKEN_HEADER) || '').trim()
     if (!expectedToken || !providedToken || !constantTimeEquals(providedToken, expectedToken)) {
@@ -380,10 +387,171 @@ export function registerKernelConsoleHttpRoutes(connection, { service }) {
         403,
       )
     }
+    const result = await service.probePreStepWaterfall()
+    return jsonResponse(result, result.ok ? 200 : 503)
+  })
+
+  const requireGenControlToken = (req) => {
+    const expectedToken = (process.env.DSH_GEN_CONTROL_TOKEN || '').trim()
+    const providedToken = (req.headers.get(GEN_CONTROL_TOKEN_HEADER) || '').trim()
+    if (!expectedToken || !providedToken || !constantTimeEquals(providedToken, expectedToken)) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: {
+            code: 'FORBIDDEN_CONTROL',
+            message: 'Invalid or missing generation control token.',
+          },
+        },
+        403,
+      )
+    }
+    return null
+  }
+
+  // POST /api/dsh-kernel-console.internal.drain
+  mount('/api/dsh-kernel-console.internal.drain', ['POST'], async (req) => {
+    const denied = requireGenControlToken(req)
+    if (denied) return denied
     const body = await readJsonBody(req)
     const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : 'gateway-rollout'
-    const result = service.enterDraining({ reason })
-    return jsonResponse(result, 200)
+    const rolloutId = typeof body.rolloutId === 'string' && body.rolloutId.trim() ? body.rolloutId.trim() : null
+    const admissionDrainTimeoutMs =
+      typeof body.admissionDrainTimeoutMs === 'number' && Number.isFinite(body.admissionDrainTimeoutMs)
+        ? body.admissionDrainTimeoutMs
+        : undefined
+    const storageDrainTimeoutMs =
+      typeof body.storageDrainTimeoutMs === 'number' && Number.isFinite(body.storageDrainTimeoutMs)
+        ? body.storageDrainTimeoutMs
+        : undefined
+    const result = await service.enterDraining({
+      reason,
+      rolloutId,
+      ...(admissionDrainTimeoutMs !== undefined ? { admissionDrainTimeoutMs } : {}),
+      ...(storageDrainTimeoutMs !== undefined ? { storageDrainTimeoutMs } : {}),
+    })
+    return jsonResponse(result, result.statusCode || (result.ok ? 200 : 409))
+  })
+
+  // POST /api/dsh-kernel-console.internal.drain-abort
+  mount('/api/dsh-kernel-console.internal.drain-abort', ['POST'], async (req) => {
+    const denied = requireGenControlToken(req)
+    if (denied) return denied
+    const body = await readJsonBody(req)
+    const rolloutId = typeof body.rolloutId === 'string' && body.rolloutId.trim() ? body.rolloutId.trim() : null
+    const result = service.abortDraining({ rolloutId })
+    return jsonResponse(result, result.statusCode || (result.ok ? 200 : 409))
+  })
+
+  // POST /api/dsh-kernel-console.internal.draining-owners
+  // Pushed by the dual-generation gateway to inform the active generation of sessions
+  // still running on live draining generations (for live UI state, tailing, and archive coordination).
+  mount('/api/dsh-kernel-console.internal.draining-owners', ['POST'], async (req) => {
+    const denied = requireGenControlToken(req)
+    if (denied) return denied
+    const body = await readJsonBody(req)
+    const result = service.updateDrainingOwners({
+      sessions: Array.isArray(body.sessions) ? body.sessions : [],
+      uncertain: Boolean(body.uncertain),
+      ports: Array.isArray(body.ports) ? body.ports : [],
+    })
+    return jsonResponse(result, result.statusCode || (result.ok ? 200 : 503))
+  })
+
+  // POST /api/dsh-kernel-console.internal.archive-activity
+  // Invoked by the active generation during `workspace.archiveSession` to discover
+  // active turns, subagent descendants, and background jobs still live on this draining generation.
+  mount('/api/dsh-kernel-console.internal.archive-activity', ['POST'], async (req) => {
+    const denied = requireGenControlToken(req)
+    if (denied) return denied
+    const body = await readJsonBody(req)
+    const result = await service.archiveActivitySession(body.sessionId)
+    return jsonResponse(result, result.ok ? 200 : (result.statusCode || 500))
+  })
+
+  // POST /api/dsh-kernel-console.internal.archive-stop
+  // Invoked by the active generation when `workspace.archiveSession(..., { stopActivity: true })`
+  // archives a session whose active turn/subagents/jobs still live on this draining generation.
+  mount('/api/dsh-kernel-console.internal.archive-stop', ['POST'], async (req) => {
+    const denied = requireGenControlToken(req)
+    if (denied) return denied
+    const body = await readJsonBody(req)
+    const result = await service.archiveStopSession(body.sessionId)
+    return jsonResponse(result, result.ok ? 200 : (result.statusCode || 400))
+  })
+
+  // POST /api/dsh-kernel-console.internal.session-state
+  // Returns live Agent execution, queue, and pending-input state from a retiring owner generation.
+  mount('/api/dsh-kernel-console.internal.session-state', ['POST'], async (req) => {
+    const denied = requireGenControlToken(req)
+    if (denied) return denied
+    const body = await readJsonBody(req)
+    const result = service.getLocalSessionState(body.sessionId)
+    return jsonResponse(result, result.ok ? 200 : (result.statusCode || 400))
+  })
+
+  // POST /api/dsh-kernel-console.internal.session-follow
+  // Streams live committed Session events and optional assistant-stream deltas as NDJSON,
+  // terminating with an exact `handoff` cursor once the retiring owner finishes or disposes.
+  mount('/api/dsh-kernel-console.internal.session-follow', ['POST'], async (req) => {
+    const denied = requireGenControlToken(req)
+    if (denied) return denied
+    const body = await readJsonBody(req)
+    if (typeof body.sessionId !== 'string' || !body.sessionId.trim()) {
+      return jsonResponse(
+        { ok: false, error: { code: 'INVALID_SESSION_ID', message: 'sessionId is required' } },
+        400,
+      )
+    }
+    const stream = service.createLocalSessionFollowStream({
+      sessionId: body.sessionId.trim(),
+      afterSeq: Number.isInteger(body.afterSeq) ? body.afterSeq : -1,
+      assistantStream: body.assistantStream === true,
+      signal: req.signal,
+    })
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'content-type': 'application/x-ndjson; charset=utf-8',
+        'cache-control': 'no-store',
+      },
+    })
+  })
+
+  // POST /api/dsh-kernel-console.internal.remote-events
+  // Streams unsettled and future waterfall remote events (approvals, user questions)
+  // from this retiring generation to the active generation's cross-gen bridge.
+  mount('/api/dsh-kernel-console.internal.remote-events', ['POST'], async (req) => {
+    const denied = requireGenControlToken(req)
+    if (denied) return denied
+    const stream = service.createLocalRemoteEventsStream({ signal: req.signal })
+    if (!stream) {
+      return jsonResponse(
+        { ok: false, error: { code: 'GATEWAY_UNAVAILABLE', message: 'typertGateway cross-gen bridge is unavailable' } },
+        503,
+      )
+    }
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'content-type': 'application/x-ndjson; charset=utf-8',
+        'cache-control': 'no-store',
+      },
+    })
+  })
+
+  // POST /api/dsh-kernel-console.internal.remote-event-result
+  // Receives a bridged browser outcome from the active generation and settles the
+  // corresponding pending waterfall event inside this retiring generation.
+  mount('/api/dsh-kernel-console.internal.remote-event-result', ['POST'], async (req) => {
+    const denied = requireGenControlToken(req)
+    if (denied) return denied
+    const body = await readJsonBody(req)
+    const result = service.receiveLocalRemoteEventResult({
+      eventId: body.eventId,
+      outcome: body.outcome,
+    })
+    return jsonResponse(result, result.statusCode || (result.ok ? 200 : 400))
   })
 
   // GET /api/dsh-kernel-console.graph?scope=host|browser|all&refresh=1
@@ -447,6 +615,8 @@ export function registerKernelConsoleHttpRoutes(connection, { service }) {
       planId: typeof body.planId === 'string' ? body.planId : null,
       selectedChangeIds: Array.isArray(body.selectedChangeIds) ? body.selectedChangeIds : null,
       checkpointPath: typeof body.checkpointPath === 'string' ? body.checkpointPath : null,
+      sourceSessionId: typeof body.sourceSessionId === 'string' ? body.sourceSessionId : null,
+      actor: 'web-ui',
     })
 
     if (!result.ok) {
@@ -544,7 +714,10 @@ export function registerKernelConsoleHttpRoutes(connection, { service }) {
 
     const result = await service.triggerGatewayRollout({
       reason: typeof body.reason === 'string' ? body.reason : 'kernel-console-rollout',
-      graceTimeoutMs: typeof body.graceTimeoutMs === 'number' ? body.graceTimeoutMs : null,
+      graceTimeoutMs: body.graceTimeoutMs !== undefined ? body.graceTimeoutMs : null,
+      drainPolicy: typeof body.drainPolicy === 'string' ? body.drainPolicy : null,
+      sourceSessionId: typeof body.sourceSessionId === 'string' ? body.sourceSessionId : null,
+      actor: 'web-ui',
     })
     if (!result.ok) {
       return jsonResponse({ ok: false, error: result.error }, result.statusCode || 500)

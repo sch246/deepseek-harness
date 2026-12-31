@@ -13,6 +13,31 @@ export interface TransitionDecision {
   readonly value: string
 }
 
+/** Sentinel digest recorded when a pending file is absent from disk (e.g. an unlinked chunk). */
+export const MISSING_FILE_DIGEST = 'missing' as const
+
+/** Per-file SHA-256 hex digest (or {@link MISSING_FILE_DIGEST}) keyed by canonical URL or path. */
+export type FileDigestMap = Readonly<Record<string, string>>
+
+/** One file whose current digest no longer matches its approved digest. */
+export interface DigestMismatch {
+  readonly file: string
+  readonly expected: string
+  readonly actual: string
+}
+
+/** Fail-closed error raised when a transition plan or pending selection no longer matches recorded file digests. */
+export class TransitionDigestMismatchError extends Error {
+  readonly code = 'TRANSITION_DIGEST_MISMATCH'
+  constructor(
+    message: string,
+    readonly mismatches: readonly DigestMismatch[],
+  ) {
+    super(message)
+    this.name = 'TransitionDigestMismatchError'
+  }
+}
+
 /** Input to {@link FactorTransitionPlanner.planTransition}. */
 export interface TransitionPlanRequest {
   /** Changed targets (package names, plugin entry IDs, or service names) in arbitrary order. */
@@ -23,6 +48,10 @@ export interface TransitionPlanRequest {
   readonly shellCoreTargets?: readonly string[]
   /** Optional explicit mapping from target identifier to provided service names. */
   readonly targetServices?: Readonly<Record<string, readonly string[]>>
+  /** Optional per-file content digests bound into `planId` (order-independent). */
+  readonly fileDigests?: FileDigestMap
+  /** Optional pending change IDs bound into this plan. */
+  readonly selectedChangeIds?: readonly string[]
 }
 
 /** One `operation-captured` Activation Slot matched by a transition plan. */
@@ -50,6 +79,12 @@ export interface TransitionPlan {
   readonly protectedConsumers: readonly string[]
   readonly restartedEntries: readonly string[]
   readonly shellRebootTriggers: readonly ShellRebootTrigger[]
+  /** Canonical per-file content digests bound into `planId` when available. */
+  readonly fileDigests?: FileDigestMap
+  /** Deterministic SHA-256 digest over `fileDigests` bound into `planId` when available. */
+  readonly contentDigest?: string
+  /** Sorted pending change IDs bound into this plan when derived from the pending ledger. */
+  readonly selectedChangeIds?: readonly string[]
 }
 
 /** A perceived-but-not-yet-applied change recorded in the pending ledger. */
@@ -58,6 +93,10 @@ export interface PendingChangeRecord {
   readonly target: string
   readonly source: 'hmr' | 'manual' | 'profile'
   readonly files: readonly string[]
+  /** Per-file content digests (URL/path -> sha256 hex or `'missing'`), sorted by key. */
+  readonly fileDigests?: FileDigestMap
+  /** Deterministic SHA-256 digest over `fileDigests` when digests are present. */
+  readonly contentDigest?: string
   readonly detectedAt: number
   readonly metadata?: Readonly<Record<string, unknown>>
 }
@@ -67,6 +106,8 @@ export interface RecordPendingChangeInput {
   readonly target: string
   readonly source?: 'hmr' | 'manual' | 'profile'
   readonly files?: readonly string[]
+  /** Per-file content digests captured when this change was observed. */
+  readonly fileDigests?: FileDigestMap
   readonly metadata?: Readonly<Record<string, unknown>>
   readonly decisions?: readonly TransitionDecision[]
   readonly shellCoreTargets?: readonly string[]
@@ -175,6 +216,55 @@ function canonicalizeDecisions(decisions: readonly TransitionDecision[] = []): T
     dedup.set(key, normalized)
   }
   return [...dedup.values()].sort(compareDecision)
+}
+
+function canonicalizeFileDigests(fileDigests?: FileDigestMap): Record<string, string> | undefined {
+  if (!fileDigests) return undefined
+  const entries = Object.entries(fileDigests).sort(([left], [right]) => compareText(left, right))
+  if (entries.length === 0) return undefined
+  const sorted: Record<string, string> = Object.create(null)
+  for (const [file, digest] of entries) {
+    sorted[file] = digest
+  }
+  return sorted
+}
+
+function digestOfFileMap(fileDigests: FileDigestMap | undefined): string | undefined {
+  if (!fileDigests) return undefined
+  const entries = Object.entries(fileDigests).sort(([left], [right]) => compareText(left, right))
+  if (entries.length === 0) return undefined
+  return sha256Hex(JSON.stringify(entries))
+}
+
+function mergePendingFileDigests(records: Iterable<PendingChangeRecord>): Record<string, string> | undefined {
+  const merged: Record<string, string> = Object.create(null)
+  let count = 0
+  for (const record of records) {
+    if (!record.fileDigests) continue
+    for (const [file, digest] of Object.entries(record.fileDigests)) {
+      merged[file] = digest
+      count += 1
+    }
+  }
+  if (count === 0) return undefined
+  return canonicalizeFileDigests(merged)
+}
+
+function findDigestMismatches(
+  expected: FileDigestMap | undefined,
+  actual: FileDigestMap | undefined,
+  scopeFiles?: ReadonlySet<string>,
+): DigestMismatch[] {
+  if (!expected) return []
+  const mismatches: DigestMismatch[] = []
+  for (const [file, expectedDigest] of Object.entries(expected).sort(([left], [right]) => compareText(left, right))) {
+    if (scopeFiles && !scopeFiles.has(file)) continue
+    const actualDigest = actual?.[file]
+    if (actualDigest !== undefined && actualDigest !== expectedDigest) {
+      mismatches.push({ file, expected: expectedDigest, actual: actualDigest })
+    }
+  }
+  return mismatches
 }
 
 /**
@@ -490,6 +580,12 @@ export class FactorTransitionPlanner {
       mode = 'cordis-cascade-reload'
     }
 
+    const fileDigests = canonicalizeFileDigests(request.fileDigests)
+    const contentDigest = digestOfFileMap(fileDigests)
+    const selectedChangeIds = request.selectedChangeIds?.length
+      ? uniqueSorted(request.selectedChangeIds)
+      : undefined
+
     const canonicalPayload = {
       mode,
       changedTargets,
@@ -498,6 +594,8 @@ export class FactorTransitionPlanner {
       protectedConsumers,
       restartedEntries,
       shellRebootTriggers,
+      ...(fileDigests !== undefined ? { fileDigests, contentDigest } : {}),
+      ...(selectedChangeIds !== undefined ? { selectedChangeIds } : {}),
     }
     const planId = `plan-${sha256Hex(JSON.stringify(canonicalPayload)).slice(0, 16)}`
     const plan: TransitionPlan = {
@@ -518,11 +616,22 @@ export class FactorTransitionPlanner {
       ...(existing?.files ?? []),
       ...(input.files ?? []),
     ])
+    const mergedDigestMap = input.fileDigests || existing?.fileDigests
+      ? canonicalizeFileDigests({
+          ...(existing?.fileDigests ?? {}),
+          ...(input.fileDigests ?? {}),
+        })
+      : undefined
+    const contentDigest = digestOfFileMap(mergedDigestMap)
+    const id = contentDigest !== undefined
+      ? `chg-${sha256Hex(`${input.target}\0${contentDigest}`).slice(0, 12)}`
+      : `chg-${sha256Hex(input.target).slice(0, 12)}`
     const record: PendingChangeRecord = {
-      id: `chg-${sha256Hex(input.target).slice(0, 12)}`,
+      id,
       target: input.target,
       source: input.source ?? existing?.source ?? 'manual',
       files: mergedFiles,
+      ...(mergedDigestMap !== undefined ? { fileDigests: mergedDigestMap, contentDigest } : {}),
       detectedAt: existing?.detectedAt ?? Date.now(),
       ...(input.metadata || existing?.metadata
         ? { metadata: { ...(existing?.metadata ?? {}), ...(input.metadata ?? {}) } }
@@ -548,12 +657,7 @@ export class FactorTransitionPlanner {
     }
 
     const pendingChanges = this.getPendingChanges()
-    const plan = this.planTransition({
-      changedTargets: pendingChanges.map(item => item.target),
-      decisions: this._pendingDecisions,
-      shellCoreTargets: [...this._pendingShellCoreTargets],
-      targetServices: this._pendingTargetServices,
-    })
+    const plan = this._planFromPendingRecords(pendingChanges)
     this._pendingPlan = plan
 
     const event: PendingChangeEvent = { pendingChanges, plan }
@@ -561,6 +665,27 @@ export class FactorTransitionPlanner {
       listener(event)
     }
     return event
+  }
+
+  private _planFromPendingRecords(records: readonly PendingChangeRecord[]): TransitionPlan {
+    const targets = records.map(item => item.target)
+    const fileDigests = mergePendingFileDigests(records)
+    const selectedChangeIds = records.map(item => item.id)
+    const targetServices: Record<string, string[]> = Object.create(null)
+    for (const target of targets) {
+      const services = this._pendingTargetServices[target]
+      if (services?.length) {
+        targetServices[target] = [...services]
+      }
+    }
+    return this.planTransition({
+      changedTargets: targets,
+      decisions: this._pendingDecisions,
+      shellCoreTargets: [...this._pendingShellCoreTargets],
+      targetServices,
+      ...(fileDigests !== undefined ? { fileDigests } : {}),
+      ...(selectedChangeIds.length > 0 ? { selectedChangeIds } : {}),
+    })
   }
 
   /** Return all currently pending changes sorted deterministically by target. */
@@ -571,6 +696,11 @@ export class FactorTransitionPlanner {
   /** Return the latest aggregate {@link TransitionPlan} for pending changes, if any. */
   getPendingPlan(): TransitionPlan | undefined {
     return this._pendingPlan
+  }
+
+  /** Return a previously computed {@link TransitionPlan} by its `planId`, if known. */
+  getPlan(planId: string): TransitionPlan | undefined {
+    return this._plans.get(planId)
   }
 
   /** Return dynamic shell-core target rules currently registered in the pending ledger, sorted canonically. */
@@ -612,21 +742,10 @@ export class FactorTransitionPlanner {
     }
 
     const selectedTargets = uniqueSorted(matchedTargets)
-    const selectedShellCoreTargets = selectedTargets.filter(target => this._pendingShellCoreTargets.has(target))
-    const selectedTargetServices: Record<string, string[]> = Object.create(null)
-    for (const target of selectedTargets) {
-      const services = this._pendingTargetServices[target]
-      if (services?.length) {
-        selectedTargetServices[target] = [...services]
-      }
-    }
-
-    return this.planTransition({
-      changedTargets: selectedTargets,
-      decisions: this._pendingDecisions,
-      shellCoreTargets: selectedShellCoreTargets,
-      targetServices: selectedTargetServices,
-    })
+    const selectedRecords = selectedTargets
+      .map(target => this._pending.get(target))
+      .filter((record): record is PendingChangeRecord => record !== undefined)
+    return this._planFromPendingRecords(selectedRecords)
   }
 
   /** Clear the pending change ledger. */
@@ -669,14 +788,74 @@ export class FactorTransitionPlanner {
   ): Promise<ApplyTransitionResult> {
     let plan: TransitionPlan | undefined
     if (options.selectedChangeIds !== undefined) {
-      if (planId && !this._plans.has(planId)) {
-        throw new Error(`unknown transition plan "${planId}"`)
+      let basePlan: TransitionPlan | undefined
+      if (planId) {
+        basePlan = this._plans.get(planId)
+        if (!basePlan) {
+          throw new Error(`unknown transition plan "${planId}"`)
+        }
       }
       plan = this.planPendingSubset(options.selectedChangeIds)
+      if (basePlan?.selectedChangeIds && plan.selectedChangeIds) {
+        const allowedIds = new Set(basePlan.selectedChangeIds)
+        const driftedIds = plan.selectedChangeIds.filter(id => !allowedIds.has(id))
+        if (driftedIds.length > 0) {
+          const mismatches = findDigestMismatches(
+            basePlan.fileDigests,
+            plan.fileDigests,
+            plan.fileDigests ? new Set(Object.keys(plan.fileDigests)) : undefined,
+          )
+          throw new TransitionDigestMismatchError(
+            `transition plan "${planId}" does not match selected pending change revisions (${driftedIds.join(', ')})`,
+            mismatches,
+          )
+        }
+      }
+      if (basePlan?.fileDigests && plan.fileDigests) {
+        const mismatches = findDigestMismatches(
+          basePlan.fileDigests,
+          plan.fileDigests,
+          new Set(Object.keys(plan.fileDigests)),
+        )
+        if (mismatches.length > 0) {
+          throw new TransitionDigestMismatchError(
+            `transition plan "${planId}" is stale for selected changes: ${mismatches.map(m => `${m.file} (${m.expected.slice(0, 12)} != ${m.actual.slice(0, 12)})`).join(', ')}`,
+            mismatches,
+          )
+        }
+      }
     } else {
       plan = this._plans.get(planId)
       if (!plan) {
         throw new Error(`unknown transition plan "${planId}"`)
+      }
+      const currentRecords = plan.changedTargets
+        .map(target => this._pending.get(target))
+        .filter((record): record is PendingChangeRecord => record !== undefined)
+      if (plan.fileDigests && plan.selectedChangeIds && currentRecords.length !== plan.selectedChangeIds.length) {
+        throw new TransitionDigestMismatchError(`transition plan "${planId}" has expired`, [])
+      }
+      if (plan.selectedChangeIds && currentRecords.length > 0) {
+        const allowedIds = new Set(plan.selectedChangeIds)
+        const drifted = currentRecords.filter(record => !allowedIds.has(record.id))
+        if (drifted.length > 0) {
+          const currentDigests = mergePendingFileDigests(drifted)
+          const mismatches = findDigestMismatches(plan.fileDigests, currentDigests)
+          throw new TransitionDigestMismatchError(
+            `transition plan "${planId}" is stale for targets: ${drifted.map(r => r.target).join(', ')}`,
+            mismatches,
+          )
+        }
+      }
+      if (plan.fileDigests) {
+        const currentDigests = mergePendingFileDigests(currentRecords)
+        const mismatches = findDigestMismatches(plan.fileDigests, currentDigests)
+        if (mismatches.length > 0) {
+          throw new TransitionDigestMismatchError(
+            `transition plan "${planId}" is stale: ${mismatches.map(m => `${m.file} (${m.expected.slice(0, 12)} != ${m.actual.slice(0, 12)})`).join(', ')}`,
+            mismatches,
+          )
+        }
       }
     }
 
@@ -707,7 +886,7 @@ export class FactorTransitionPlanner {
       }
 
       if (shouldClear) {
-        this._clearAppliedTargets(plan.changedTargets)
+        this._clearAppliedTargets(plan)
       }
 
       if (options.onExit) {
@@ -748,7 +927,7 @@ export class FactorTransitionPlanner {
     }
 
     if (shouldClear) {
-      this._clearAppliedTargets(plan.changedTargets)
+      this._clearAppliedTargets(plan)
     }
 
     return {
@@ -761,9 +940,11 @@ export class FactorTransitionPlanner {
     }
   }
 
-  private _clearAppliedTargets(targets: readonly string[]): void {
+  private _clearAppliedTargets(plan: TransitionPlan): void {
     let changed = false
-    for (const target of targets) {
+    for (const target of plan.changedTargets) {
+      const current = this._pending.get(target)
+      if (current && plan.selectedChangeIds && !plan.selectedChangeIds.includes(current.id)) continue
       if (this._pending.delete(target)) {
         changed = true
       }
@@ -776,13 +957,7 @@ export class FactorTransitionPlanner {
       this._pendingShellCoreTargets.clear()
       this._pendingPlan = undefined
     } else {
-      const remaining = this.getPendingChanges()
-      this._pendingPlan = this.planTransition({
-        changedTargets: remaining.map(item => item.target),
-        decisions: this._pendingDecisions,
-        shellCoreTargets: [...this._pendingShellCoreTargets],
-        targetServices: this._pendingTargetServices,
-      })
+      this._pendingPlan = this._planFromPendingRecords(this.getPendingChanges())
     }
     const event: PendingChangeEvent = {
       pendingChanges: this.getPendingChanges(),

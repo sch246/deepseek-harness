@@ -3575,7 +3575,7 @@ window.__ModuleLoader__.load({
                       h(
                         'div',
                         { className: 'kc-bg-callout-note' },
-                        '蓝绿滚动会拉起新进程接管新会话（不阻碍启动）；旧进程进入排空并保留 30 分钟宽限期，避免打断正在运行的旧回合。',
+                        '蓝绿滚动会拉起新进程接管新会话（不阻碍启动）；旧进程采用 Erlang 双代排空，等待在跑会话完成后空闲自动退出，仅当第三代出现时才对更老代际启动限时关闭。',
                       ),
                     ),
                   probeReceipt &&
@@ -4952,15 +4952,29 @@ window.__ModuleLoader__.load({
             },
             body: JSON.stringify({
               reason: 'manual-blue-green-rollout',
-              graceTimeoutMs: 30 * 60 * 1000,
             }),
           })
           const json = await res.json().catch(() => ({}))
           if (res.ok && json.ok && json.rollout) {
             setProbeNeedsBlueGreen(false)
+            const armed = Array.isArray(json.rollout.armedDrainingGenerations)
+              ? json.rollout.armedDrainingGenerations
+              : []
+            const prevArmed = armed.find((g) => g && g.genId === json.rollout.previousGenId) || null
+            const olderArmed = armed.filter((g) => g && g.genId !== json.rollout.previousGenId)
+            const prevText =
+              prevArmed || json.rollout.drainPolicy === 'timed'
+                ? `旧进程 Gen #${json.rollout.previousGenId} 已进入限时关闭`
+                : json.rollout.drainPolicy === 'erlang'
+                  ? `旧进程不限时等待在跑会话完成后空闲退出`
+                  : `旧进程正在排空退出`
+            const olderText =
+              olderArmed.length > 0
+                ? `，更老代际 ${olderArmed.map((g) => `Gen #${g.genId}`).join('、')} 已进入限时关闭`
+                : ''
             setRolloutReceipt({
               ok: true,
-              text: `蓝绿滚动完成：新进程 Gen #${json.rollout.activeGenId} (PID ${json.rollout.activePid}) 已接管新流量，旧进程保留 30 分钟排空宽限`,
+              text: `蓝绿滚动完成：新进程 Gen #${json.rollout.activeGenId} (PID ${json.rollout.activePid}) 已接管新流量，${prevText}${olderText}`,
             })
             refreshSession()
           } else {
@@ -5073,7 +5087,7 @@ window.__ModuleLoader__.load({
       const confirmSentence = useMemo(() => {
         if (needsBlueGreen) {
           return session?.gatewayEnabled
-            ? '确认后将执行「蓝绿滚动」：拉起全新进程加载最新代码（不阻碍新会话启动），旧进程进入排空并保留 30 分钟宽限期。'
+            ? '确认后将执行「蓝绿滚动」：拉起全新进程加载最新代码（不阻碍新会话启动），旧进程不限时等待在跑会话完成后空闲退出，仅第三代出现时才对更老代际启动限时关闭。'
             : '改动触及底层核心，当前为单进程模式，确认后将写入续话检查点并重启进程。'
         }
         if (!pendingChanges.length) return ''
@@ -5710,7 +5724,7 @@ window.__ModuleLoader__.load({
                         h(
                           'div',
                           { className: 'kc-bg-callout-note' },
-                          '蓝绿滚动说明：新进程独立启动（旧会话不会阻碍启动），就绪后接管新流量；旧进程进入排空并保留 30 分钟宽限期，旧标签页可继续跑完当前回合，新页面看已落盘历史、待旧回合松锁即可续写。',
+                          '蓝绿滚动说明：新进程独立启动（旧会话不会阻碍启动），就绪后接管新流量；旧进程不限时等待在跑会话完成后空闲退出（仅第三代出现时才对更老代际启动限时关闭），新页面看已落盘历史、待旧回合松锁即可续写。',
                         ),
                     ),
                   pendingChanges.length > 0 &&

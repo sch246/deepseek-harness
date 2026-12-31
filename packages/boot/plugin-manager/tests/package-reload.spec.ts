@@ -81,7 +81,7 @@ function installOtherBundle(dir: string, shared = false): void {
   writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest))
 }
 
-async function fixture(options: { live?: boolean; installed?: boolean; enabled?: boolean; shared?: boolean } = {}) {
+async function fixture(options: { confirmBeforeApply?: boolean; live?: boolean; installed?: boolean; enabled?: boolean; shared?: boolean } = {}) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'manager-package-reload-')))
   let owner: Context | undefined
   onTestFinished(async () => {
@@ -137,7 +137,7 @@ export function apply(ctx) {
   })
   if (options.live !== false) {
     await ctx.plugin(Timer)
-    await ctx.plugin(Hmr, { root: [], ignored: [], debounce: 0 })
+    await ctx.plugin(Hmr, { confirmBeforeApply: options.confirmBeforeApply === true, root: [], ignored: [], debounce: 0 })
     await ctx.hmr.runExclusive(async () => {})
   }
   const registry = vi.spyOn(operations, 'readProfileRegistry').mockResolvedValue('https://registry.npmjs.org/')
@@ -649,4 +649,20 @@ it('reports restart-required when a reinstallation cannot compare the loaded mod
   expect(result).toMatchObject({ application: 'restart-required', restartReason: 'module-comparison' })
   expect(ctx.get('addonVersion')).toBe(2)
   expect(warn).toHaveBeenCalledWith(expect.objectContaining({ code: 'ENOTDIR' }))
+})
+
+it('stages a bundle disable without publishing or sweeping a changed sibling in confirmation mode', async () => {
+  const { ctx, dir, trace, published, manager, entry } = await fixture({ installed: true, confirmBeforeApply: true })
+  const previous = entry()?.fiber
+  const sibling = ctx.get('packageReloadSibling')
+  writeFileSync(join(dir, 'node_modules/core/sibling.mjs'), 'throw new Error(\'unapproved sibling\')')
+  expect(await manager.setBundleEnabled('addon', false)).toMatchObject({
+    application: 'restart-required', restartReason: 'no-hmr', changed: true,
+  })
+  expect(readProfileManifest('test', dir).dsh?.profile?.bundles).toEqual(['core'])
+  expect(published).not.toHaveBeenCalled()
+  expect(entry()?.fiber).toBe(previous)
+  expect(previous?.state).toBe(FiberState.ACTIVE)
+  expect(ctx.get('packageReloadSibling')).toBe(sibling)
+  expect(trace).toEqual(['start:sibling', 'start:addon:1'])
 })

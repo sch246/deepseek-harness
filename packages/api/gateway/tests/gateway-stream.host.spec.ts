@@ -4,7 +4,12 @@ import { queryObjects } from 'node:v8'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import WebSocket, { type RawData } from 'ws'
 import { Context, symbols } from '@deepseek-ai/cordis'
-import { apply as applyConnection, inject as connectionInject } from '@deepseek-ai/dsh-client-connection'
+import {
+  apply as applyConnection,
+  inject as connectionInject,
+  parseGatewayEpoch,
+  parseGatewayGenId,
+} from '@deepseek-ai/dsh-client-connection'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import type { AppReady } from '@deepseek-ai/dsh-cmdline'
@@ -1650,6 +1655,215 @@ describe('Typert Remote streams', () => {
     expect(rejected.statusCode).toBe(401)
     rejected.resume()
     ;(request as { abort(): void }).abort()
+  })
+
+  it('keeps Frame 1 ready.host exact { home } for legacy tabs and emits Frame 2 $gateway/host-generation from real registerRemoteEvents', async () => {
+    const { ctx } = await setup(true)
+    const source = new RemoteEventSourceProbe()
+    const unregister = ctx.typertGateway.registerRemoteEvents(source.source, {
+      home: '/home/g7',
+      gatewayEpoch: parseGatewayEpoch('ep-real')!,
+      gatewayGenId: parseGatewayGenId('7')!,
+    })
+    const client = await openEventClient(ctx, 'events-gen-frame2')
+    try {
+      await vi.waitFor(() => {
+        expect(client.frames.filter(f => f.type === 'item').length).toBeGreaterThanOrEqual(2)
+      })
+      const items = client.frames.filter(f => f.type === 'item').map(f => f.value as Record<string, unknown>)
+      // Frame 1: exact legacy ready.host ({ home } only — no extra keys that would break unrefreshed tabs).
+      expect(items[0]).toMatchObject({
+        type: 'ready',
+        host: { home: '/home/g7' },
+      })
+      expect(Object.keys((items[0] as { host: Record<string, unknown> }).host)).toEqual(['home'])
+      // Frame 2: authoritative generation metadata delivered before business events.
+      expect(items[1]).toEqual({
+        type: 'emit',
+        event: '$gateway/host-generation',
+        args: [{ gatewayEpoch: 'ep-real', gatewayGenId: '7' }],
+      })
+    } finally {
+      client.socket.close()
+      await unregister()
+    }
+  })
+
+  it('bridges pending and new approvals from retiring G1 to active G2 browser clients and propagates cancellations', async () => {
+    const g1 = await setup(true)
+    const g2 = await setup(true)
+    const g1Source = new RemoteEventSourceProbe()
+    const g2Source = new RemoteEventSourceProbe()
+    const unreg1 = g1.ctx.typertGateway.registerRemoteEvents(g1Source.source, {
+      home: '/home/g1',
+      gatewayEpoch: parseGatewayEpoch('ep-bridge')!,
+      gatewayGenId: parseGatewayGenId('1')!,
+    })
+    const unreg2 = g2.ctx.typertGateway.registerRemoteEvents(g2Source.source, {
+      home: '/home/g2',
+      gatewayEpoch: parseGatewayEpoch('ep-bridge')!,
+      gatewayGenId: parseGatewayGenId('2')!,
+    })
+
+    const g1Agent = g1.ctx.extend()
+    const bridgedHandles = new Map<string, () => void>()
+    let detachBridge: (() => void) | undefined
+    const g2Client = await openEventClient(g2.ctx, 'g2-browser')
+    try {
+      // 1. G1 emits an approval BEFORE any bridge or browser client is connected to G1.
+      expect(g1.ctx.typertGateway.hasLiveClient()).toBe(false)
+      const pending1 = pendingInvocation(g1Agent, undefined, 'approve-before-bridge', agentId('agent-g1'))
+      g1Source.push(pending1.dispatch)
+      await vi.waitFor(() => {
+        expect(g1.ctx.typertGateway.getPendingRemoteEvents()).toHaveLength(1)
+      })
+
+      // 2. Attach cross-gen bridge from G1 -> G2: G1 immediately reports hasLiveClient()=true
+      //    and replays the unsettled approval to G2's browser client!
+      const g1Gateway = g1.ctx.typertGateway
+      const g2Gateway = g2.ctx.typertGateway
+      if (
+        g1Gateway.attachCrossGenEventBridge === undefined
+        || g2Gateway.bridgeExternalRemoteEvent === undefined
+        || g1Gateway.receiveCrossGenEventResult === undefined
+      ) {
+        throw new Error('expected cross-gen remote-event bridge methods on typertGateway')
+      }
+      detachBridge = g1Gateway.attachCrossGenEventBridge((frame) => {
+        if (frame.type === 'waterfall') {
+          const cancel = g2Gateway.bridgeExternalRemoteEvent!(frame, async (outcome) => {
+            g1Gateway.receiveCrossGenEventResult!(frame.eventId, outcome)
+          })
+          bridgedHandles.set(frame.eventId, cancel)
+        } else {
+          bridgedHandles.get(frame.eventId)?.()
+          bridgedHandles.delete(frame.eventId)
+        }
+      })
+      expect(g1.ctx.typertGateway.hasLiveClient()).toBe(true)
+
+      await vi.waitFor(() => {
+        expect(deliveredInvocation(g2Client)).toBeDefined()
+      })
+      const bridgedFrame1 = deliveredInvocation(g2Client)!
+      expect(bridgedFrame1).toMatchObject({
+        type: 'waterfall',
+        event: 'fixture/approval',
+        agentId: 'agent-g1',
+        request: { prompt: 'approve-before-bridge' },
+      })
+
+      // 3. Browser connected to G2 answers the bridged approval -> G1's waterfall resolves!
+      await sendEventResult(g2Client, bridgedFrame1, { kind: 'result', value: 'allowed' })
+      await expect(pending1.outcome).resolves.toEqual({ kind: 'result', value: 'allowed' })
+
+      // 4. G1-side abort sends cancel across bridge -> G2 browser receives { type: 'cancel', eventId }!
+      const abort2 = new AbortController()
+      const pending2 = pendingInvocation(g1Agent, abort2.signal, 'cancel-from-g1', agentId('agent-g1'))
+      g1Source.push(pending2.dispatch)
+      let bridgedFrame2: RemoteEventInvocationFrame | undefined
+      await vi.waitFor(() => {
+        bridgedFrame2 = g2Client.frames
+          .map(f => f.value)
+          .find(v => typeof v === 'object' && v !== null && Reflect.get(v, 'type') === 'waterfall'
+            && Reflect.get(v, 'eventId') !== bridgedFrame1.eventId) as RemoteEventInvocationFrame | undefined
+        expect(bridgedFrame2).toBeDefined()
+      })
+      const rejectExpectation = expect(pending2.outcome).rejects.toThrow('aborted')
+      abort2.abort(new Error('aborted'))
+      await rejectExpectation
+      await vi.waitFor(() => {
+        expect(g2Client.frames).toContainEqual({
+          type: 'item',
+          streamId: g2Client.streamId,
+          value: { type: 'cancel', eventId: bridgedFrame2!.eventId },
+        })
+      })
+    } finally {
+      detachBridge?.()
+      for (const cancel of bridgedHandles.values()) cancel()
+      g2Client.socket.close()
+      await unreg1()
+      await unreg2()
+    }
+  })
+
+  it('keeps bridged pending events retryable when cross-gen relay fails and propagates rejected outcomes after confirmation', async () => {
+    const g1 = await setup(true)
+    const g2 = await setup(true)
+    const g1Source = new RemoteEventSourceProbe()
+    const g2Source = new RemoteEventSourceProbe()
+    const unreg1 = g1.ctx.typertGateway.registerRemoteEvents(g1Source.source, {
+      home: '/home/g1',
+      gatewayEpoch: parseGatewayEpoch('epoch-retry')!,
+      gatewayGenId: parseGatewayGenId('1')!,
+    })
+    const unreg2 = g2.ctx.typertGateway.registerRemoteEvents(g2Source.source, {
+      home: '/home/g2',
+      gatewayEpoch: parseGatewayEpoch('epoch-retry')!,
+      gatewayGenId: parseGatewayGenId('2')!,
+    })
+
+    const g1Agent = g1.ctx.extend()
+    const g2Client = await openEventClient(g2.ctx, 'g2-browser-retry')
+    let detachBridge: (() => void) | undefined
+    const bridgedHandles = new Map<string, () => void>()
+    let relayAttempts = 0
+    try {
+      const g1Gateway = g1.ctx.typertGateway
+      const g2Gateway = g2.ctx.typertGateway
+      if (
+        g1Gateway.attachCrossGenEventBridge === undefined
+        || g2Gateway.bridgeExternalRemoteEvent === undefined
+        || g1Gateway.receiveCrossGenEventResult === undefined
+      ) {
+        throw new Error('expected cross-gen remote-event bridge methods on typertGateway')
+      }
+      detachBridge = g1Gateway.attachCrossGenEventBridge((frame) => {
+        if (frame.type === 'waterfall') {
+          const cancel = g2Gateway.bridgeExternalRemoteEvent!(frame, async (outcome) => {
+            relayAttempts += 1
+            if (relayAttempts === 1) throw new Error('transient G1 relay outage')
+            g1Gateway.receiveCrossGenEventResult!(frame.eventId, outcome)
+          })
+          bridgedHandles.set(frame.eventId, cancel)
+        } else {
+          bridgedHandles.get(frame.eventId)?.()
+          bridgedHandles.delete(frame.eventId)
+        }
+      })
+
+      const pending = pendingInvocation(g1Agent, undefined, 'retry-reject', agentId('agent-g1'))
+      g1Source.push(pending.dispatch)
+      await vi.waitFor(() => {
+        expect(deliveredInvocation(g2Client)).toBeDefined()
+      })
+      const bridgedFrame = deliveredInvocation(g2Client)!
+
+      // First attempt fails during relay -> RPC returns ok:false and G2 keeps pending alive.
+      await expect(sendEventResult(g2Client, bridgedFrame, {
+        kind: 'rejected',
+        error: { name: 'Error', message: 'denied-by-user' },
+      })).rejects.toThrow('transient G1 relay outage')
+      expect(relayAttempts).toBe(1)
+      expect(g2.ctx.typertGateway.getPendingRemoteEvents()).toHaveLength(1)
+
+      // Retry succeeds -> G1 receives the rejected outcome and G2 clears pending.
+      const rejectExpectation = expect(pending.outcome).rejects.toThrow('denied-by-user')
+      await sendEventResult(g2Client, bridgedFrame, {
+        kind: 'rejected',
+        error: { name: 'Error', message: 'denied-by-user' },
+      })
+      expect(relayAttempts).toBe(2)
+      await rejectExpectation
+      expect(g2.ctx.typertGateway.getPendingRemoteEvents()).toHaveLength(0)
+    } finally {
+      detachBridge?.()
+      for (const cancel of bridgedHandles.values()) cancel()
+      g2Client.socket.close()
+      await unreg1()
+      await unreg2()
+    }
   })
 })
 

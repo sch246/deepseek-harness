@@ -69,7 +69,7 @@ export {
   SessionQueryError,
 } from './config.ts'
 export { readColdSessionLog } from './cold-read.ts'
-export type { ColdSessionLog } from './cold-read.ts'
+export type { ColdSessionLog, ReadColdSessionLogOptions } from './cold-read.ts'
 export { extractSessionEventText } from './extraction.ts'
 export { buildSessionEventRecords, buildSessionEventSearchDocuments } from './documents.ts'
 export {

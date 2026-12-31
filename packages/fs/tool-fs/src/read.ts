@@ -4,7 +4,7 @@
  * @module @deepseek-ai/dsh-tool-fs/src/read
  */
 
-import { fileFields, filePathOf } from './file-path.ts'
+import { fileFields, filePathOf, optionalFilePath } from './file-path.ts'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
 import { ToolArgsError, defineTool } from '@deepseek-ai/dsh-tools'
@@ -56,8 +56,9 @@ function parsePositiveInteger(value: number, name: string): number {
  */
 export function parseReadArgs(args: { path?: string; file_path?: string; offset?: number; limit?: number }, maxLimit: number): ReadInput {
   const filePath = filePathOf(args)
-  const offset = args.offset === undefined ? 1 : parsePositiveInteger(args.offset, 'offset')
-  const limit = args.limit === undefined ? maxLimit : parsePositiveInteger(args.limit, 'limit')
+  // Treat zero-value placeholders (common under OpenAI strict tool schemas) as omitted defaults.
+  const offset = args.offset === undefined || args.offset === 0 ? 1 : parsePositiveInteger(args.offset, 'offset')
+  const limit = args.limit === undefined || args.limit === 0 ? maxLimit : parsePositiveInteger(args.limit, 'limit')
   if (limit > maxLimit) throw new ToolArgsError([`limit must be less than or equal to ${maxLimit}`])
   return { filePath, offset, limit }
 }
@@ -131,7 +132,7 @@ export function applyReadTool(ctx: Context, caps: ReadToolCaps): void {
         const share = pending--
         exec.signal.throwIfAborted()
         if (remaining <= 0 || bytes <= 0) {
-          parts.push(`Output capped. Resume at files[${index}] (${file.path ?? file.file_path}), line ${range?.[0] ?? file.offset ?? 1}.`)
+          parts.push(`Output capped. Resume at files[${index}] (${optionalFilePath(file) ?? ''}), line ${range?.[0] ?? (file.offset && file.offset > 0 ? file.offset : 1)}.`)
           return { batch: parts.join('\n') }
         }
         try {
@@ -147,7 +148,7 @@ export function applyReadTool(ctx: Context, caps: ReadToolCaps): void {
           bytes -= Buffer.byteLength(parts.at(-1)!) + 1
         } catch (error) {
           exec.signal.throwIfAborted()
-          const message = `files[${index}] ${file.path ?? file.file_path ?? ''}: ${error instanceof Error ? error.message : String(error)}`
+          const message = `files[${index}] ${optionalFilePath(file) ?? ''}: ${error instanceof Error ? error.message : String(error)}`
           parts.push(message)
           bytes -= Buffer.byteLength(message) + 1
         }
@@ -231,7 +232,7 @@ export function applyReadTool(ctx: Context, caps: ReadToolCaps): void {
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       if (args.files?.length) {
-        return readBatch(args.path || args.file_path ? [args, ...args.files] : args.files, exec)
+        return readBatch(optionalFilePath(args) ? [args, ...args.files] : args.files, exec)
       }
       if (args.ranges?.length) return readBatch([args], exec)
       return readOne(parseReadArgs(args, caps.limit), exec, caps.maxBytes)
@@ -268,14 +269,18 @@ export function applyReadTool(ctx: Context, caps: ReadToolCaps): void {
     // read's offset (defaulting to 1). The window reflects raw args, so an omitted limit keeps
     // the title bare instead of smuggling config into this pure presenter.
     presentCall(args): GenericCallView {
-      const path = args.path ?? args.file_path ?? ''
+      const path = optionalFilePath(args) ?? ''
       if (args.files?.length || args.ranges?.length) {
         const files = [...(path ? [args] : []), ...args.files ?? []]
-        const locations = files.map(file => ({ path: file.path ?? file.file_path ?? '', line: file.ranges?.[0]?.[0] ?? file.offset ?? 1 }))
+        const locations = files.map(file => ({
+          path: optionalFilePath(file) ?? '',
+          line: file.ranges?.[0]?.[0] ?? (file.offset && file.offset > 0 ? file.offset : 1),
+        }))
         return { card: 'generic', kind: 'read', title: `Read ${locations.map(item => item.path).join(', ')}`, locations }
       }
-      const { offset, limit } = args
-      const window = limit !== undefined && limit > 0
+      const offset = args.offset && args.offset > 0 ? args.offset : undefined
+      const limit = args.limit && args.limit > 0 ? args.limit : undefined
+      const window = limit !== undefined
         ? ` (${offset ?? 1} - ${(offset ?? 1) + limit - 1})`
         : offset !== undefined ? ` (from line ${offset})` : ''
       return {

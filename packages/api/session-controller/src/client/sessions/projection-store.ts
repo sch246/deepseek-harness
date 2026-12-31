@@ -66,7 +66,7 @@ export interface ProjectionsBaseline {
  * none and yields to every sequenced write.
  */
 type Row =
-  | { kind: 'cached'; value: unknown }
+  | { kind: 'cached'; value: unknown; stale?: true }
   | { kind: 'sequenced'; value: unknown; seq: SessionSeqCursor }
 
 /** Per-key notification channel: the bare face plus its batching notifier. */
@@ -214,6 +214,34 @@ export class ProjectionValueStore {
   /** Discard one Host generation's values and watermarks while preserving subscribed faces. */
   clear(): void {
     for (const key of this.rows.keys()) {
+      this.rows.delete(key)
+      this.changed(key)
+    }
+  }
+
+  /**
+   * Reset one Host generation's watermarks on reconnect while optionally
+   * retaining selected display-only keys (such as `title`) as `cached` rows.
+   * Retained rows carry no sequence watermark, so every sequenced frame,
+   * baseline seed, or fresh cached list block from the new generation
+   * immediately supersedes them without flashing raw session IDs in the UI.
+   * @param retainAsCached - projection keys to demote to `cached` instead of clearing.
+   */
+  resetGeneration(retainAsCached?: ReadonlySet<string>): void {
+    for (const [key, row] of this.rows) {
+      if (retainAsCached?.has(key)) {
+        this.rows.set(key, { kind: 'cached', value: row.value, stale: true })
+        continue
+      }
+      this.rows.delete(key)
+      this.changed(key)
+    }
+  }
+
+  /** Discard any retained previous-generation cached rows that were not refreshed. */
+  pruneStale(): void {
+    for (const [key, row] of this.rows) {
+      if (row.kind !== 'cached' || row.stale !== true) continue
       this.rows.delete(key)
       this.changed(key)
     }

@@ -8,9 +8,15 @@ import {
   type ConnectionSinks,
   type ConnectionState,
 } from './connection.ts'
-import { createWebConnectionRpc, type RpcFetch, type RpcStreamOpen } from './rpc.ts'
+import { createWebConnectionRpc, type RpcFetch, type RpcGenerationSignal, type RpcStreamOpen } from './rpc.ts'
 import { isLoopbackHostname } from '../loopback-hostname.ts'
-import type { ClientConnectionRpc } from '../rpc.ts'
+import {
+  parseGatewayEpoch,
+  parseGatewayGenId,
+  type ClientConnectionRpc,
+  type GatewayEpoch,
+  type GatewayGenId,
+} from '../rpc.ts'
 import { resolveConnectionConfig } from '../recovery-config.ts'
 import type { ConnectionInteractions } from '../connect-protocol.ts'
 import { openConnectionWebSocket, type ConnectionWebSocket, type ConnectionWebSocketFactory } from './socket.ts'
@@ -32,12 +38,16 @@ declare module '@deepseek-ai/cordis' {
 // ---- Browser-safe protocol and shared value re-exports ----
 export type {
   MessageId,
+  GatewayEpoch,
+  GatewayGenId,
   RpcRequest, RpcResponse, RpcResult,
   ClientRequest, ServerResponse, RpcMessage,
   SessionId, SessionEvent, ContentBlock, StreamChunk,
 } from './api.ts'
 export {
   RpcId,
+  parseGatewayEpoch,
+  parseGatewayGenId,
   transportError,
 } from './api.ts'
 
@@ -54,7 +64,7 @@ export type {
 export type {
   ClientConnectionRpc, ConnectionRpcFailure, ConnectionRpcResult,
 } from '../rpc.ts'
-export type { RpcFetch } from './rpc.ts'
+export type { RpcFetch, RpcGenerationSignal } from './rpc.ts'
 
 /** Observable identity and Host facts for the active connection generation. */
 export interface ConnectionGenerationState {
@@ -170,6 +180,21 @@ export interface ConnectionHandle {
   /** Reset retry progression and replace the current attempt immediately. */
   reconnect(): void
   /**
+   * Feed Gateway generation routing headers observed by non-RPC browser
+   * transports (such as background file uploads) into the same cutover tracker.
+   * @param signal - gateway epoch/generation metadata from HTTP response headers.
+   */
+  observeGenerationSignal?(signal: RpcGenerationSignal): void
+  /**
+   * Record the authoritative Host generation identity announced over the active
+   * Remote-event WebSocket stream (delivered immediately after `ready`).
+   * If an HTTP response already observed a newer generation or different epoch,
+   * triggers an immediate WebSocket reconnect to converge onto the active Host.
+   * @param epoch - opaque Gateway process epoch scoping {@link genId}, if present.
+   * @param genId - authoritative Host generation serving the active WebSocket stream.
+   */
+  observeWsGeneration?(epoch: GatewayEpoch | undefined, genId: GatewayGenId): void
+  /**
    * Register the sole source defining Host generations. The source reports
    * ready only after its incremental listeners are attached.
    * @param source - long-lived generation source owned by the push carrier.
@@ -230,12 +255,80 @@ export function installConnection(ctx: Context, options: ConnectionInstallOption
   const transport = options.transport
   const recovery = options.recovery ?? {}
   const interactions = options.interactions ?? (pageLocation === undefined ? 'none' : 'answer')
-  const rpc = transport?.rpc ?? createWebConnectionRpc(transport?.fetch, transport?.openStream)
   let generationSource: ConnectionGenerationSource | undefined
   let owner: ConnectionOwner | undefined
   let generationId = 0
   let generation: ConnectionGeneration | undefined
   let state: ConnectionState | undefined
+  let wsEpoch: GatewayEpoch | undefined
+  let wsGenId: GatewayGenId | undefined
+  let fallbackEpoch: GatewayEpoch | undefined
+  let fallbackHttpGenId: GatewayGenId | undefined
+  let requestedCutover: { readonly epoch?: GatewayEpoch; readonly genId: GatewayGenId } | undefined
+  const handleGenerationSignal = (signal: RpcGenerationSignal): void => {
+    if (signal.crossGen) return
+    const targetGenId = signal.cutoverGenId ?? signal.genId
+    if (targetGenId === undefined) return
+
+    const currentEpoch = wsEpoch ?? fallbackEpoch
+    const epochChanged = signal.epoch !== undefined
+      && currentEpoch !== undefined
+      && signal.epoch !== currentEpoch
+
+    if (epochChanged) {
+      if (requestedCutover?.epoch === signal.epoch && requestedCutover.genId === targetGenId) return
+      fallbackEpoch = signal.epoch
+      fallbackHttpGenId = targetGenId
+      if (owner !== undefined) {
+        requestedCutover = { epoch: signal.epoch, genId: targetGenId }
+        owner.controller.reconnect()
+      }
+      return
+    }
+
+    if (signal.epoch !== undefined && fallbackEpoch === undefined) {
+      fallbackEpoch = signal.epoch
+    }
+
+    // Authoritative WS ready genId takes precedence over HTTP inference.
+    const baselineGenId = wsGenId ?? fallbackHttpGenId
+    if (baselineGenId === undefined) {
+      fallbackHttpGenId = targetGenId
+      if (signal.cutoverGenId !== undefined && owner !== undefined) {
+        requestedCutover = {
+          ...(signal.epoch === undefined ? {} : { epoch: signal.epoch }),
+          genId: targetGenId,
+        }
+        owner.controller.reconnect()
+      }
+      return
+    }
+
+    if (targetGenId === baselineGenId) return
+
+    const prevNum = Number(baselineGenId)
+    const nextNum = Number(targetGenId)
+    // Within the same gateway epoch, never move backwards on late/out-of-order responses
+    // (even when the stale response carried an explicit cutover header).
+    if (Number.isInteger(prevNum) && Number.isInteger(nextNum) && nextNum < prevNum) return
+
+    if (requestedCutover !== undefined
+      && (signal.epoch === undefined || requestedCutover.epoch === undefined || requestedCutover.epoch === signal.epoch)) {
+      if (requestedCutover.genId === targetGenId) return
+      const reqNum = Number(requestedCutover.genId)
+      if (Number.isInteger(reqNum) && Number.isInteger(nextNum) && nextNum < reqNum) return
+    }
+
+    fallbackHttpGenId = targetGenId
+    if (owner !== undefined) {
+      requestedCutover = {
+        ...(signal.epoch === undefined ? {} : { epoch: signal.epoch }),
+        genId: targetGenId,
+      }
+      owner.controller.reconnect()
+    }
+  }
+  const rpc = transport?.rpc ?? createWebConnectionRpc(transport?.fetch, transport?.openStream, handleGenerationSignal)
   const generationListeners = new Set<() => void>()
   const stateListeners = new Set<() => void>()
   const publishGeneration = (next: ConnectionGeneration | undefined): void => {
@@ -263,6 +356,11 @@ export function installConnection(ctx: Context, options: ConnectionInstallOption
   const releaseOwner = (current: ConnectionOwner): void => {
     if (owner !== current) return
     owner = undefined
+    wsEpoch = undefined
+    wsGenId = undefined
+    fallbackEpoch = undefined
+    fallbackHttpGenId = undefined
+    requestedCutover = undefined
     current.stopNetworkWatch()
     current.controller.stop()
     publishGeneration(undefined)
@@ -290,6 +388,60 @@ export function installConnection(ctx: Context, options: ConnectionInstallOption
     reconnect() {
       owner?.controller.reconnect()
     },
+    observeGenerationSignal(signal) {
+      const epoch = parseGatewayEpoch(signal.epoch)
+      const genId = parseGatewayGenId(signal.genId)
+      const cutoverGenId = parseGatewayGenId(signal.cutoverGenId)
+      if (epoch === undefined && genId === undefined && cutoverGenId === undefined) return
+      handleGenerationSignal({
+        ...(epoch === undefined ? {} : { epoch }),
+        ...(genId === undefined ? {} : { genId }),
+        ...(cutoverGenId === undefined ? {} : { cutoverGenId }),
+        crossGen: signal.crossGen === true,
+      })
+    },
+    observeWsGeneration(epoch, genId) {
+      const priorFallbackEpoch = fallbackEpoch
+      const priorFallbackGenId = fallbackHttpGenId
+      wsEpoch = epoch
+      wsGenId = genId
+      if (generation !== undefined) {
+        publishGeneration({
+          id: generation.id,
+          host: {
+            home: generation.host.home,
+            ...(epoch === undefined ? {} : { gatewayEpoch: epoch }),
+            gatewayGenId: genId,
+          },
+        })
+      }
+      // If an HTTP response already landed from a different epoch or a newer
+      // generation before this WS metadata frame arrived, converge immediately.
+      const epochAdvanced = priorFallbackEpoch !== undefined
+        && epoch !== undefined
+        && priorFallbackEpoch !== epoch
+      let genAdvanced = false
+      if (!epochAdvanced && priorFallbackGenId !== undefined && priorFallbackGenId !== genId) {
+        const wsNum = Number(genId)
+        const httpNum = Number(priorFallbackGenId)
+        genAdvanced = !(Number.isInteger(wsNum) && Number.isInteger(httpNum) && httpNum < wsNum)
+      }
+      if ((epochAdvanced || genAdvanced) && priorFallbackGenId !== undefined && owner !== undefined) {
+        const alreadyRequested = requestedCutover?.genId === priorFallbackGenId
+          && (priorFallbackEpoch === undefined || requestedCutover?.epoch === priorFallbackEpoch)
+        if (!alreadyRequested) {
+          requestedCutover = {
+            ...(priorFallbackEpoch === undefined ? {} : { epoch: priorFallbackEpoch }),
+            genId: priorFallbackGenId,
+          }
+          owner.controller.reconnect()
+        }
+        return
+      }
+      fallbackEpoch = epoch
+      fallbackHttpGenId = genId
+      requestedCutover = undefined
+    },
     registerGenerationSource(source) {
       if (generationSource !== undefined) {
         throw new Error('connection: a generation source is already registered')
@@ -311,6 +463,27 @@ export function installConnection(ctx: Context, options: ConnectionInstallOption
       const controller = new ConnectionController(source, {
         ...sinks,
         onConnected: (host) => {
+          if (host.gatewayGenId !== undefined) {
+            wsEpoch = host.gatewayEpoch
+            wsGenId = host.gatewayGenId
+            fallbackEpoch = host.gatewayEpoch
+            fallbackHttpGenId = host.gatewayGenId
+            requestedCutover = undefined
+          } else {
+            wsEpoch = host.gatewayEpoch
+            wsGenId = undefined
+            // Legacy Host without ready genId: if this reconnect was triggered by
+            // an explicit cutover, preserve that target as fallbackHttpGenId; on
+            // an unsolicited reconnect (e.g. gateway restart), clear the baseline.
+            if (requestedCutover !== undefined) {
+              fallbackEpoch = requestedCutover.epoch
+              fallbackHttpGenId = requestedCutover.genId
+              requestedCutover = undefined
+            } else {
+              fallbackEpoch = host.gatewayEpoch
+              fallbackHttpGenId = undefined
+            }
+          }
           const nextGeneration = { id: ++generationId, host }
           publishGeneration(nextGeneration)
           if (!ownsGeneration() || !Object.is(generation, nextGeneration)) return

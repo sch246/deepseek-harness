@@ -12,10 +12,12 @@ import type { SessionProjectionChange, SessionEventEntry } from '../types.ts'
 export type EventItem =
   | { readonly type: 'event'; readonly session: Session; readonly event: SessionEvent }
   | { readonly type: 'created'; readonly session: Session; readonly end: number }
+  | { readonly type: 'external'; readonly events: readonly SessionEvent[] }
 
 /** A single subscription buffers before either consumption mode starts. */
 export class EventListener implements Disposable {
   private readonly buffer: ListenerBuffer<SessionEventEntry> | undefined
+  private readonly input: { append(item: EventItem): void; prepend(item: EventItem): void }
   private readonly disposes: (() => void)[] = []
   private firstReceivedSeq: number | undefined
   private nextExpectedSeq: number | undefined
@@ -32,6 +34,7 @@ export class EventListener implements Disposable {
     const buffer = queue ?? new ListenerBuffer(ctx, signal)
     this.buffer = queue === undefined ? buffer as ListenerBuffer<SessionEventEntry> : undefined
     const input = buffer.createInput<EventItem>(item => this.transform(item))
+    this.input = input
     const target = sessionId
     try {
       this.disposes.push(ctx.on('session/event', (session, event) => {
@@ -65,6 +68,19 @@ export class EventListener implements Disposable {
    * @param cursor - snapshot cut set before consuming the queue. */
   setCursor(cursor: number): void {
     this.nextExpectedSeq = cursor + 1
+  }
+
+  /**
+   * Feed externally observed durable events (e.g. tailed from disk while a
+   * retiring Host generation owns the Session writer lock) through the same
+   * contiguous-sequence queue as local live events.
+   * @param events - chronological slice of committed Session events.
+   */
+  pushExternalEvents(events: readonly SessionEvent[]): void {
+    if (this.disposes.length === 0 || events.length === 0) return
+    const first = events[0]
+    if (first !== undefined) this.recordFirst(first.seq)
+    this.input.append({ type: 'external', events })
   }
 
   private *transform(item: EventItem): Iterable<SessionEventEntry> {
@@ -113,6 +129,18 @@ export function eventItem(item: EventItem, next?: number): {
       throw new RemoteError('gateway/internal', `session event stream skipped seq ${String(next)}`, {})
     }
     return { events: [item.event], next: item.event.seq + 1 }
+  }
+  if (item.type === 'external') {
+    const uncovered: SessionEvent[] = []
+    for (const event of item.events) {
+      if (next !== undefined && event.seq < next) continue
+      if (next !== undefined && event.seq !== next) {
+        throw new RemoteError('gateway/internal', `session event stream skipped seq ${String(next)}`, {})
+      }
+      uncovered.push(event)
+      next = event.seq + 1
+    }
+    return { events: uncovered, next }
   }
   const start = next ?? item.session.firstLiveSeq
   if (start >= item.end) return { events: [], next }

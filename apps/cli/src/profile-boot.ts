@@ -294,6 +294,9 @@ export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Con
   const app: { current?: Context } = {}
   let disposal: Promise<void> | undefined
   const dispose = (): Promise<void> => disposal ??= (async () => {
+    // Mark Host shutdown before disposing fibers so SessionController does not
+    // broadcast `api-session/removed` to live browsers during graceful restart.
+    ;(globalThis as Record<PropertyKey, unknown>)[Symbol.for('dsh.kernel.shuttingDown')] = true
     const failures: unknown[] = []
     for (const release of [() => app.current?.fiber.dispose(), disposeProxy]) {
       try { await release() } catch (error) { failures.push(error) }
@@ -319,9 +322,24 @@ export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Con
     // complete; SIGINT is a user interrupt and reports 130.
     process.on('SIGTERM', () => { interrupt(0) })
     process.on('SIGINT', () => { interrupt(130) })
-    installFailLoud(NAME, process, async () => {
-      await app.current?.fiber.dispose()
-    })
+    // Managed long-lived Web daemons (under dual-generation gateway or explicit opt-in)
+    // stay strictly fail-loud during boot/appReady, then switch to bounded runtime
+    // unhandledRejection containment so one stray async error cannot kill active sessions.
+    const allowRuntimeContainment =
+      options.profile === 'web'
+      && process.env.DSH_FAIL_LOUD_RUNTIME !== '1'
+      && (Boolean(process.env.DSH_GATEWAY_URL) || process.env.DSH_RUNTIME_CONTAINMENT === '1')
+    let runtimeContainmentActive = false
+    installFailLoud(
+      NAME,
+      process,
+      async () => {
+        await app.current?.fiber.dispose()
+      },
+      allowRuntimeContainment
+        ? { canContainRuntimeRejection: () => runtimeContainmentActive }
+        : undefined,
+    )
 
     const rootConfig = join(composed.profile.dir, PROFILE_ROOT_FILENAME)
     const profileContext: ProfileContext = {
@@ -334,6 +352,7 @@ export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Con
       overlays: composed.overlays, telemetryDisabledEnv: process.env.DSH_TELEMETRY_DISABLED,
     }
     const ctx = await boot(NAME, rootConfig, readProfilePatches(NAME, profileContext, composed.profile), async (hostCtx) => {
+      Reflect.deleteProperty(globalThis, Symbol.for('dsh.kernel.shuttingDown'))
       app.current = hostCtx
       hostCtx.provide('profileContext', profileContext)
       // Before any config-tree entry mounts, so plugins resolve all launch-time
@@ -355,6 +374,15 @@ export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Con
       && ctx.fiber.state === FiberState.ACTIVE
       && ctx.get('loader') !== undefined) {
       appReady.commit()
+      if (allowRuntimeContainment) {
+        // Defer activation by one event-loop turn so any synchronous/microtask
+        // failure thrown inside appReady.onReady() still fails loud on boot.
+        setImmediate(() => {
+          if (!signalShutdown.signal.aborted && app.current?.fiber.state === FiberState.ACTIVE) {
+            runtimeContainmentActive = true
+          }
+        }).unref?.()
+      }
     }
     return { ctx, shutdown }
   } catch (error) {

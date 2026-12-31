@@ -255,6 +255,8 @@ export class AgentRegistry extends Service {
 
   private turnBoundaryProjectionHandle!: ProjectionHandle<TurnBoundaryProjection>
   private store = new Map<SessionId, AgentEntry>()
+  private readonly activityLeases = new Map<SessionId, number>()
+  private readonly activityLeaseReleaseListeners = new Set<(id: SessionId) => void>()
   private factory: FactorySlot | undefined
   private readonly initiators = new AsyncLocalStorage<Agent | undefined>()
   private readonly initiatorRuns = new AsyncLocalStorage<InitiatorRun>()
@@ -595,6 +597,68 @@ export class AgentRegistry extends Service {
    */
   list(): Agent[] {
     return [...this.store.values()].map(entry => entry.agent)
+  }
+
+  /**
+   * Hold a ref-counted activity lease for a Session while an admitted async
+   * operation (such as prompt preflight or file upload) is in flight before
+   * work enters the Agent inbox. Draining idle-agent release must not dispose
+   * an Agent while any lease is held.
+   * @param id - Session identity to retain against draining idle disposal.
+   * @returns idempotent release callback that notifies release listeners once
+   *   the last lease for `id` is released.
+   */
+  retainActivity(id: SessionId): () => void {
+    const next = (this.activityLeases.get(id) ?? 0) + 1
+    this.activityLeases.set(id, next)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const remaining = (this.activityLeases.get(id) ?? 0) - 1
+      if (remaining > 0) {
+        this.activityLeases.set(id, remaining)
+        return
+      }
+      this.activityLeases.delete(id)
+      for (const listener of [...this.activityLeaseReleaseListeners]) {
+        try {
+          listener(id)
+        } catch (error: unknown) {
+          this.ctx.logger.warn(`agent "${id}": activity lease release listener threw: ${String(error)}`)
+        }
+      }
+    }
+  }
+
+  /**
+   * Check whether one or more activity leases are currently held for a Session.
+   * @param id - Session identity to check.
+   * @returns `true` while at least one activity lease is held for `id`.
+   */
+  hasActivityLease(id: SessionId): boolean {
+    return (this.activityLeases.get(id) ?? 0) > 0
+  }
+
+  /**
+   * List every Session identity that currently has at least one active lease.
+   * @returns a fresh array of leased Session identities.
+   */
+  activeLeaseSessionIds(): readonly SessionId[] {
+    return [...this.activityLeases.keys()]
+  }
+
+  /**
+   * Subscribe to notifications when the final activity lease for a Session is
+   * released so draining idle-release can re-evaluate the Agent promptly.
+   * @param listener - callback invoked with the released Session identity.
+   * @returns idempotent unsubscribe callback.
+   */
+  onActivityLeaseReleased(listener: (id: SessionId) => void): () => void {
+    this.activityLeaseReleaseListeners.add(listener)
+    return () => {
+      this.activityLeaseReleaseListeners.delete(listener)
+    }
   }
 
   /** Reject new initiator boundaries while inherited continuations drain. */

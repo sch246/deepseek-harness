@@ -32,6 +32,8 @@ export type {
   ConnectionRequestBodyMode,
   ConnectionTrustRequest,
   ClientRequest,
+  GatewayEpoch,
+  GatewayGenId,
   HostConnectionHandle,
   HostConnectionFetch,
   HostConnectionRpc,
@@ -39,7 +41,7 @@ export type {
   ServerResponse,
 } from './rpc.ts'
 export type { PeerId, PeerScope, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
-export { RpcId, transportError } from './rpc.ts'
+export { RpcId, parseGatewayEpoch, parseGatewayGenId, transportError } from './rpc.ts'
 export { Peer } from './peer.ts'
 export type { PeerOptions } from './peer.ts'
 export { CONNECT_PATH, type ConnectionInteractions } from './connect-protocol.ts'

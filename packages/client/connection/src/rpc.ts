@@ -15,6 +15,36 @@ export function RpcId(id: string): RpcId {
   return id as RpcId
 }
 
+/** Opaque Gateway process epoch scoping Host generation identities across restarts. */
+export type GatewayEpoch = Branded<'gateway-epoch'>
+
+/**
+ * Validate and brand an untrusted Gateway process epoch string.
+ * @param value - untrusted wire header or environment value.
+ * @returns branded Gateway epoch, or `undefined` when absent or malformed.
+ */
+export function parseGatewayEpoch(value: unknown): GatewayEpoch | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > 128 || /[\r\n\0]/.test(trimmed)) return undefined
+  return trimmed as GatewayEpoch
+}
+
+/** Opaque Host generation identity within one {@link GatewayEpoch}. */
+export type GatewayGenId = Branded<'gateway-gen-id'>
+
+/**
+ * Validate and brand an untrusted Gateway Host generation identity string.
+ * @param value - untrusted wire header or environment value.
+ * @returns branded positive-integer Host generation id, or `undefined` when absent or malformed.
+ */
+export function parseGatewayGenId(value: unknown): GatewayGenId | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > 16 || !/^[1-9]\d*$/.test(trimmed)) return undefined
+  return trimmed as GatewayGenId
+}
+
 /** Carrier-neutral failure returned by one logical RPC endpoint. */
 export interface ConnectionRpcFailure {
   readonly code: string
@@ -291,6 +321,14 @@ export interface ConnectionFetchHandler {
   fetch(request: Request, peer: PeerScope): Promise<Response>
 }
 
+/** Optional per-call routing metadata passed to the HTTP Connection RPC carrier. */
+export interface ClientConnectionRpcCallOptions {
+  /** Pin the HTTP RPC to one specific live Host generation (e.g. `$events/result`). */
+  readonly targetGenId?: GatewayGenId
+  /** Gateway epoch that scopes {@link targetGenId}. */
+  readonly targetEpoch?: GatewayEpoch
+}
+
 /** Client caller for logical RPC channels carried by the current transport. */
 export interface ClientConnectionRpc {
   /**
@@ -299,6 +337,7 @@ export interface ClientConnectionRpc {
    * @param endpoint - channel-relative endpoint such as `goals/create`.
    * @param payload - channel-owned request payload.
    * @param signal - optional caller cancellation.
+   * @param options - optional generation routing metadata for gateway-pinned calls.
    * @returns the endpoint-owned success/error result; correlation stays inside Connection.
    */
   call(
@@ -306,6 +345,7 @@ export interface ClientConnectionRpc {
     endpoint: string,
     payload: unknown,
     signal?: AbortSignal,
+    options?: ClientConnectionRpcCallOptions,
   ): Promise<ConnectionRpcResult<unknown>>
 
   /**

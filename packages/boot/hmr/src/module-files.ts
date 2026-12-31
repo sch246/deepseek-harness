@@ -1,5 +1,6 @@
 /** Disk identities of loaded module files, used to find modules whose files changed after loading. */
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -36,10 +37,25 @@ function identityOf(url: string): FileIdentity | undefined {
  * timestamp resolution, so a reinstall between loading and the next comparison is detected at the cost of reloading a
  * module that was first loaded after such a write.
  */
+function contentHashOf(url: string): string | undefined {
+  try {
+    return createHash('sha256').update(readFileSync(fileURLToPath(url))).digest('hex')
+  } catch (_error) {
+    return undefined
+  }
+}
+
 export class ModuleFiles {
   /** Identity per recorded module; `undefined` marks a stale module, such as a pending one first loaded after the last observation. */
   private records = new Map<string, string | undefined>()
+  /** Optional SHA-256 content hashes used to filter out identical-byte rebuilds (`rm -rf lib && tsc` + `file:` hardlink sync). */
+  private hashes = new Map<string, string | undefined>()
   private observedAt = Date.now()
+  private readonly verifyContentHash: boolean
+
+  constructor(options: { verifyContentHash?: boolean } = {}) {
+    this.verifyContentHash = options.verifyContentHash === true
+  }
 
   /**
    * The current time of the clock the operating system stamps local file writes with, read from a new marker file that is
@@ -79,8 +95,22 @@ export class ModuleFiles {
         stale.add(url)
         continue
       }
-      if (this.records.has(url) ? this.records.get(url) !== identity.key
-        : identity.modifiedAt >= this.observedAt - TIMESTAMP_RESOLUTION_MS) stale.add(url)
+      const recorded = this.records.get(url)
+      const statChanged = this.records.has(url)
+        ? recorded !== identity.key
+        : identity.modifiedAt >= this.observedAt - TIMESTAMP_RESOLUTION_MS
+      if (!statChanged) continue
+
+      if (this.verifyContentHash && this.hashes.has(url)) {
+        const previousHash = this.hashes.get(url)
+        const currentHash = contentHashOf(url)
+        if (previousHash !== undefined && currentHash === previousHash) {
+          // Identical bytes (e.g. clean rebuild + pnpm file: re-hardlink); refresh stat key and skip false stale.
+          this.records.set(url, identity.key)
+          continue
+        }
+      }
+      stale.add(url)
     }
     return { stale, seen }
   }
@@ -100,17 +130,25 @@ export class ModuleFiles {
   } = {}): void {
     const { seen = new Map<string, string | undefined>(), retained = new Set<string>(), at = this.now() } = options
     const records = new Map<string, string | undefined>()
+    const hashes = new Map<string, string | undefined>()
     for (const url of urls) {
-      if (retained.has(url)) records.set(url, this.records.get(url))
-      else if (seen.has(url)) records.set(url, seen.get(url))
-      else {
+      if (retained.has(url)) {
+        records.set(url, this.records.get(url))
+        if (this.verifyContentHash && this.hashes.has(url)) hashes.set(url, this.hashes.get(url))
+      } else if (seen.has(url)) {
+        records.set(url, seen.get(url))
+        if (this.verifyContentHash) hashes.set(url, contentHashOf(url))
+      } else {
         // A module first loaded since `at` may have been evaluated before a write that followed it. A write in the same
         // file clock tick as `at` counts as earlier, so files installed just before the comparison are not reloaded.
         const identity = identityOf(url)
-        records.set(url, identity === undefined || identity.modifiedAt > at ? undefined : identity.key)
+        const fresh = identity !== undefined && identity.modifiedAt <= at
+        records.set(url, fresh ? identity.key : undefined)
+        if (this.verifyContentHash) hashes.set(url, fresh ? contentHashOf(url) : undefined)
       }
     }
     this.records = records
+    this.hashes = hashes
     this.observedAt = at
   }
 
@@ -119,6 +157,9 @@ export class ModuleFiles {
    * @param urls `file:` URLs of the re-evaluated modules.
    */
   refresh(urls: Iterable<string>): void {
-    for (const url of urls) this.records.set(url, identityOf(url)?.key)
+    for (const url of urls) {
+      this.records.set(url, identityOf(url)?.key)
+      if (this.verifyContentHash) this.hashes.set(url, contentHashOf(url))
+    }
   }
 }

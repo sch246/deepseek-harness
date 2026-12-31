@@ -6,6 +6,8 @@ export * from './events.ts'
 export * from './factor-plan.ts'
 /** Plugin fiber lifecycle, effects, and config validation helpers. */
 export * from './fiber.ts'
+/** Thin in-process micro-generation slots for stable-shell plugins. */
+export * from './generation-slot.ts'
 /** Public read-only diagnostic, topology observation, and scoped-service facade. */
 export * from './kernel.ts'
 /** Logger facade, logger service, message, exporter, and formatting types. */

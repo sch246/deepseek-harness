@@ -4,7 +4,7 @@ import { hostname } from 'node:os'
 import { resolve } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-fs'
-import { Context, Service } from '@deepseek-ai/cordis'
+import { Context, FiberState, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { errorChain, ReasoningEffortId, type MessageSource } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-client-file-upload'
@@ -15,6 +15,7 @@ import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { Remote, RemoteError, TypertRemoteService, principalOf, type TypertResourceResolveInput } from '@deepseek-ai/dsh-typert-protocol'
 import { canonicalClientTimeZone } from '@deepseek-ai/dsh-util-time'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
+import type { SessionActivity } from '@deepseek-ai/dsh-workspace'
 import type {} from '@deepseek-ai/dsh-api-remote-access'
 import {
   ApiSessionAgentController,
@@ -24,7 +25,7 @@ import { SessionCommandController, hasPromptContent } from './commands.ts'
 import { SessionControlController } from './control.ts'
 import { HistoryController } from './history/controller.ts'
 import { StateController } from './state/controller.ts'
-import { WebController } from './web/controller.ts'
+import { WebController, type CrossGenFollowFrame, type WebCrossGenBridge } from './web/controller.ts'
 import { SessionFileReferences } from './file-references.ts'
 import { ApiSessionList } from './list.ts'
 import { buildModelCatalog, hasProviderApiKey } from './catalog.ts'
@@ -115,7 +116,9 @@ export interface Config {
 }
 
 /** Deployment policy after schema defaults have been applied. */
-type ResolvedConfig = Config & { readonly listWorkSliceMs: number }
+type ResolvedConfig = Config & {
+  readonly listWorkSliceMs: number
+}
 
 /** Host integrations replaceable by direct unit tests. */
 export interface SessionControllerInternals {
@@ -170,6 +173,15 @@ export class SessionController extends TypertRemoteService {
   private readonly listWorkSliceMs: number
   private readonly promotions = new Set<Promise<void>>()
   private readonly externalObservedRunning = new Set<SessionId>()
+  private readonly drainingCrossGenRunning = new Set<SessionId>()
+  private readonly externalRunningListeners = new Set<(sessionId: SessionId, running: boolean) => void>()
+  private readonly drainingCrossGenListeners = new Set<(sessionId: SessionId, running: boolean) => void>()
+  private drainingOwnersUncertain = false
+  private hasLiveDrainingGenerations = false
+  private drainingArchiveActivityHandler: ((sessionId: SessionId) => Promise<readonly SessionActivity[]>) | undefined
+  private drainingArchiveStopHandler: ((sessionId: SessionId) => Promise<void>) | undefined
+  private drainingReadStateHandler: ((sessionId: SessionId, signal: AbortSignal) => Promise<SessionState | undefined>) | undefined
+  private drainingOpenFollowHandler: WebCrossGenBridge['openOwnerFollow']
 
   /**
    * @param ctx - Host context containing the Session capability assembly.
@@ -178,7 +190,8 @@ export class SessionController extends TypertRemoteService {
    */
   constructor(ctx: Context, config: Config, internals: SessionControllerInternals = {}) {
     super(ctx, 'sessionController', { namespace: 'session' })
-    this.listWorkSliceMs = SessionController.Config(config).listWorkSliceMs
+    const resolvedConfig = SessionController.Config(config)
+    this.listWorkSliceMs = resolvedConfig.listWorkSliceMs
     this.fileApplications = internals.fileApplications ?? nativeFileApplications
     this.openFileApplication = internals.openFileApplication ?? openNativeFileApplication
     this.openPath = internals.openPath ?? openNativeAssociatedPath
@@ -203,14 +216,44 @@ export class SessionController extends TypertRemoteService {
     // follower before waiting for already-admitted promotions.
     ctx.effect(() => async () => {
       this.externalObservedRunning.clear()
+      this.drainingCrossGenRunning.clear()
+      this.drainingOwnersUncertain = false
+      this.hasLiveDrainingGenerations = false
+      this.drainingArchiveActivityHandler = undefined
+      this.drainingArchiveStopHandler = undefined
+      this.drainingReadStateHandler = undefined
+      this.drainingOpenFollowHandler = undefined
+      this.externalRunningListeners.clear()
+      this.drainingCrossGenListeners.clear()
       await Promise.allSettled([...this.promotions])
     }, 'session-controller.promotions')
     // Assistant-stream observation must be live before the list read yields: an Agent's
     // opening frame arriving during that await would otherwise have no listener.
     this.historyController = new HistoryController(ctx)
-    this.stateController = new StateController(ctx, this.historyController)
-    this.webController = new WebController(ctx, this.historyController, (observation) => { this.promote(observation) })
-    this.listState = new ApiSessionList(ctx, this.listWorkSliceMs, id => this.externalObservedRunning.has(id))
+    this.stateController = new StateController(ctx, this.historyController, {
+      isExternallyRunning: id => this.isAnyExternallyRunning(id),
+      isDrainingCrossGenRunning: id => this.drainingCrossGenRunning.has(id),
+      readExternalState: (id, signal) => this.drainingReadStateHandler?.(id, signal) ?? Promise.resolve(undefined),
+      onChange: listener => this.onExternalRunningChange(listener),
+    })
+    this.webController = new WebController(
+      ctx,
+      this.historyController,
+      (observation) => { this.promote(observation) },
+      {
+        isDrainingCrossGenRunning: id => this.drainingCrossGenRunning.has(id),
+        onDrainingCrossGenRunningChange: listener => this.onDrainingCrossGenRunningChange(listener),
+        publishExternalProjections: (id, baseline) => { this.controlState.publishExternalProjections(id, baseline) },
+        openOwnerFollow: (id, afterSeq, assistantStream, signal) => {
+          const opener = this.drainingOpenFollowHandler
+          if (opener === undefined) {
+            return (async function* (): AsyncIterable<CrossGenFollowFrame> {})()
+          }
+          return opener(id, afterSeq, assistantStream, signal)
+        },
+      },
+    )
+    this.listState = new ApiSessionList(ctx, this.listWorkSliceMs, id => this.isAnyExternallyRunning(id))
     await this.commands.initialize()
     ctx.assertActive()
     await this.listState.initialize()
@@ -223,11 +266,60 @@ export class SessionController extends TypertRemoteService {
     // answer the Workspace registry's archive-admission events.
     ctx.plugin(ArchivedSessionGate)
 
+    // Cross-generation archive coordination: when any retiring Host generation is
+    // live, query its `workspace/session-activity` (covering turns, subagent
+    // descendants, and background jobs) and route `workspace/session-stop` to it.
+    // Never let an unreachable draining port or transient uncertainty block
+    // archiving completely idle unrelated sessions.
+    ctx.on('workspace/session-activity', async ({ sessionId }, next) => {
+      const activityHandler = this.drainingArchiveActivityHandler
+      const knownRunning = this.drainingCrossGenRunning.has(sessionId)
+      if (activityHandler !== undefined && !this.drainingOwnersUncertain) {
+        try {
+          const remoteActivities = await activityHandler(sessionId)
+          const rest = await next()
+          if (remoteActivities.length > 0) return [...remoteActivities, ...rest]
+          if (knownRunning) return [{ kind: 'turn' }, ...rest]
+          return rest
+        } catch (error: unknown) {
+          this.ctx.logger.warn(
+            `session-controller: cross-gen archive-activity check failed for "${sessionId}": ${errorChain(error)}`,
+          )
+        }
+      }
+      const rest = await next()
+      if (knownRunning) {
+        const own: SessionActivity = { kind: 'turn' }
+        return [own, ...rest]
+      }
+      return rest
+    })
+    ctx.on('workspace/session-stop', async ({ sessionId }) => {
+      if (!this.hasLiveDrainingGenerations
+        && !this.drainingCrossGenRunning.has(sessionId)
+        && !this.drainingOwnersUncertain) return
+      const handler = this.drainingArchiveStopHandler
+      if (handler !== undefined) {
+        await handler(sessionId)
+      }
+    })
+
     ctx.on('session/created', (session) => {
       ctx.emit('api-session/added', this.listState.summaryFor(session))
     })
     ctx.on('session/disposed', (session) => {
       this.externalObservedRunning.delete(session.id)
+      // During dual-generation draining or Host process shutdown, live Sessions
+      // detach only to release `session.lock` or tear down the process; the
+      // durable session still exists on disk and must not be broadcast to live
+      // browsers as removed.
+      const g = globalThis as Record<PropertyKey, unknown>
+      const draining = (ctx.get('kernel') as { isDraining?: boolean } | undefined)?.isDraining === true
+        || g[Symbol.for('dsh.kernel.draining')] === true
+      const shuttingDown = g[Symbol.for('dsh.kernel.shuttingDown')] === true
+        || (ctx.root.fiber.state !== FiberState.ACTIVE && ctx.root.fiber.state !== FiberState.LOADING)
+        || (ctx.fiber.state !== FiberState.ACTIVE && ctx.fiber.state !== FiberState.LOADING)
+      if (draining || shuttingDown) return
       ctx.emit('api-session/removed', session.id)
     })
     const publishAgentAvailability = ({ agent }: { agent: Agent }): undefined => {
@@ -255,10 +347,22 @@ export class SessionController extends TypertRemoteService {
    */
   private promote(observation: SessionObservation): void {
     const sessionId = observation.header.id
+    if (this.drainingCrossGenRunning.has(sessionId)) {
+      observation[Symbol.dispose]()
+      return
+    }
     const task = (async () => {
       using ownedObservation = observation
       const result = await this.agents.resolveObservedAgent(ownedObservation)
-      if ('error' in result) this.ctx.emit('api-session/error', sessionId, result.error.message)
+      if ('error' in result) {
+        // Suppress spurious writer-held banners while a draining generation
+        // still owns or is actively releasing this session's lock.
+        if (result.error.code === 'session/writer-held'
+          && (this.drainingCrossGenRunning.has(sessionId) || this.drainingOwnersUncertain)) {
+          return
+        }
+        this.ctx.emit('api-session/error', sessionId, result.error.message)
+      }
     })().catch((error: unknown) => {
       this.ctx.logger.error(`session-controller: background activation for "${sessionId}" failed: ${errorChain(error)}`)
     })
@@ -280,6 +384,129 @@ export class SessionController extends TypertRemoteService {
     const live = this.ctx.sessions.get(sessionId)
     if (live !== undefined) {
       this.ctx.emit('api-session/added', this.listState.summaryFor(live))
+    } else {
+      const effectiveRunning = this.isEffectiveRunning(sessionId)
+      this.ctx.emit('api-session/status', sessionId, effectiveRunning)
+    }
+    this.notifyExternalRunning(sessionId, this.isAnyExternallyRunning(sessionId))
+  }
+
+  /**
+   * Synchronize the set of sessions currently running on live draining Host
+   * generations (pushed by the dual-generation gateway). Kept strictly separate
+   * from `externalObservedRunning` so local drain telemetry never double-counts
+   * cross-generation ownership.
+   * @param sessionIds - session ids actively owned by retiring generations.
+   * @param options - uncertainty flag and cross-gen owner delegates (activity, stop, live state, live follow).
+   */
+  setDrainingCrossGenRunning(
+    sessionIds: Iterable<SessionId>,
+    options: {
+      readonly uncertain?: boolean
+      readonly hasLiveDrainingGenerations?: boolean
+      readonly archiveActivity?: (sessionId: SessionId) => Promise<readonly SessionActivity[]>
+      readonly archiveStop?: (sessionId: SessionId) => Promise<void>
+      readonly readExternalState?: (sessionId: SessionId, signal: AbortSignal) => Promise<SessionState | undefined>
+      readonly openOwnerFollow?: WebCrossGenBridge['openOwnerFollow']
+    } = {},
+  ): void {
+    const next = new Set<SessionId>()
+    for (const id of sessionIds) {
+      if (typeof id === 'string' && id.length > 0) next.add(id)
+    }
+    this.drainingOwnersUncertain = options.uncertain === true
+    this.hasLiveDrainingGenerations = options.hasLiveDrainingGenerations ?? (next.size > 0 || options.archiveActivity !== undefined || options.archiveStop !== undefined)
+    this.drainingArchiveActivityHandler = options.archiveActivity
+    this.drainingArchiveStopHandler = options.archiveStop
+    this.drainingReadStateHandler = options.readExternalState
+    this.drainingOpenFollowHandler = options.openOwnerFollow
+
+    const added: SessionId[] = []
+    const removed: SessionId[] = []
+    for (const id of next) {
+      if (!this.drainingCrossGenRunning.has(id)) added.push(id)
+    }
+    for (const id of this.drainingCrossGenRunning) {
+      if (!next.has(id)) removed.push(id)
+    }
+    for (const id of added) this.drainingCrossGenRunning.add(id)
+    for (const id of removed) this.drainingCrossGenRunning.delete(id)
+
+    for (const id of added) {
+      this.ctx.emit('api-session/status', id, true)
+      this.notifyDrainingCrossGen(id, true)
+      this.notifyExternalRunning(id, true)
+    }
+    for (const id of removed) {
+      const effectiveRunning = this.isEffectiveRunning(id)
+      this.ctx.emit('api-session/status', id, effectiveRunning)
+      this.notifyDrainingCrossGen(id, false)
+      this.notifyExternalRunning(id, this.isAnyExternallyRunning(id))
+    }
+  }
+
+  /**
+   * Check whether a Session is currently reported as running on a retiring Host generation.
+   * @param sessionId - Session identity to check.
+   * @returns `true` when `sessionId` is currently mirrored as owned by a draining generation.
+   */
+  isDrainingCrossGenRunning(sessionId: SessionId): boolean {
+    return this.drainingCrossGenRunning.has(sessionId)
+  }
+
+  /**
+   * List Session identities running locally in this Host generation (local live Agents
+   * plus locally observed external runtimes), strictly excluding cross-generation mirrors.
+   * @returns fresh array of locally owned running Session identities.
+   */
+  getLocalRunningSessionIds(): readonly SessionId[] {
+    const ids = new Set<SessionId>()
+    for (const agent of this.ctx.agents.list()) {
+      if (agent.status === 'running' || agent.inbox.nextStep.length > 0 || agent.inbox.nextTurn.length > 0) {
+        ids.add(agent.id)
+      }
+    }
+    for (const id of this.externalObservedRunning) {
+      ids.add(id)
+    }
+    return [...ids]
+  }
+
+  private isAnyExternallyRunning(sessionId: SessionId): boolean {
+    return this.externalObservedRunning.has(sessionId) || this.drainingCrossGenRunning.has(sessionId)
+  }
+
+  private isEffectiveRunning(sessionId: SessionId): boolean {
+    return this.ctx.agents.get(sessionId)?.status === 'running' || this.isAnyExternallyRunning(sessionId)
+  }
+
+  private onExternalRunningChange(listener: (sessionId: SessionId, running: boolean) => void): () => void {
+    this.externalRunningListeners.add(listener)
+    return () => { this.externalRunningListeners.delete(listener) }
+  }
+
+  private onDrainingCrossGenRunningChange(listener: (sessionId: SessionId, running: boolean) => void): () => void {
+    this.drainingCrossGenListeners.add(listener)
+    return () => { this.drainingCrossGenListeners.delete(listener) }
+  }
+
+  private notifyExternalRunning(sessionId: SessionId, running: boolean): void {
+    for (const listener of [...this.externalRunningListeners]) {
+      try {
+        listener(sessionId, running)
+      } catch (error: unknown) {
+        this.ctx.logger.warn(`session-controller: external running listener threw: ${errorChain(error)}`)
+      }
+    }
+  }
+
+  private notifyDrainingCrossGen(sessionId: SessionId, running: boolean): void {
+    for (const listener of [...this.drainingCrossGenListeners]) {
+      try {
+        listener(sessionId, running)
+      } catch (error: unknown) {
+        this.ctx.logger.warn(`session-controller: draining cross-gen listener threw: ${errorChain(error)}`)
+      }
     }
   }
 

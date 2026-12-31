@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { StorageError } from '@deepseek-ai/dsh-storage'
 import type { KvUnit, KvUnitDescriptor } from '@deepseek-ai/dsh-storage'
 import { writeAtomic } from './atomic.ts'
+import { assertWritableWhileNotDraining, registerStorageDrainWaiter } from './draining.ts'
 import { parse, serialize } from './format.ts'
 import type { UnitState } from './format.ts'
 
@@ -54,15 +55,18 @@ export async function openSingleUnit(
 
 class SingleJsonUnit implements KvUnit {
   private closed = false
-  /** In-flight publishes; close() drains them before releasing the unit. */
+  /** In-flight publishes; close() and draining barrier both drain them. */
   private readonly inFlight = new Set<Promise<void>>()
+  private readonly unregisterDrainWaiter: () => void
 
   constructor(
     private readonly descriptor: KvUnitDescriptor,
     private readonly path: string,
     private readonly state: UnitState,
     private readonly onClose: () => void,
-  ) {}
+  ) {
+    this.unregisterDrainWaiter = registerStorageDrainWaiter(this.inFlight)
+  }
 
   // oxlint-disable-next-line typescript/require-await -- async keeps the closed guard a rejection, not a synchronous throw
   async loadAll(): Promise<{ tables: Record<string, Record<string, unknown>>; global: unknown }> {
@@ -75,7 +79,7 @@ class SingleJsonUnit implements KvUnit {
   }
 
   async putRecord(table: string, key: string, value: unknown): Promise<void> {
-    this.assertOpen()
+    this.assertWritable()
     const records = this.records(table)
     const hadKey = records.has(key)
     const previous = records.get(key)
@@ -94,7 +98,7 @@ class SingleJsonUnit implements KvUnit {
   }
 
   async deleteRecords(table: string, keys: readonly string[]): Promise<void> {
-    this.assertOpen()
+    this.assertWritable()
     const records = this.records(table)
     const removed = new Map<string, unknown>()
     for (const key of new Set(keys)) {
@@ -112,7 +116,7 @@ class SingleJsonUnit implements KvUnit {
   }
 
   async setGlobal(value: unknown): Promise<void> {
-    this.assertOpen()
+    this.assertWritable()
     if (!this.descriptor.hasGlobal) {
       throw new Error(`unit '${this.descriptor.name}' does not declare a global slot`)
     }
@@ -132,6 +136,7 @@ class SingleJsonUnit implements KvUnit {
     }
     this.closed = true
     await Promise.allSettled(this.inFlight)
+    this.unregisterDrainWaiter()
     this.onClose()
   }
 
@@ -139,6 +144,11 @@ class SingleJsonUnit implements KvUnit {
     if (this.closed) {
       throw new StorageError('closed', `unit '${this.descriptor.name}' is closed`)
     }
+  }
+
+  private assertWritable(): void {
+    this.assertOpen()
+    assertWritableWhileNotDraining(this.descriptor.name)
   }
   /* jscpd:ignore-end */
 
@@ -151,13 +161,7 @@ class SingleJsonUnit implements KvUnit {
   }
 
   private async publish(): Promise<void> {
-    // Dual-generation draining barrier: once a retiring generation has yielded
-    // leadership to its successor, suppress global JSON file writes (such as
-    // workspace.json / schedule.json) so it cannot clobber the active generation's
-    // state on disk. Session JSONL persistence uses its own backend and stays live.
-    if ((globalThis as Record<PropertyKey, unknown>)[Symbol.for('dsh.kernel.draining')] === true) {
-      return
-    }
+    assertWritableWhileNotDraining(this.descriptor.name)
     const write = writeAtomic(this.path, serialize(this.descriptor.name, this.state))
     this.inFlight.add(write)
     // Swallow only on the tracking branch: the caller still awaits `write`

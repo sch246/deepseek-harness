@@ -5,13 +5,13 @@
  * @module @deepseek-ai/dsh-tool-fs/src/write
  */
 
-import { fileFields, filePathOf } from './file-path.ts'
+import { fileFields, filePathOf, optionalFilePath } from './file-path.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { DiffCallView, DiffResultView, ToolResult } from '@deepseek-ai/dsh-tools'
 import type { FsWriteOutcome } from '@deepseek-ai/dsh-fs'
 import type {} from '@deepseek-ai/dsh-fs'
-import { computeHunkDiffs, diffsFromMeta, pathFromMeta } from './diff.ts'
+import { computeHunkDiffs, diffsFromMeta, formatMutationWindow, pathFromMeta } from './diff.ts'
 import { remediateFsError } from './error.ts'
 import { mutationResult } from './mutation-result.ts'
 import { sessionResolveOptions } from './session-cwd.ts'
@@ -34,12 +34,19 @@ export function parseWriteArgs(args: { path?: string; file_path?: string; conten
  * @param outcome - the write outcome; its `operation` selects the Created/Updated wording.
  * @returns the model-facing confirmation envelope (no file content is echoed back).
  */
-export function formatWriteOutput(displayPath: string, outcome: Pick<FsWriteOutcome, 'operation'>): string {
+export function formatWriteOutput(
+  displayPath: string,
+  outcome: Pick<FsWriteOutcome, 'operation'> & Partial<Pick<FsWriteOutcome, 'before' | 'after'>>,
+): string {
   const verb = outcome.operation === 'create' ? 'Created' : 'Updated'
+  const preview = outcome.after !== undefined
+    ? formatMutationWindow(outcome.before ?? null, outcome.after)
+    : ''
+  const body = preview ? `${verb} file\n\n${preview}` : `${verb} file`
   return `<path>${displayPath}</path>
 <type>file</type>
 <content>
-${verb} file
+${body}
 </content>`
 }
 
@@ -131,11 +138,12 @@ export function applyWriteTool(ctx: Context, sandbox: FsSandboxController): void
     // Pure display: a diff card. A call-time presenter has no access to prior
     // file content, so `oldText: null` also represents an overwrite here.
     presentCall(args): DiffCallView {
+      const path = optionalFilePath(args) ?? ''
       return {
         card: 'diff',
-        title: `Write ${(args.path ?? args.file_path ?? '')}`,
-        diffs: [{ path: (args.path ?? args.file_path ?? ''), oldText: null, newText: args.content }],
-        locations: [{ path: (args.path ?? args.file_path ?? '') }],
+        title: `Write ${path}`,
+        diffs: [{ path, oldText: null, newText: args.content }],
+        locations: [{ path }],
       }
     },
     // Result-time display repeats the diff because completed views replace the
@@ -143,9 +151,10 @@ export function applyWriteTool(ctx: Context, sandbox: FsSandboxController): void
     // overwrites use the replay-safe args fallback.
     presentResult(args, result: ToolResult): DiffResultView | undefined {
       if (result.isError) return undefined
+      const path = optionalFilePath(args) ?? ''
       const diffs = diffsFromMeta(result.meta)
-        ?? [{ path: pathFromMeta(result.meta) ?? (args.path ?? args.file_path ?? ''), oldText: null, newText: args.content }]
-      return { card: 'diff', title: `Write ${(args.path ?? args.file_path ?? '')}`, diffs }
+        ?? [{ path: pathFromMeta(result.meta) ?? path, oldText: null, newText: args.content }]
+      return { card: 'diff', title: `Write ${path}`, diffs }
     },
   }))
 }

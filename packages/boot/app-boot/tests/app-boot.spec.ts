@@ -9,7 +9,8 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import {
   auditStartupEntries, boot, StartupError,
   FAIL_LOUD_RELEASE_TIMEOUT_MS,
-  installFailLoud, loadEnv, loadLayeredEnv, loadOverlayPatches, resolveConfigPath, type FailLoudEvent, type FailLoudProcess,
+  installFailLoud, loadEnv, loadLayeredEnv, loadOverlayPatches, registerRejectionGuard, resolveConfigPath,
+  type FailLoudEvent, type FailLoudProcess,
 } from '../src/index.ts'
 
 const NAME = 'dsh-test-bin'
@@ -604,6 +605,82 @@ describe('installFailLoud', () => {
     expect(proc.exits).toEqual([])
     await vi.waitFor(() => { expect(proc.exits).toEqual([1]) })
     expect(released).toBe(true)
+  })
+
+  it('respects registered rejection guards and does not mask rejections when a guard throws', () => {
+    const proc = fakeProc()
+    installFailLoud(NAME, proc)
+    const claimed = new Error('scoped kernel_eval rejection')
+    const disposeThrowing = registerRejectionGuard(() => { throw new Error('broken guard') })
+    const disposeClaim = registerRejectionGuard(err => err === claimed)
+    try {
+      proc.rejection(claimed)
+      expect(proc.written).toEqual([])
+      expect(proc.exits).toEqual([])
+
+      proc.rejection(new Error('unclaimed rejection'))
+      expect(proc.written[0]).toContain('fatal load failure')
+      expect(proc.exits).toEqual([1])
+    } finally {
+      disposeClaim()
+      disposeThrowing()
+    }
+  })
+
+  it('contains non-fatal runtime rejections when enabled, escalates on storm or OOM, and keeps uncaughtException fatal', () => {
+    let runtimeReady = false
+    let clock = 1_000
+    const contained: number[] = []
+    const proc = fakeProc()
+    installFailLoud(NAME, proc, undefined, {
+      canContainRuntimeRejection: () => runtimeReady,
+      stormThreshold: 3,
+      stormWindowMs: 10_000,
+      now: () => clock,
+      onRuntimeRejectionContained: (_err, count) => { contained.push(count) },
+    })
+
+    // Before runtimeReady turns true, rejections stay fatal (startup contract).
+    const bootProc = fakeProc()
+    installFailLoud(NAME, bootProc, undefined, { canContainRuntimeRejection: () => false })
+    bootProc.rejection(new Error('startup rejection'))
+    expect(bootProc.exits).toEqual([1])
+
+    // Once runtimeReady is true, non-fatal rejections below storm threshold are contained.
+    runtimeReady = true
+    proc.rejection(new Error('stray plugin rejection 1'))
+    clock += 1_000
+    proc.rejection(new Error('stray plugin rejection 2'))
+    expect(proc.exits).toEqual([])
+    expect(contained).toEqual([1, 2])
+    expect(proc.written[0]).toContain('runtime unhandledRejection contained (1/3')
+    expect(proc.written[1]).toContain('runtime unhandledRejection contained (2/3')
+
+    // Advancing past the sliding window expires older rejections.
+    clock += 15_000
+    proc.rejection(new Error('isolated rejection after window'))
+    expect(proc.exits).toEqual([])
+    expect(contained).toEqual([1, 2, 1])
+
+    // Fatal OOM error bypasses runtime containment and exits 1.
+    const oomProc = fakeProc()
+    installFailLoud(NAME, oomProc, undefined, { canContainRuntimeRejection: () => true })
+    oomProc.rejection(Object.assign(new Error('oom'), { code: 'ERR_OUT_OF_MEMORY' }))
+    expect(oomProc.exits).toEqual([1])
+
+    // Storm (reaching threshold inside window) escalates to fatal exit.
+    clock += 100
+    proc.rejection(new Error('storm 2'))
+    clock += 100
+    proc.rejection(new Error('storm 3'))
+    expect(proc.exits).toEqual([1])
+    expect(proc.written.some(line => line.includes('runtime unhandledRejection storm'))).toBe(true)
+
+    // Synchronous uncaughtException always remains fatal even during runtime containment.
+    const excProc = fakeProc()
+    installFailLoud(NAME, excProc, undefined, { canContainRuntimeRejection: () => true })
+    excProc.exception(new Error('sync corruption'))
+    expect(excProc.exits).toEqual([1])
   })
 })
 

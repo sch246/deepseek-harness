@@ -21,10 +21,12 @@ export class StateListener implements Disposable {
    * @param target - Session to observe.
    * @param signal - caller cancellation.
    * @param readState - passive complete-state reader.
+   * @param onExternalRunningChange - optional subscription for external / cross-gen running changes.
    */
   constructor(
     ctx: Context, target: SessionId, signal: AbortSignal,
     private readonly readState: (signal: AbortSignal) => Promise<SessionState>,
+    onExternalRunningChange?: (listener: (sessionId: SessionId, running: boolean) => void) => () => void,
   ) {
     signal.throwIfAborted()
     this.signal = AbortSignal.any([signal, this.cancellation.signal])
@@ -45,6 +47,9 @@ export class StateListener implements Disposable {
       this.disposes.push(ctx.on('agent/status', ({ agent }) => { notify(agent.id) }, { global: true }))
       this.disposes.push(ctx.on('agent/created', ({ agent }) => { notify(agent.id) }, { global: true }))
       this.disposes.push(ctx.on('agent/disposed', ({ agent }) => { notify(agent.id) }, { global: true }))
+      if (onExternalRunningChange !== undefined) {
+        this.disposes.push(onExternalRunningChange((sessionId) => { notify(sessionId) }))
+      }
       const dispose = ctx.effect(() => close, 'session-controller.state-listener')
       this.disposes.push(() => { void dispose() })
     } catch (error: unknown) {

@@ -17,14 +17,27 @@ import type { VersionedSessionState } from './listener.ts'
 
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000
 
+/** External/cross-gen execution observer used by passive state reads and listeners. */
+export interface StateExternalRunningObserver {
+  readonly isExternallyRunning: (sessionId: SessionId) => boolean
+  readonly isDrainingCrossGenRunning?: (sessionId: SessionId) => boolean
+  readonly readExternalState?: (sessionId: SessionId, signal: AbortSignal) => Promise<SessionState | undefined>
+  readonly onChange: (listener: (sessionId: SessionId, running: boolean) => void) => () => void
+}
+
 /** Reads and waits without activating or cancelling Session execution. */
 export class StateController {
 
   /**
    * @param ctx - live Session and pending Remote event services.
    * @param historyController - passive read entry used for cold state and its bounded output.
+   * @param externalRunning - optional external/cross-generation running-session observer.
    */
-  constructor(private readonly ctx: Context, private readonly historyController: HistoryController) {}
+  constructor(
+    private readonly ctx: Context,
+    private readonly historyController: HistoryController,
+    private readonly externalRunning?: StateExternalRunningObserver,
+  ) {}
 
   /**
    * Read passive execution and pending-input state.
@@ -122,7 +135,13 @@ export class StateController {
   }
 
   private listen(sessionId: SessionId, signal: AbortSignal): StateListener {
-    return new StateListener(this.ctx, sessionId, signal, readSignal => this.readState(sessionId, readSignal))
+    return new StateListener(
+      this.ctx,
+      sessionId,
+      signal,
+      readSignal => this.readState(sessionId, readSignal),
+      this.externalRunning?.onChange,
+    )
   }
 
   /**
@@ -144,19 +163,50 @@ export class StateController {
         pendingInput: this.pendingInput(agent.session.id),
       }
     }
-    const state = await this.historyController.usingObservation({ sessionId, projection: false }, signal, (observation) => {
-      // A live source means the Session attached during this read; report its live state
-      // rather than a live cursor paired with an inactive sample.
-      if (!retried && observation.source === 'live') return undefined
-      if (observation.header.cwd === undefined) rejectNotFound({ kind: 'session', sessionId })
-      return {
-        cursor: observation.cursor,
-        active: false,
-        running: false,
-        queue: null,
-        pendingInput: this.pendingInput(observation.header.id),
+    const drainingOwned = this.externalRunning?.isDrainingCrossGenRunning?.(sessionId) === true
+    if (drainingOwned && this.externalRunning?.readExternalState !== undefined) {
+      try {
+        const remote = await this.externalRunning.readExternalState(sessionId, signal)
+        signal.throwIfAborted()
+        if (remote !== undefined && this.ctx.agents.get(sessionId) === undefined) {
+          const mergedPending = new Set<SessionPendingInput>([
+            ...remote.pendingInput,
+            ...this.pendingInput(sessionId),
+          ])
+          return {
+            ...remote,
+            pendingInput: [...mergedPending],
+          }
+        }
+      } catch (error: unknown) {
+        if (signal.aborted) throw signal.reason
+        this.ctx.logger.warn(
+          `session-controller: cross-gen owner state read failed for "${sessionId}": ${error instanceof Error ? error.message : String(error)}`,
+        )
       }
-    })
+    }
+    const state = await this.historyController.usingObservation(
+      {
+        sessionId,
+        projection: false,
+        ...(drainingOwned ? { includeInterruptedClosers: false } : {}),
+      },
+      signal,
+      (observation) => {
+        // A live source means the Session attached during this read; report its live state
+        // rather than a live cursor paired with an inactive sample.
+        if (!retried && observation.source === 'live') return undefined
+        if (observation.header.cwd === undefined) rejectNotFound({ kind: 'session', sessionId })
+        const externalRunning = this.externalRunning?.isExternallyRunning(sessionId) === true
+        return {
+          cursor: observation.cursor,
+          active: false,
+          running: externalRunning,
+          queue: null,
+          pendingInput: this.pendingInput(observation.header.id),
+        }
+      },
+    )
     signal.throwIfAborted()
     return state ?? this.readState(sessionId, signal, true)
   }

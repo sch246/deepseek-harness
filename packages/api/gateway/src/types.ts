@@ -5,7 +5,14 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { PeerScope, RemoteUplinkWindow, TypertResourceReader } from '@deepseek-ai/dsh-typert-protocol'
-import type { RemoteEventAgentId, RemoteEventHostInfo } from './stream-protocol.ts'
+import type {
+  RemoteEventAgentId,
+  RemoteEventCancellationFrame,
+  RemoteEventHostInfo,
+  RemoteEventId,
+  RemoteEventInvocationFrame,
+  RemoteEventResult,
+} from './stream-protocol.ts'
 
 /** One Remote method request after a carrier has decoded its envelope. */
 export interface InvokeRemoteRequest {
@@ -174,6 +181,40 @@ export interface TypertGateway {
     source: TypertRemoteEventSource,
     host: RemoteEventHostInfo,
   ): () => Promise<void>
+
+  /**
+   * Attach a cross-generation event bridge subscriber on a retiring Host generation.
+   * Immediately replays all unsettled local waterfall events and forwards future
+   * waterfall invocations and cancellations until the returned disposer runs.
+   * @param onFrame - callback receiving each forwarded waterfall invocation or cancellation frame.
+   * @returns idempotent disposer detaching this bridge without cancelling pending events.
+   */
+  attachCrossGenEventBridge?(
+    onFrame: (frame: RemoteEventInvocationFrame | RemoteEventCancellationFrame) => void,
+  ): () => void
+
+  /**
+   * Settle or cancel one pending local waterfall event from a cross-generation bridge.
+   * @param eventId - correlation id of the pending waterfall event.
+   * @param outcome - client result, rejection, or delegation returned by the active generation.
+   * @returns `true` if the event was still pending and accepted the outcome, `false` otherwise.
+   */
+  receiveCrossGenEventResult?(
+    eventId: RemoteEventId,
+    outcome: RemoteEventResult['outcome'],
+  ): boolean
+
+  /**
+   * Register a bridged waterfall event owned by a retiring Host generation so
+   * browser tabs connected to this active generation can view and answer it.
+   * @param frame - waterfall invocation frame replayed from the retiring generation.
+   * @param onResult - callback forwarding the browser outcome back to the retiring generation.
+   * @returns idempotent disposer cancelling the bridged prompt on active-generation browsers without invoking `onResult`.
+   */
+  bridgeExternalRemoteEvent?(
+    frame: RemoteEventInvocationFrame,
+    onResult: (outcome: RemoteEventResult['outcome']) => Promise<void> | void,
+  ): () => void
 
   /**
    * Invoke one live Remote method without assuming a carrier or response envelope.

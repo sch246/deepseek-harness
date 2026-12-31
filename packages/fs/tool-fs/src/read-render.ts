@@ -5,8 +5,6 @@
  * @module @deepseek-ai/dsh-tool-fs/read-render
  */
 
-import { FsError } from '@deepseek-ai/dsh-fs'
-
 /** Default maximum characters returned for a single line (the `readMaxLineLength` config). */
 export const READ_MAX_LINE_LENGTH = 2000
 
@@ -92,26 +90,24 @@ function stripCarriageReturn(line: string): string {
   return line.endsWith('\r') ? line.slice(0, -1) : line
 }
 
-function finish(acc: WindowAccumulator, request: ReadWindow, displayPath: string): WindowResult {
-  if (!acc.truncatedByBytes && request.offset > acc.totalLines && !(acc.totalLines === 0 && request.offset === 1)) {
-    throw new FsError(`offset ${request.offset} is out of range for "${displayPath}" (${acc.totalLines} lines)`, 'FS_NOT_FOUND')
-  }
+function finish(acc: WindowAccumulator): WindowResult {
+  // Clamp out-of-range offsets cleanly to an empty window so the caller receives
+  // an explicit "(End of file - total N lines)" footer instead of an FS_NOT_FOUND error.
   return { lines: acc.lines, totalLines: acc.totalLines, truncatedByBytes: acc.truncatedByBytes }
 }
 
 /**
  * Build one window from streamed or whole-file chunks, enforcing line and byte caps while still
- * scanning to an exact total line count, and throwing `FS_NOT_FOUND` when the requested offset is
- * past EOF.
+ * scanning to an exact total line count, clamping out-of-range offsets to an empty window.
  * @param chunks - decoded text chunks in file order; chunk boundaries carry no meaning.
  * @param request - the resolved window; the caller has already applied its defaults and caps.
- * @param displayPath - the caller-facing path used in the offset-out-of-range error.
+ * @param _displayPath - retained for caller compatibility.
  * @returns the numbered window lines, the total line count seen, and the byte-cap truncation flag.
  */
 export async function buildWindow(
   chunks: AsyncIterable<string> | Iterable<string>,
   request: ReadWindow,
-  displayPath: string,
+  _displayPath?: string,
 ): Promise<WindowResult> {
   const acc = newAccumulator()
   // One char past the truncation point is enough to prove a line overflows.
@@ -140,7 +136,7 @@ export async function buildWindow(
     appendToLineBuffer(chunk.slice(startPos))
   }
   if (lineBuffer.length > 0) flushLine()
-  return finish(acc, request, displayPath)
+  return finish(acc)
 }
 
 /**

@@ -18,6 +18,13 @@ export const REMOTE_EVENT_STREAM_PAYLOAD = { args: {} } as const
 /** Discriminator for the first item proving the Host event source is ready. */
 export const REMOTE_EVENT_STREAM_READY = { type: 'ready' } as const
 
+/**
+ * Reserved Gateway-internal notification emitted immediately after `ready` to
+ * publish authoritative dual-gen Host identity without breaking older clients
+ * whose `ready.host` validator enforces exact `{ home }` keys.
+ */
+export const REMOTE_EVENT_HOST_GENERATION_EVENT = '$gateway/host-generation' as const
+
 /** Opaque identity for one active Client Remote Event generation. */
 export type RemoteEventClientId = Branded<'RemoteEventClientId'>
 
@@ -28,6 +35,10 @@ export type RemoteEventId = Branded<'RemoteEventId'>
 export interface RemoteEventHostInfo {
   /** Host account home used only to abbreviate displayed filesystem paths. */
   readonly home: string
+  /** Opaque gateway process epoch scoping {@link gatewayGenId}, when served via dual-gen gateway. */
+  readonly gatewayEpoch?: Branded<'gateway-epoch'>
+  /** Host generation identity serving this WebSocket stream. */
+  readonly gatewayGenId?: Branded<'gateway-gen-id'>
 }
 
 /** Opening item that binds later HTTP results to this active event stream. */

@@ -15,6 +15,10 @@
  * Zero `@deepseek-ai/*` imports.
  */
 
+import { createKernelEvalTool } from './eval-tool.js'
+
+export { createKernelEvalTool }
+
 function asStringList(value) {
   if (!Array.isArray(value)) return []
   const seen = new Set()
@@ -34,14 +38,29 @@ function summarizePending(pendingChanges = []) {
     target: c.target,
     source: c.source || 'hmr',
     files: Array.isArray(c.files) ? c.files : [],
+    ...(c.requiresRollout ? { requiresRollout: true } : {}),
   }))
 }
 
-export function createKernelUpdateTool(service) {
+function describePending(c) {
+  return `${c.id}:${c.target}${c.requiresRollout ? ' (shell and implementation changed, use rollout)' : ''}`
+}
+
+export function createKernelUpdateTool(service, toolsService = null) {
+  function snapshotToolDefinitions(agent) {
+    if (!toolsService || typeof toolsService.definitions !== 'function') return null
+    try {
+      const defs = toolsService.definitions(agent)
+      if (!Array.isArray(defs)) return null
+      return new Map(defs.filter((d) => d && typeof d.name === 'string').map((d) => [d.name, d]))
+    } catch {
+      return null
+    }
+  }
   return {
     name: 'kernel_update',
     description:
-      'Inspect, actively probe, preview, and selectively apply live DSH runtime updates or trigger a zero-disconnect blue-green generation rollout. Default workflow for existing plugins: `probe` (~40ms active disk scan, no watcher needed) -> `preview` -> `apply` with `selectedChangeIds` targeting ONLY what you changed (leaves unrelated pending edits untouched and keeps sessions alive). Use `rollout` ONLY when changes touch core/shell boundaries, failed entries exist, or profile Bundle plugins were added/removed — prefer this over `systemctl restart`. Note: self-reloading `dsh-kernel-console` may briefly abort that single `apply` call while succeeding in-place; verify with `status`. Respects Kernel Console `policy.agentControl` (open by default; configurable via topbar gear icon).',
+      'Inspect DSH runtime changes. For explicitly replaceable modules, probe then preview and apply only reviewed change IDs with the preview planId. Re-probe and review again if content changes. Use an explicit generation rollout for profile composition, core, or changes without a safe in-process replacement. Rollout reads the whole deployment, not a selection. Data files follow their consumer lifecycle. Check status after activation.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -51,13 +70,13 @@ export function createKernelUpdateTool(service) {
           type: 'string',
           enum: ['status', 'probe', 'preview', 'apply', 'rollout'],
           description:
-            'status: inspect live generation, slots, pending changes, blueGreenNeeded, and policy; probe: actively stat loaded modules on disk (~40ms); preview: inspect blast radius and whether blue-green rollout is required; apply: apply selected (preferred via selectedChangeIds) or all pending changes in-place; rollout: trigger zero-disconnect blue-green generation switch via gateway (old gen drains cleanly with 30m grace window).',
+            'status: inspect live generation, slots, pending changes, blueGreenNeeded, and policy; probe: actively stat loaded modules on disk (~40ms); preview: inspect blast radius and whether blue-green rollout is required; apply: apply reviewed revisions in-place; rollout: trigger zero-disconnect blue-green generation switch via gateway (Erlang 2-gen draining: old gen waits indefinitely while running sessions finish and retires once idle; a 3rd gen arms timed shutdown on older draining gens).',
         },
         selectedChangeIds: {
           type: 'array',
           items: { type: 'string' },
           description:
-            'For action="apply": optional subset of pending change IDs (`chg-...`) or target names (e.g. `dsh-context-os`) to apply selectively; omitted applies the entire pending plan.',
+            'For action="apply": pass exact change IDs from preview. File revisions require a nonempty selection.',
         },
         targets: {
           type: 'array',
@@ -67,7 +86,7 @@ export function createKernelUpdateTool(service) {
         },
         planId: {
           type: 'string',
-          description: 'Optional explicit planId for action="apply".',
+          description: 'Pass the planId returned by preview to bind the update to the observed revisions.',
         },
         reason: {
           type: 'string',
@@ -95,6 +114,12 @@ export function createKernelUpdateTool(service) {
         ? args.reason.trim()
         : `agent-${action || 'update'}`
       const actor = exec?.agent?.name || 'agent'
+      const sourceSessionId =
+        typeof exec?.agent?.session?.id === 'string' && exec.agent.session.id.trim()
+          ? exec.agent.session.id.trim()
+          : typeof exec?.agent?.id === 'string' && exec.agent.id.trim()
+            ? exec.agent.id.trim()
+            : null
       const policy = service.getPolicy()
 
       if (action === 'status') {
@@ -104,7 +129,7 @@ export function createKernelUpdateTool(service) {
           `Kernel Gen #${info.generationId ?? 'single'} (PID ${info.pid}, ${info.draining ? 'draining' : 'active'}, gateway=${info.gatewayEnabled ? 'on' : 'off'})`,
           `Live slots (${info.liveSlotServices.length}): ${info.liveSlotServices.join(', ') || 'none'}`,
           `Failed entries: ${(info.failedEntries || []).length > 0 ? info.failedEntries.join(', ') : 'none'}`,
-          `Pending changes (${pending.length}): ${pending.map((c) => `${c.id}:${c.target}`).join(', ') || 'none'}`,
+          `Pending changes (${pending.length}): ${pending.map(describePending).join(', ') || 'none'}`,
           `Pending plan: ${info.pendingPlan ? `${info.pendingPlan.planId} (${info.pendingPlan.mode})` : 'none'}`,
           `Auto-reload: ${policy.autoReload.enabled ? 'enabled' : 'disabled'} | Agent control: probe=${policy.agentControl.allowProbe}, apply=${policy.agentControl.allowApply}, rollout=${policy.agentControl.allowRollout}`,
         ]
@@ -142,7 +167,7 @@ export function createKernelUpdateTool(service) {
         const newly = res.probe?.newlyRecordedUrls?.length ?? 0
         const ms = res.probe?.durationMs ?? 0
         const text = res.supported
-          ? `Probed ${scanned} loaded modules in ${ms}ms: ${newly} newly detected file(s), ${pending.length} pending change(s) [${pending.map((c) => `${c.id}:${c.target}`).join(', ') || 'none'}], plan=${res.pendingPlan ? `${res.pendingPlan.planId} (${res.pendingPlan.mode})` : 'none'}.`
+          ? `Probed ${scanned} loaded modules in ${ms}ms: ${newly} newly detected file(s), ${pending.length} pending change(s) [${pending.map(describePending).join(', ') || 'none'}], plan=${res.pendingPlan ? `${res.pendingPlan.planId} (${res.pendingPlan.mode})` : 'none'}.`
           : `Active disk probing is unavailable on this generation (${res.reason || 'unsupported'}).`
         return {
           text,
@@ -170,9 +195,13 @@ export function createKernelUpdateTool(service) {
           }
         }
         const res = service.preview({ changedIds: effectiveTargets })
-        const p = res.preview || {}
+        const selected = (info.pendingChanges || []).filter(c => effectiveTargets.includes(c.target) || effectiveTargets.includes(c.id))
+        const rolloutTargets = selected.filter(c => c.requiresRollout).map(c => c.target)
+        const p = { ...res.preview, ...(rolloutTargets.length ? { rolloutTargets } : {}) }
         const text = [
           `Preview for [${effectiveTargets.join(', ')}]:`,
+          `Pending plan: ${info.pendingPlan?.planId || 'none'}; matched revisions: ${selected.map(c => c.id).join(', ') || 'none'}`,
+          ...(rolloutTargets.length ? [`Use rollout for ${rolloutTargets.join(', ')}. The shell and implementation both changed.`] : []),
           `Mode=${p.mode || 'unknown'}, direct=${(p.directAffectedNodes || []).length}, cascade=${(p.cascadeNodes || []).length}, protected=${(p.protectedNodes || []).length}, conflicts=${(p.conflicts || []).length}`,
         ].join('\n')
         return {
@@ -182,6 +211,8 @@ export function createKernelUpdateTool(service) {
             action: 'preview',
             targets: effectiveTargets,
             preview: p,
+            planId: info.pendingPlan?.planId || null,
+            selectedChangeIds: selected.map(c => c.id),
           },
         }
       }
@@ -196,6 +227,20 @@ export function createKernelUpdateTool(service) {
         const rawSelection = asStringList(args.selectedChangeIds)
         const beforeInfo = service.getKernelSessionInfo()
         const pending = beforeInfo.pendingChanges || []
+        if (pending.some(c => c.contentDigest) && (!args.planId?.trim() || rawSelection.length === 0 ||
+          rawSelection.some(id => !pending.some(c => c.id === id)))) {
+          return {
+            text: 'Run preview and pass its planId and exact selectedChangeIds. Names and implicit selections cannot identify exact file revisions.',
+            data: { ok: false, action, code: 'REVIEW_REQUIRED' },
+          }
+        }
+        if (pending.some(c => c.contentDigest && rawSelection.includes(c.id) &&
+          beforeInfo.pendingPlan?.shellRebootTriggers?.some(trigger => trigger.target === c.target))) {
+          return {
+            text: 'This selection requires a whole generation. Review the deployment and use explicit rollout after verification.',
+            data: { ok: false, action, code: 'ROLLOUT_REQUIRED' },
+          }
+        }
         // Resolve target names or change IDs cleanly for selective partial apply
         let selectedChangeIds = null
         if (rawSelection.length > 0) {
@@ -212,12 +257,24 @@ export function createKernelUpdateTool(service) {
           selectedChangeIds = resolved
         }
 
+        const beforeTools = snapshotToolDefinitions(exec?.agent)
         const result = await service.applyTransition({
           planId: typeof args.planId === 'string' && args.planId.trim() ? args.planId.trim() : null,
           selectedChangeIds,
+          sourceSessionId,
+          actor,
         })
+        const afterTools = !result.rolloutTriggered ? snapshotToolDefinitions(exec?.agent) : null
+        const reloadedTools = []
+        if (result.ok && beforeTools && afterTools) {
+          for (const [name, prevDef] of beforeTools.entries()) {
+            if (afterTools.get(name) !== prevDef) reloadedTools.push(name)
+          }
+          reloadedTools.sort()
+        }
         service.recordAgentAction({
           actor,
+          sourceSessionId,
           action: 'apply',
           reason,
           selectedChangeIds,
@@ -233,9 +290,13 @@ export function createKernelUpdateTool(service) {
           }
         }
         const remaining = summarizePending(result.pendingChanges)
-        const text = result.rolloutTriggered
+        const baseText = result.rolloutTriggered
           ? `Triggered zero-disconnect dual-generation rollout for ${selectedChangeIds ? selectedChangeIds.join(', ') : 'pending plan'}. Current generation will drain cleanly; remaining pending=${remaining.length}.`
           : `Applied ${selectedChangeIds ? `selected [${selectedChangeIds.join(', ')}]` : 'pending plan'} (mode=${result.receipt?.mode || 'applied'}). Remaining pending changes: ${remaining.length}${remaining.length > 0 ? ` [${remaining.map((c) => `${c.id}:${c.target}`).join(', ')}]` : ''}.`
+        const reloadedNote = reloadedTools.length > 0
+          ? `\nReloaded tool registration(s): [${reloadedTools.join(', ')}]. By design, replaced tools are withdrawn from the current step / ACP MCP lease (ACP_TEAM_TOOL_UNAVAILABLE) until the next step/turn auto-refreshes the tool directory.`
+          : ''
+        const text = `${baseText}${reloadedNote}`
         return {
           text,
           data: {
@@ -243,6 +304,7 @@ export function createKernelUpdateTool(service) {
             action: 'apply',
             selectedChangeIds,
             rolloutTriggered: Boolean(result.rolloutTriggered),
+            ...(reloadedTools.length > 0 ? { reloadedTools } : {}),
             receipt: result.receipt,
             remainingPendingChanges: remaining,
             pendingPlan: result.pendingPlan,
@@ -257,9 +319,10 @@ export function createKernelUpdateTool(service) {
             data: { ok: false, action: 'rollout', code: 'AGENT_ROLLOUT_DISABLED' },
           }
         }
-        const result = await service.triggerGatewayRollout({ reason })
+        const result = await service.triggerGatewayRollout({ reason, sourceSessionId, actor })
         service.recordAgentAction({
           actor,
+          sourceSessionId,
           action: 'rollout',
           reason,
           ok: Boolean(result.ok),
@@ -273,8 +336,24 @@ export function createKernelUpdateTool(service) {
           }
         }
         const r = result.rollout || {}
+        const armedList = Array.isArray(r.armedDrainingGenerations) ? r.armedDrainingGenerations : []
+        const prevArmed = armedList.find((g) => g && g.genId === r.previousGenId) || null
+        const olderArmed = armedList.filter((g) => g && g.genId !== r.previousGenId)
+        const prevSuffix = prevArmed
+          ? ` Previous Gen #${r.previousGenId} entered timed shutdown (deadline ${prevArmed.graceDeadlineAt || 'unknown'}).`
+          : r.drainPolicy === 'timed'
+            ? ` Previous Gen #${r.previousGenId} entered timed shutdown (${r.graceTimeoutMs}ms).`
+            : r.drainPolicy === 'erlang'
+              ? ` Previous Gen #${r.previousGenId} is in Erlang unlimited draining until its running sessions finish (and exits once idle).`
+              : ''
+        const olderSuffix =
+          olderArmed.length > 0
+            ? ` Older draining gen(s) armed for timed shutdown: ${olderArmed
+                .map((g) => `Gen #${g.genId} (deadline ${g.graceDeadlineAt || 'unknown'})`)
+                .join(', ')}.`
+            : ''
         return {
-          text: `Zero-disconnect rollout succeeded: Gen #${r.activeGenId} (PID ${r.activePid}, port ${r.activePort}) is now active; previous Gen #${r.previousGenId} is draining cleanly without interrupting this session.`,
+          text: `Zero-disconnect rollout succeeded: Gen #${r.activeGenId} (PID ${r.activePid}, port ${r.activePort}) is now active; previous Gen #${r.previousGenId} is draining cleanly without interrupting this session.${prevSuffix}${olderSuffix}`,
           data: {
             ok: true,
             action: 'rollout',
@@ -291,10 +370,24 @@ export function createKernelUpdateTool(service) {
   }
 }
 
-export function registerKernelConsoleTools(toolsService, { service }) {
+export function registerKernelConsoleTools(toolsService, { ctx, service }) {
   if (!toolsService || typeof toolsService.register !== 'function') {
     return () => {}
   }
-  const definition = createKernelUpdateTool(service)
-  return toolsService.register(definition)
+  const disposers = []
+  disposers.push(toolsService.register(createKernelUpdateTool(service, toolsService)))
+  disposers.push(
+    toolsService.register(
+      createKernelEvalTool({
+        ctx,
+        service,
+        registerDisposer: (fn) => disposers.push(fn),
+      }),
+    ),
+  )
+  return () => {
+    for (const dispose of disposers) {
+      if (typeof dispose === 'function') dispose()
+    }
+  }
 }

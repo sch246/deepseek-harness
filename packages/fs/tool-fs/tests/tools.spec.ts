@@ -282,19 +282,50 @@ describe('read tool', () => {
     expect(text(result)).toContain('(End of file - total 0 lines)')
   })
 
-  it('rejects a non-positive offset via arg validation', async () => {
+  it('treats offset=0 and limit=0 as omitted defaults (strict-schema zero-value tolerance)', async () => {
+    const { ctx, fs } = await setup()
+    fs.files.set('key:a.txt', 'one\ntwo\nthree')
+    const result = await call(ctx, 'read', { path: '', file_path: 'a.txt', offset: 0, limit: 0 })
+    expect(result.isError).toBe(false)
+    if (result.isError) throw new Error('expected read success')
+    expect(result.value).toEqual({
+      path: '/abs/a.txt',
+      offset: 1,
+      lines: [
+        { number: 1, text: 'one' },
+        { number: 2, text: 'two' },
+        { number: 3, text: 'three' },
+      ],
+      totalLines: 3,
+    })
+  })
+
+  it('clamps offset past EOF to an end-of-file envelope instead of throwing FS_NOT_FOUND', async () => {
+    const { ctx, fs } = await setup()
+    fs.files.set('key:a.txt', 'one\ntwo')
+    const result = await call(ctx, 'read', { file_path: 'a.txt', offset: 99 })
+    expect(result.isError).toBe(false)
+    if (result.isError) throw new Error('expected clamped EOF read success')
+    expect(result.value).toEqual({ path: '/abs/a.txt', offset: 99, lines: [], totalLines: 2 })
+    expect(text(result)).toBe(`<path>/abs/a.txt</path>
+<type>file</type>
+<content>
+(End of file - total 2 lines)
+</content>`)
+  })
+
+  it('rejects a negative offset via arg validation', async () => {
     const { ctx } = await setup()
-    const result = await call(ctx, 'read', { file_path: 'a.txt', offset: 0 })
+    const result = await call(ctx, 'read', { file_path: 'a.txt', offset: -1 })
     expect(result.isError).toBe(true)
     expect(text(result)).toContain('offset must be a positive integer')
     expect(result.error?.info).toEqual({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
   })
 
-  it('rejects a fractional offset and a zero/negative limit', async () => {
+  it('rejects a fractional offset and a negative limit', async () => {
     const { ctx } = await setup()
     for (const args of [
       { file_path: 'a.txt', offset: 1.5 },
-      { file_path: 'a.txt', limit: 0 },
       { file_path: 'a.txt', limit: -3 },
     ]) {
       const result = await call(ctx, 'read', args)
@@ -474,7 +505,7 @@ describe('write tool', () => {
 })
 
 describe('edit tool', () => {
-  it('formats a single-replacement success after a read', async () => {
+  it('formats a single-replacement success after a read with a numbered confirmation window', async () => {
     const { ctx, fs } = await setup()
     const session = { header: {} }
     fs.files.set('key:a.txt', 'a')
@@ -482,16 +513,40 @@ describe('edit tool', () => {
     const result = await call(ctx, 'edit', { file_path: 'a.txt', old_string: 'a', new_string: 'b' }, { session })
     if (result.isError) throw new Error('expected edit success')
     expect(result.value).toEqual({ path: '/abs/a.txt', before: 'a', after: 'b' })
-    expect(text(result)).toBe('The file /abs/a.txt has been updated successfully.')
+    expect(text(result)).toBe('The file /abs/a.txt has been updated successfully.\n\n1: b')
   })
 
-  it('formats the replace_all success message distinctly', async () => {
+  it('formats the replace_all success message distinctly with a numbered confirmation window', async () => {
     const { ctx, fs } = await setup()
     const session = { header: {} }
     fs.files.set('key:a.txt', 'a a a')
     await call(ctx, 'read', { file_path: 'a.txt' }, { session })
     const result = await call(ctx, 'edit', { file_path: 'a.txt', old_string: 'a', new_string: 'b', replace_all: true }, { session })
-    expect(text(result)).toBe('The file /abs/a.txt has been updated. All occurrences were successfully replaced.')
+    expect(text(result)).toBe('The file /abs/a.txt has been updated. All occurrences were successfully replaced.\n\n1: b b b')
+  })
+
+  it('shows ±3 numbered context lines around an edit and caps large mutation windows at 40 lines', async () => {
+    const { ctx, fs } = await setup()
+    const session = { header: {} }
+    const lines = Array.from({ length: 20 }, (_, i) => `line-${i + 1}`).join('\n')
+    fs.files.set('key:mid.txt', lines)
+    await call(ctx, 'read', { file_path: 'mid.txt' }, { session })
+    const edited = await call(ctx, 'edit', { path: '', file_path: 'mid.txt', old_string: 'line-10', new_string: 'LINE-TEN' }, { session })
+    expect(edited.isError).toBe(false)
+    expect(text(edited)).toBe(
+      'The file /abs/mid.txt has been updated successfully.\n\n'
+      + '7: line-7\n8: line-8\n9: line-9\n10: LINE-TEN\n11: line-11\n12: line-12\n13: line-13',
+    )
+
+    const manyLines = Array.from({ length: 60 }, (_, i) => `row-${i + 1}`).join('\n')
+    const written = await call(ctx, 'write', { path: 'big.txt', file_path: '', content: manyLines }, { session })
+    expect(written.isError).toBe(false)
+    const out = text(written)
+    expect(out).toContain('Created file')
+    expect(out).toContain('1: row-1')
+    expect(out).toContain('40: row-40')
+    expect(out).not.toContain('41: row-41')
+    expect(out).toContain('20 more lines, total 60 lines')
   })
 
   it('rejects identical old/new strings', async () => {

@@ -31,6 +31,9 @@ function sessionSeqCursor(value: number): SessionSeqCursor {
   return value === -1 ? -1 : SessionSeq(value)
 }
 
+/** Display-only projection keys retained as `cached` across reconnect until fresh baselines arrive. */
+const RECONNECT_CACHED_KEYS: ReadonlySet<string> = new Set(['title', 'sessionListMetadata'])
+
 /**
  * List arrival lifecycle, orthogonal to the pull-activity `state` axis:
  * `pending` (no successful pull yet — an empty items array means "nothing
@@ -428,8 +431,10 @@ export class SessionManager {
           for (const s of this.summaries) {
             const session = this.sessions.get(s.sessionId)
             if (session === undefined) continue
+            session.handleRestored()
             session.handleBlank(this.effectiveBlank(s))
             session.handleRunning(s.running)
+            session.resyncIfErrored()
           }
           // Land each row's projection block in the per-session value store
           // (cold titles surface without opening the session). A list block is
@@ -438,6 +443,7 @@ export class SessionManager {
           for (const s of result.value.items) {
             if (s.projections !== undefined) this.applyListBlock(s.sessionId, s.projections)
           }
+          for (const store of this.projectionStores.values()) store.pruneStale()
         } else {
           this.listState = 'error'
           this.listError = result.error
@@ -650,8 +656,10 @@ export class SessionManager {
     this.mergeSummary(summary)
     if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId)
     const live = this.sessions.get(summary.sessionId)
+    live?.handleRestored()
     live?.handleBlank(this.effectiveBlank(summary))
     if (!summary.agentAvailable) live?.handleRunning(summary.running)
+    live?.resyncIfErrored()
     if (summary.projections !== undefined) this.applyListBlock(summary.sessionId, summary.projections)
   }
 
@@ -737,7 +745,7 @@ export class SessionManager {
    * Opened Session follow streams resume independently through API Gateway.
    */
   handleConnected(): void {
-    for (const store of this.projectionStores.values()) store.clear()
+    for (const store of this.projectionStores.values()) store.resetGeneration(RECONNECT_CACHED_KEYS)
     this.listMutations = null
     this.listInflight = null
     void this.refreshList()

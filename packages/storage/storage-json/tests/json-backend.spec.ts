@@ -582,3 +582,80 @@ describe('per-record layout', () => {
     await backend6.close()
   })
 })
+
+describe('dual-generation draining barrier and drain waiters', () => {
+  const singleDesc = { name: 'drain_single', version: 1, tables: ['t'], hasGlobal: true }
+  const perRecordDesc = { name: 'drain_per_record', version: 1, layout: 'per-record' as const, tables: ['t'], hasGlobal: true }
+
+  it('fails closed on single-unit writes while draining without mutating memory or disk', async () => {
+    const root = await freshRoot()
+    const backend = new JsonStorageBackend(root)
+    const unit = await backend.kv.open(singleDesc)
+    await unit.putRecord('t', 'k1', { v: 1 })
+    await unit.setGlobal({ active: 'g1' })
+    const beforeDisk = await readFile(join(root, 'drain_single.json'), 'utf8')
+
+    try {
+      ;(globalThis as Record<PropertyKey, unknown>)[Symbol.for('dsh.kernel.draining')] = true
+      await expect(unit.putRecord('t', 'k1', { v: 2 })).rejects.toMatchObject({ name: 'StorageError', code: 'draining' })
+      await expect(unit.putRecord('t', 'k2', { v: 3 })).rejects.toMatchObject({ name: 'StorageError', code: 'draining' })
+      await expect(unit.deleteRecords('t', ['k1'])).rejects.toMatchObject({ name: 'StorageError', code: 'draining' })
+      await expect(unit.setGlobal({ active: 'g2' })).rejects.toMatchObject({ name: 'StorageError', code: 'draining' })
+
+      // Reads remain available and in-memory state was never mutated by the rejected writes.
+      expect(await unit.loadAll()).toEqual({
+        tables: { t: { k1: { v: 1 } } },
+        global: { active: 'g1' },
+      })
+      expect(await readFile(join(root, 'drain_single.json'), 'utf8')).toBe(beforeDisk)
+    } finally {
+      Reflect.deleteProperty(globalThis, Symbol.for('dsh.kernel.draining'))
+      await backend.close()
+    }
+  })
+
+  it('fails closed on per-record writes and backupRecord while draining', async () => {
+    const root = await freshRoot()
+    const backend = new JsonStorageBackend(root)
+    const unit = await backend.kv.open(perRecordDesc)
+    await unit.putRecord('t', 'k1', { v: 1 })
+    await unit.setGlobal({ active: 'g1' })
+    const recPath = join(root, 'drain_per_record', 't', 'k1.json')
+    const beforeRec = await readFile(recPath, 'utf8')
+
+    try {
+      ;(globalThis as Record<PropertyKey, unknown>)[Symbol.for('dsh.kernel.draining')] = true
+      await expect(unit.putRecord('t', 'k1', { v: 2 })).rejects.toMatchObject({ name: 'StorageError', code: 'draining' })
+      await expect(unit.deleteRecords('t', ['k1'])).rejects.toMatchObject({ name: 'StorageError', code: 'draining' })
+      await expect(unit.setGlobal({ active: 'g2' })).rejects.toMatchObject({ name: 'StorageError', code: 'draining' })
+      await expect(unit.backupRecord!('t', 'k1')).rejects.toMatchObject({ name: 'StorageError', code: 'draining' })
+
+      expect(await readFile(recPath, 'utf8')).toBe(beforeRec)
+      expect(await unit.loadAll()).toEqual({
+        tables: { t: { k1: { v: 1 } } },
+        global: { active: 'g1' },
+      })
+    } finally {
+      Reflect.deleteProperty(globalThis, Symbol.for('dsh.kernel.draining'))
+      await backend.close()
+    }
+  })
+
+  it('registers drain waiters for in-flight writes and unregisters on close', async () => {
+    const root = await freshRoot()
+    const waiters = (globalThis as Record<PropertyKey, unknown>)[Symbol.for('dsh.kernel.drainWaiters')] as Set<() => Promise<unknown>> | undefined
+    const beforeCount = waiters?.size ?? 0
+
+    const backend = new JsonStorageBackend(root)
+    const unit = await backend.kv.open(singleDesc)
+    const afterOpenWaiters = (globalThis as Record<PropertyKey, unknown>)[Symbol.for('dsh.kernel.drainWaiters')] as Set<() => Promise<unknown>>
+    expect(afterOpenWaiters.size).toBe(beforeCount + 1)
+
+    const bigWrite = unit.putRecord('t', 'big', { blob: 'y'.repeat(2 * 1024 * 1024) })
+    await Promise.all([...afterOpenWaiters].map(w => w()))
+    await expect(bigWrite).resolves.toBeUndefined()
+
+    await backend.close()
+    expect(afterOpenWaiters.size).toBe(beforeCount)
+  })
+})

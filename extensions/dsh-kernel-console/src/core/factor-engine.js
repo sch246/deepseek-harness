@@ -1,7 +1,7 @@
 /**
  * Order-independent Factor Projection & Impact Preview Engine.
  *
- * Aligns with `/root/factor-runtime` (`FactorSet`, `resolve()`, `projectImpact()`):
+ * Aligns with `factor-runtime` (`FactorSet`, `resolve()`, `projectImpact()`):
  * - Canonical sorting of factors, demands, providers, claims, edges, and decisions
  *   guarantees strictly order-independent, byte-for-byte deterministic results.
  * - Multi-provider capability conflicts are NEVER silently overwritten; they
@@ -65,7 +65,7 @@ function demandsByCapability(demands) {
 
 /**
  * Deterministic, strictly order-independent FactorSet resolver.
- * Mirrors `/root/factor-runtime/packages/resolver/src/index.ts`.
+ * Mirrors `factor-runtime/packages/resolver/src/index.ts`.
  */
 export function resolveFactorSet(input) {
   const rawFactors = Array.isArray(input?.factors) ? input.factors : []

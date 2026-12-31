@@ -671,6 +671,18 @@ export class Session implements SessionFace {
     this.notifier.markDirty()
   }
 
+  /** Clear a stale `removed` flag once a live Host list or add event confirms the Session exists. */
+  handleRestored(): void {
+    if (!this.removed) return
+    this.removed = false
+    this.notifier.markDirty()
+  }
+
+  /** Re-open a Session stuck in `openState === 'error'` after transport reconnect. */
+  resyncIfErrored(): void {
+    if (this.openState === 'error') void this.resync()
+  }
+
   /**
    * `api-session/error` relay: the outlet for live failures with no turn position.
    * @param message - the stringified error.

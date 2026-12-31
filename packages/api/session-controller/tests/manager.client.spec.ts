@@ -1628,4 +1628,39 @@ describe('Session summary projection replacement', () => {
     expect(entry?.projectionValues).toEqual({ title: 'fresh' })
     expect(entry?.title).toBe('fresh')
   })
+
+  it('retains previous display titles while reconnect refreshList is in flight and prunes unrefreshed stale titles once it completes', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    remote.session.list.mockResolvedValueOnce(ok({
+      items: [
+        { ...summary(S1), projections: { kind: 'sequenced', asOfSeq: 5, values: { title: 'Kept Title' } } },
+        { ...summary(S2), projections: { kind: 'sequenced', asOfSeq: 5, values: { title: 'Transient Title' } } },
+      ],
+    }))
+    await manager.refreshList()
+    expect(manager.getListSnapshot().items.find(item => item.sessionId === S1)?.title).toBe('Kept Title')
+    expect(manager.getListSnapshot().items.find(item => item.sessionId === S2)?.title).toBe('Transient Title')
+
+    const nextList = Promise.withResolvers<Awaited<ReturnType<typeof remote.session.list>>>()
+    remote.session.list.mockReturnValueOnce(nextList.promise)
+    manager.handleConnected()
+
+    // While the post-reconnect list request is still in flight, titles stay visible
+    // instead of flashing raw session IDs in the sidebar and header.
+    expect(manager.getListSnapshot().items.find(item => item.sessionId === S1)?.title).toBe('Kept Title')
+    expect(manager.getListSnapshot().items.find(item => item.sessionId === S2)?.title).toBe('Transient Title')
+
+    // Once the new generation's list lands, refreshed rows update cleanly and
+    // rows without a title drop their stale previous-generation title.
+    nextList.resolve(ok({
+      items: [
+        { ...summary(S1), projections: { kind: 'cached', asOfSeq: 2, values: { title: 'Updated Title' } } },
+        summary(S2),
+      ],
+    }))
+    await manager.refreshList()
+    expect(manager.getListSnapshot().items.find(item => item.sessionId === S1)?.title).toBe('Updated Title')
+    expect(manager.getListSnapshot().items.find(item => item.sessionId === S2)?.title).toBeUndefined()
+  })
 })

@@ -74,6 +74,26 @@ export class SessionControlController {
     return blocks
   }
 
+  /**
+   * Broadcast projection updates observed externally (e.g. while tailing a
+   * Session running on a draining Host generation).
+   * @param sessionId - Session whose projections advanced.
+   * @param baseline - latest observed projection snapshot.
+   */
+  publishExternalProjections(sessionId: SessionId, baseline: SessionProjectionBaseline): void {
+    if (this.streams.size === 0 || baseline.asOfSeq < 0) return
+    const changes: SessionProjectionUpdate['changes'] = Object.entries(baseline.values).map(
+      ([key, val]) => ({ key, val }),
+    ) as SessionProjectionUpdate['changes']
+    if (changes.length === 0) return
+    this.broadcast({
+      type: 'projection',
+      sessionId,
+      seq: baseline.asOfSeq,
+      changes,
+    })
+  }
+
   private broadcast(frame: SessionControlFrame): void {
     for (const stream of this.streams) stream.push(frame)
   }

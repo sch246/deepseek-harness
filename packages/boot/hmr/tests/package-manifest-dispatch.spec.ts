@@ -1,15 +1,24 @@
 /** HMR dispatch of package manifest changes through a real Loader and a controlled watcher. */
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Context, type Plugin } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import Timer from '@deepseek-ai/cordis-plugin-timer'
 import { FSWatcher, type ChokidarOptions } from 'chokidar'
-import { expect, it, onTestFinished, vi } from 'vitest'
+import { afterAll, expect, it, onTestFinished, vi } from 'vitest'
 import Hmr from '../src/index.ts'
+
+const WORKTREE_ROOT = resolve(import.meta.dirname, '../../../..')
+const IN_TREE_TEMP_ROOT = join(WORKTREE_ROOT, '.tmp-hmr-manifest-tests')
+
+afterAll(() => {
+  if (existsSync(IN_TREE_TEMP_ROOT) && readdirSync(IN_TREE_TEMP_ROOT).length === 0) {
+    rmSync(IN_TREE_TEMP_ROOT, { recursive: true, force: true })
+  }
+})
 
 const watchers = vi.hoisted(() => [] as FSWatcher[])
 // File notifications are delivered only when a test emits them.
@@ -41,8 +50,16 @@ function manifest(entry: string, dep: string): string {
   return JSON.stringify({ name: 'addon', type: 'module', exports: `./${entry}.mjs`, imports: { '#dep': `./${dep}.mjs` } })
 }
 
-async function fixture(source = plugin('a'), options: { lateHmr?: boolean; packageJson?: string } = {}) {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsh-hmr-manifest-dispatch-')))
+async function fixture(
+  source = plugin('a'),
+  options: { lateHmr?: boolean; packageJson?: string; confirmBeforeApply?: boolean; inTreeTemp?: boolean } = {},
+) {
+  let baseTemp = tmpdir()
+  if (options.inTreeTemp) {
+    mkdirSync(IN_TREE_TEMP_ROOT, { recursive: true })
+    baseTemp = IN_TREE_TEMP_ROOT
+  }
+  const root = realpathSync.native(mkdtempSync(join(baseTemp, 'dsh-hmr-manifest-dispatch-')))
   const ctx = new Context()
   onTestFinished(async () => {
     try { await ctx.fiber.dispose() } finally { rmSync(root, { recursive: true, force: true }) }
@@ -63,7 +80,12 @@ async function fixture(source = plugin('a'), options: { lateHmr?: boolean; packa
   await ctx.plugin(Timer)
   const startHmr = async () => {
     const start = watchers.length
-    const fiber = (await ctx.plugin(Hmr, { root: ['../plugins'], ignored: [], debounce: 0 })).ctx.fiber
+    const fiber = (await ctx.plugin(Hmr, {
+      root: ['../plugins'],
+      ignored: [],
+      debounce: 0,
+      ...(options.confirmBeforeApply !== undefined ? { confirmBeforeApply: options.confirmBeforeApply } : {}),
+    })).ctx.fiber
     return { fiber, watcher: watchers.slice(start).at(-1)! }
   }
   const initialHmr = options.lateHmr ? undefined : await startHmr()
@@ -666,4 +688,35 @@ it('deduplicates a repeated namespace without activating a same-name uninitializ
     'start:deduplicated:2', 'start:deduplicated:2', 'stop:a', 'stop:a',
   ])
   expect(f.warn).not.toHaveBeenCalled()
+})
+
+it('does not invalidate cached package configuration on a manifest write when confirmBeforeApply=true', async () => {
+  const f = await fixture(plugin('a'), { confirmBeforeApply: true, inTreeTemp: true })
+  const manifestPath = join(f.pkg, 'package.json')
+  const invalidate = vi.spyOn(Reflect.get(f.ctx.hmr, 'manifests') as { invalidate(path: string): void }, 'invalidate')
+  onTestFinished(() => { invalidate.mockRestore() })
+
+  file(manifestPath, manifest('b', 'dep-2'))
+  await f.emit(manifestPath)
+
+  expect(f.trace).toEqual(['start:a:1'])
+  expect(invalidate).not.toHaveBeenCalled()
+})
+
+it('defers a JSON-imported manifest reload until explicit applyPending when confirmBeforeApply=true', async () => {
+  const f = await fixture(jsonPlugin, { confirmBeforeApply: true, inTreeTemp: true })
+  const manifestPath = join(f.pkg, 'package.json')
+  const manifestUrl = pathToFileURL(manifestPath).href
+
+  file(manifestPath, manifest('a', 'dep-2'))
+  await f.emit(manifestPath)
+
+  expect(f.trace).toEqual(['start:json:./dep-1.mjs'])
+  const pending = f.ctx.kernel.getPendingChanges()
+  expect(pending.some(change => change.files.includes(manifestUrl))).toBe(true)
+
+  const result = await f.ctx.hmr.applyPending(f.ctx.kernel.getPendingPlan()!.planId)
+  expect(result.status).toBe('applied')
+  expect(f.trace).toEqual(['start:json:./dep-1.mjs', 'stop:json', 'start:json:./dep-2.mjs'])
+  expect(f.ctx.kernel.getPendingChanges()).toHaveLength(0)
 })

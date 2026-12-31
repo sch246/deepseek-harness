@@ -63,8 +63,11 @@ describe('buildWindow', () => {
     expect(result.totalLines).toBe(0)
   })
 
-  it('rejects an offset past EOF', async () => {
-    await expect(buildWindow(whole('one\ntwo'), { offset: 9, limit: 1, ...DEFAULT_CAPS }, 'f')).rejects.toMatchObject({ code: 'FS_NOT_FOUND' })
+  it('clamps an offset past EOF to an empty window with exact totalLines', async () => {
+    const result = await buildWindow(whole('one\ntwo'), { offset: 9, limit: 1, ...DEFAULT_CAPS }, 'f')
+    expect(result.lines).toEqual([])
+    expect(result.totalLines).toBe(2)
+    expect(result.truncatedByBytes).toBe(false)
   })
 
   it('flushes a final line with no trailing newline', async () => {

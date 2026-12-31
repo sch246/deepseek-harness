@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Read-only dependency web, Cordis penetration anatomy, and order-independent impact preview console for DeepSeek Harness.",
   "scripts": {
-    "check": "node --check index.js && node --check client.js && node --check src/cli.js && node --check src/core/constants.js && node --check src/core/yaml.js && node --check src/core/profile-resolver.js && node --check src/core/ast-scanner.js && node --check src/core/graph-builder.js && node --check src/core/factor-engine.js && node --check src/host/service.js && node --check src/host/http.js && node --check test/kernel-console.test.mjs",
+    "check": "node --check index.js && node --check client.js && node --check src/cli.js && node --check src/core/constants.js && node --check src/core/yaml.js && node --check src/core/profile-resolver.js && node --check src/core/ast-scanner.js && node --check src/core/graph-builder.js && node --check src/core/factor-engine.js && node --check src/host/service.js && node --check src/host/http.js && node --check src/host/tools.js && node --check src/host/eval-tool.js && node --check test/kernel-console.test.mjs",
     "test": "node --test test/*.test.mjs",
     "scan": "node src/cli.js --summary"
   },

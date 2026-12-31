@@ -1,6 +1,8 @@
 /** Host file-upload service: streamed intake and Session-owned staged receipts. */
 
 import { randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
@@ -27,6 +29,62 @@ interface StagedFileUpload {
   readonly attachment: StagedAttachment
   /** Prompt that accepted this receipt; absent until successful admission. */
   requestId?: string
+}
+
+interface PersistedStagedUploadEntry {
+  readonly attachment: StagedAttachment
+  readonly createdAt: number
+}
+
+const STAGED_RECEIPT_TTL_MS = 24 * 60 * 60 * 1000
+
+function isErrnoWithCode(error: unknown, code: string): boolean {
+  return error instanceof Error && 'code' in error && (error as NodeJS.ErrnoException).code === code
+}
+
+function errorSummary(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function resolveStagedUploadsDir(): string | undefined {
+  const explicit = process.env.DSH_STAGED_UPLOADS_DIR?.trim()
+  if (explicit) return explicit
+  const home = process.env.DSH_HOME?.trim()
+  if (home) return join(home, 'staged-uploads')
+  return undefined
+}
+
+function safeSessionFileName(sessionId: SessionId): string | undefined {
+  if (sessionId.length === 0 || sessionId.length > 256) return undefined
+  if (sessionId.includes('/') || sessionId.includes('\\') || sessionId.includes('\0') || sessionId.includes('..')) {
+    return undefined
+  }
+  return `${sessionId}.json`
+}
+
+function isPersistedStagedEntry(value: unknown): value is PersistedStagedUploadEntry {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const record = value as Record<PropertyKey, unknown>
+  if (typeof record.createdAt !== 'number' || !Number.isFinite(record.createdAt)) return false
+  const att = record.attachment
+  if (typeof att !== 'object' || att === null || Array.isArray(att)) return false
+  const attRec = att as Record<PropertyKey, unknown>
+  if (attRec.type === 'file') {
+    const file = attRec.attachment
+    return typeof file === 'object' && file !== null && !Array.isArray(file)
+      && typeof (file as Record<PropertyKey, unknown>).attachmentId === 'string'
+      && typeof (file as Record<PropertyKey, unknown>).name === 'string'
+      && typeof (file as Record<PropertyKey, unknown>).bytes === 'number'
+  }
+  if (attRec.type === 'image') {
+    const image = attRec.attachment
+    return typeof image === 'object' && image !== null && !Array.isArray(image)
+      && typeof (image as Record<PropertyKey, unknown>).attachmentId === 'string'
+      && typeof (image as Record<PropertyKey, unknown>).mediaType === 'string'
+      && typeof (image as Record<PropertyKey, unknown>).bytes === 'number'
+      && typeof attRec.encodedBytes === 'number'
+  }
+  return false
 }
 
 /** Resolve or resume the ordinary Agent that owns one Session identity. */
@@ -59,12 +117,15 @@ export class FileUploads extends TypertRemoteService {
   static inject = ['agents', 'attachments', 'commands', 'connection']
 
   private readonly stagedFiles = new WeakMap<Session, Map<FileUploadReceiptId, StagedFileUpload>>()
+  private readonly pendingPersistedRetirements = new Map<SessionId, Set<FileUploadReceiptId>>()
   // Inside a method called through `ctx.fileUploads`, Cordis returns a new proxy
   // for every function-valued property read from `this`, so `===` against the
   // registered resolver would always be false; a plain object is returned as is.
   private readonly agentResolution: { resolver: AgentResolver | undefined } = { resolver: undefined }
 
-  /** @param ctx - Host context carrying Agent, attachment, command, and Connection services. */
+  /**
+   * @param ctx - Host context carrying Agent, attachment, command, and Connection services.
+   */
   constructor(ctx: Context) {
     super(ctx, 'fileUploads')
     // Commands accept staged files only; an image receipt is unknown to them.
@@ -112,11 +173,16 @@ export class FileUploads extends TypertRemoteService {
   @Remote('upload')
   async upload(agent: Agent, request: EncodedFileUploadRequest, signal: AbortSignal): Promise<FileUploadValue> {
     signal.throwIfAborted()
-    const file = await this.store(agent, async () => this.ctx.attachments.admitEncodedFile({
-      data: request.data,
-      ...(request.name === undefined ? {} : { name: request.name }),
-    }))
-    return { receiptId: this.stage(agent, { type: 'file', attachment: file }), file }
+    const releaseActivity = this.ctx.agents.retainActivity?.(agent.id)
+    try {
+      const file = await this.store(agent, async () => this.ctx.attachments.admitEncodedFile({
+        data: request.data,
+        ...(request.name === undefined ? {} : { name: request.name }),
+      }))
+      return { receiptId: this.stage(agent, { type: 'file', attachment: file }), file }
+    } finally {
+      releaseActivity?.()
+    }
   }
 
   /**
@@ -130,13 +196,18 @@ export class FileUploads extends TypertRemoteService {
     readonly signal?: AbortSignal
     readonly name?: string
   }): Promise<FileUploadValue> {
-    const agent = await this.resolveAgent(request.sessionId)
-    const file = await this.store(agent, async () => this.ctx.attachments.saveFileStream({
-      data: request.data,
-      ...(request.signal === undefined ? {} : { signal: request.signal }),
-      ...(request.name === undefined ? {} : { name: request.name }),
-    }))
-    return { receiptId: this.stage(agent, { type: 'file', attachment: file }), file }
+    const releaseActivity = this.ctx.agents.retainActivity?.(request.sessionId)
+    try {
+      const agent = await this.resolveAgent(request.sessionId)
+      const file = await this.store(agent, async () => this.ctx.attachments.saveFileStream({
+        data: request.data,
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+        ...(request.name === undefined ? {} : { name: request.name }),
+      }))
+      return { receiptId: this.stage(agent, { type: 'file', attachment: file }), file }
+    } finally {
+      releaseActivity?.()
+    }
   }
 
   /**
@@ -158,41 +229,50 @@ export class FileUploads extends TypertRemoteService {
     readonly signal?: AbortSignal
     readonly name?: string
   }): Promise<ImageUploadValue> {
-    const agent = await this.resolveAgent(request.sessionId)
-    const limits = this.ctx.attachments.imageLimits
-    const mediaType = limits.mediaTypes.find(type => type === request.mediaType)
-    if (mediaType === undefined) {
-      throw new RemoteError(
-        'session/attachment-invalid' as never,
-        `Image type ${request.mediaType} is not accepted by this deployment.`,
-        { reason: 'UNSUPPORTED_IMAGE_TYPE' } as never,
-      )
+    const releaseActivity = this.ctx.agents.retainActivity?.(request.sessionId)
+    try {
+      const agent = await this.resolveAgent(request.sessionId)
+      const limits = this.ctx.attachments.imageLimits
+      const mediaType = limits.mediaTypes.find(type => type === request.mediaType)
+      if (mediaType === undefined) {
+        throw new RemoteError(
+          'session/attachment-invalid' as never,
+          `Image type ${request.mediaType} is not accepted by this deployment.`,
+          { reason: 'UNSUPPORTED_IMAGE_TYPE' } as never,
+        )
+      }
+      const staged = await this.store(agent, async () => {
+        // One image must also fit a whole message; stop at the smaller bound, as read-image does.
+        const data = await readAtMost(request.data, Math.min(limits.maxImageBytes, limits.maxMessageImageBytes), request.signal)
+        // readAtMost checks cancellation per chunk; an abort after the last chunk still stops here.
+        request.signal?.throwIfAborted()
+        const refs = await this.ctx.attachments.saveImages([{
+          data,
+          mediaType,
+          ...(request.name === undefined ? {} : { name: request.name }),
+        }])
+        request.signal?.throwIfAborted()
+        // saveImages returns one reference per input, in input order.
+        return { type: 'image' as const, attachment: refs[0] as ImageAttachmentRef, encodedBytes: data.byteLength }
+      })
+      return { receiptId: this.stage(agent, staged), image: staged.attachment }
+    } finally {
+      releaseActivity?.()
     }
-    const staged = await this.store(agent, async () => {
-      // One image must also fit a whole message; stop at the smaller bound, as read-image does.
-      const data = await readAtMost(request.data, Math.min(limits.maxImageBytes, limits.maxMessageImageBytes), request.signal)
-      // readAtMost checks cancellation per chunk; an abort after the last chunk still stops here.
-      request.signal?.throwIfAborted()
-      const refs = await this.ctx.attachments.saveImages([{
-        data,
-        mediaType,
-        ...(request.name === undefined ? {} : { name: request.name }),
-      }])
-      request.signal?.throwIfAborted()
-      // saveImages returns one reference per input, in input order.
-      return { type: 'image' as const, attachment: refs[0] as ImageAttachmentRef, encodedBytes: data.byteLength }
-    })
-    return { receiptId: this.stage(agent, staged), image: staged.attachment }
   }
 
   /**
    * Resolve one staged receipt for the receiving Agent's exact Session.
+   * Hydrates from the cross-generation per-session staged receipt store on miss
+   * so files/images uploaded before a blue-green rollout remain valid after cutover.
    * @param agent - receiving Agent.
    * @param receiptId - opaque receipt minted for one completed upload.
    * @returns the staged file or image, or `undefined` for an unknown or foreign receipt.
    */
   resolve(agent: Agent, receiptId: FileUploadReceiptId): StagedAttachment | undefined {
-    return this.stagedFiles.get(agent.session)?.get(receiptId)?.attachment
+    const existing = this.stagedFiles.get(agent.session)?.get(receiptId)?.attachment
+    if (existing !== undefined) return existing
+    return this.hydratePersistedReceipt(agent.session, receiptId)?.attachment
   }
 
   /**
@@ -208,6 +288,11 @@ export class FileUploads extends TypertRemoteService {
     receiptIds: readonly FileUploadReceiptId[],
     requestId: string,
   ): PromptFileBinding {
+    for (const receiptId of receiptIds) {
+      if (this.stagedFiles.get(agent.session)?.get(receiptId) === undefined) {
+        this.hydratePersistedReceipt(agent.session, receiptId)
+      }
+    }
     const staged = this.stagedFiles.get(agent.session)
     const bound = receiptIds.map((receiptId) => {
       const upload = staged?.get(receiptId)
@@ -267,6 +352,15 @@ export class FileUploads extends TypertRemoteService {
     }
     const receiptId = randomUUID() as FileUploadReceiptId
     staged.set(receiptId, { attachment })
+    try {
+      this.persistStagedReceipt(agent.id, receiptId, attachment)
+    } catch (error: unknown) {
+      // Cross-generation persistence is an auxiliary recovery cache; never let
+      // a cache write failure break or roll back an already-stored live upload.
+      this.ctx.logger.warn(
+        `file-upload: failed to persist cross-gen staged receipt for "${agent.id}": ${errorSummary(error)}`,
+      )
+    }
     return receiptId
   }
 
@@ -299,10 +393,175 @@ export class FileUploads extends TypertRemoteService {
   private retire(session: Session, requestId: string): void {
     const staged = this.stagedFiles.get(session)
     if (staged === undefined) return
+    const retiredIds: FileUploadReceiptId[] = []
     for (const [receiptId, upload] of staged) {
-      if (upload.requestId === requestId) staged.delete(receiptId)
+      if (upload.requestId === requestId) {
+        staged.delete(receiptId)
+        retiredIds.push(receiptId)
+      }
     }
     if (staged.size === 0) this.stagedFiles.delete(session)
+    if (retiredIds.length > 0) this.removePersistedReceipts(session.id, retiredIds)
+  }
+
+  private persistedPathFor(sessionId: SessionId): string | undefined {
+    const dir = resolveStagedUploadsDir()
+    if (dir === undefined) return undefined
+    const file = safeSessionFileName(sessionId)
+    return file === undefined ? undefined : join(dir, file)
+  }
+
+  private quarantineCorruptStore(path: string, sessionId: SessionId, reason: string): void {
+    const quarantined = `${path}.corrupt.${Date.now()}`
+    try {
+      renameSync(path, quarantined)
+      this.ctx.logger.warn(
+        `file-upload: quarantined corrupt staged-receipt cache for "${sessionId}" (${reason}) -> ${quarantined}`,
+      )
+    } catch {
+      try {
+        rmSync(path, { force: true })
+        this.ctx.logger.warn(
+          `file-upload: removed corrupt staged-receipt cache for "${sessionId}" (${reason})`,
+        )
+      } catch (cleanupError: unknown) {
+        this.ctx.logger.warn(
+          `file-upload: corrupt staged-receipt cache for "${sessionId}" (${reason}); cleanup failed: ${errorSummary(cleanupError)}`,
+        )
+      }
+    }
+  }
+
+  private readPersistedEntries(sessionId: SessionId): {
+    readonly entries: Map<FileUploadReceiptId, PersistedStagedUploadEntry>
+    readonly ok: boolean
+  } {
+    const entries = new Map<FileUploadReceiptId, PersistedStagedUploadEntry>()
+    const path = this.persistedPathFor(sessionId)
+    if (path === undefined) return { entries, ok: true }
+    let raw: string
+    try {
+      raw = readFileSync(path, 'utf8')
+    } catch (error: unknown) {
+      if (isErrnoWithCode(error, 'ENOENT')) return { entries, ok: true }
+      this.ctx.logger.warn(
+        `file-upload: failed to read persisted staged receipts for "${sessionId}": ${errorSummary(error)}`,
+      )
+      return { entries, ok: false }
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch (error: unknown) {
+      this.quarantineCorruptStore(path, sessionId, `invalid JSON: ${errorSummary(error)}`)
+      return { entries, ok: true }
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      this.quarantineCorruptStore(path, sessionId, 'root value is not a JSON object')
+      return { entries, ok: true }
+    }
+    const cutoff = Date.now() - STAGED_RECEIPT_TTL_MS
+    let skippedCorrupt = 0
+    for (const [receiptId, entry] of Object.entries(parsed)) {
+      if (!isPersistedStagedEntry(entry)) {
+        skippedCorrupt += 1
+        continue
+      }
+      if (entry.createdAt >= cutoff) {
+        entries.set(receiptId as FileUploadReceiptId, entry)
+      }
+    }
+    if (skippedCorrupt > 0) {
+      this.ctx.logger.warn(
+        `file-upload: ignored ${skippedCorrupt} corrupt staged receipt entry/entries for "${sessionId}"`,
+      )
+    }
+    return { entries, ok: true }
+  }
+
+  private writePersistedEntries(sessionId: SessionId, entries: Map<FileUploadReceiptId, PersistedStagedUploadEntry>): void {
+    const dir = resolveStagedUploadsDir()
+    const path = this.persistedPathFor(sessionId)
+    if (dir === undefined || path === undefined) return
+    if (entries.size === 0) {
+      rmSync(path, { force: true })
+      return
+    }
+    mkdirSync(dir, { recursive: true })
+    const obj: Record<string, PersistedStagedUploadEntry> = Object.create(null) as Record<string, PersistedStagedUploadEntry>
+    for (const [receiptId, entry] of entries) obj[receiptId] = entry
+    const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`
+    try {
+      writeFileSync(tmp, JSON.stringify(obj), 'utf8')
+      renameSync(tmp, path)
+    } catch (error: unknown) {
+      try {
+        rmSync(tmp, { force: true })
+      } catch (_cleanupError: unknown) {
+        // Primary write/rename error takes precedence over temp-file cleanup failure.
+      }
+      throw new RemoteError(
+        'gateway/internal',
+        `failed to write persisted staged receipts for "${sessionId}": ${errorSummary(error)}`,
+        {},
+        { cause: error },
+      )
+    }
+  }
+
+  private persistStagedReceipt(sessionId: SessionId, receiptId: FileUploadReceiptId, attachment: StagedAttachment): void {
+    if (this.persistedPathFor(sessionId) === undefined) return
+    const { entries, ok } = this.readPersistedEntries(sessionId)
+    if (!ok) return
+    const pendingRetirements = this.pendingPersistedRetirements.get(sessionId)
+    if (pendingRetirements !== undefined) {
+      for (const retiredId of pendingRetirements) entries.delete(retiredId)
+    }
+    entries.set(receiptId, { attachment, createdAt: Date.now() })
+    this.writePersistedEntries(sessionId, entries)
+    if (pendingRetirements !== undefined) {
+      this.pendingPersistedRetirements.delete(sessionId)
+    }
+  }
+
+  private hydratePersistedReceipt(session: Session, receiptId: FileUploadReceiptId): StagedFileUpload | undefined {
+    if (this.pendingPersistedRetirements.get(session.id)?.has(receiptId) === true) return undefined
+    const { entries, ok } = this.readPersistedEntries(session.id)
+    if (!ok) return undefined
+    const entry = entries.get(receiptId)
+    if (entry === undefined) return undefined
+    let staged = this.stagedFiles.get(session)
+    if (staged === undefined) {
+      staged = new Map()
+      this.stagedFiles.set(session, staged)
+    }
+    const hydrated: StagedFileUpload = { attachment: entry.attachment }
+    staged.set(receiptId, hydrated)
+    return hydrated
+  }
+
+  private removePersistedReceipts(sessionId: SessionId, receiptIds: readonly FileUploadReceiptId[]): void {
+    if (this.persistedPathFor(sessionId) === undefined) return
+    let pending = this.pendingPersistedRetirements.get(sessionId)
+    if (pending === undefined) {
+      pending = new Set()
+      this.pendingPersistedRetirements.set(sessionId, pending)
+    }
+    for (const receiptId of receiptIds) pending.add(receiptId)
+    try {
+      const { entries, ok } = this.readPersistedEntries(sessionId)
+      if (!ok) return
+      let changed = false
+      for (const receiptId of pending) {
+        if (entries.delete(receiptId)) changed = true
+      }
+      if (changed) this.writePersistedEntries(sessionId, entries)
+      this.pendingPersistedRetirements.delete(sessionId)
+    } catch (error: unknown) {
+      this.ctx.logger.warn(
+        `file-upload: failed to retire persisted staged receipts for "${sessionId}": ${errorSummary(error)}`,
+      )
+    }
   }
 }
 

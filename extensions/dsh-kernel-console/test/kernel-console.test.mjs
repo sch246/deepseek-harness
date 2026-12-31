@@ -1,8 +1,10 @@
 import { after, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import {
   DISCOVERY_SCOPES,
@@ -21,7 +23,7 @@ import {
   createDefaultPolicy,
   evaluateAutoReloadEligibility,
 } from '../src/host/policy.js'
-import { createKernelUpdateTool } from '../src/host/tools.js'
+import { createKernelEvalTool, createKernelUpdateTool, registerKernelConsoleTools } from '../src/host/tools.js'
 import {
   UI_TOKEN_HEADER,
   registerKernelConsoleHttpRoutes,
@@ -1923,6 +1925,7 @@ describe('Dual-Generation Gateway Drain Safety (gateway.mjs)', () => {
           syncHook: async () => ({ ran: true, ok: true }),
           spawnGen: async () => newGen,
           waitReady: async () => ({ ready: true, failedEntries: [] }),
+          probeCandidate: async () => ({ ok: true }),
           drainGen: async () => { throw new Error('drain refused') },
           retireGen: (gen, reason) => retired.push({ genId: gen.genId, reason }),
           activateGen: () => { activated = true },
@@ -1967,6 +1970,7 @@ describe('Dual-Generation Gateway Drain Safety (gateway.mjs)', () => {
           syncHook: async () => ({ ran: true, ok: true }),
           spawnGen: async () => newGen,
           waitReady: async () => ({ ready: true, failedEntries: [] }),
+          probeCandidate: async () => ({ ok: true }),
           drainGen: async (target) => {
             target.state = 'draining'
             newGen.state = 'retired'
@@ -2024,6 +2028,7 @@ describe('Dual-Generation Gateway Drain Safety (gateway.mjs)', () => {
       syncHook: async () => ({ ran: true, ok: true }),
       spawnGen: async () => replacementGen,
       waitReady: async () => ({ ready: true, failedEntries: [] }),
+      probeCandidate: async () => ({ ok: true }),
       drainGen: async () => { throw new Error('must not re-drain already draining gen') },
       activateGen: (g) => { g.state = 'active' },
       monitorDrain: (g, ms) => monitoredGens.push({ genId: g.genId, ms }),
@@ -2077,6 +2082,7 @@ describe('Dual-Generation Gateway Drain Safety (gateway.mjs)', () => {
           syncHook: async () => ({ ran: true, ok: true }),
           spawnGen: async () => newGen,
           waitReady: async () => ({ ready: true, failedEntries: [] }),
+          probeCandidate: async () => ({ ok: true }),
           drainGen: (target, reason) =>
             notifyDraining(target, reason, {
               controlToken: 'tok',
@@ -2195,6 +2201,7 @@ describe('Dual-Generation Gateway Drain Safety (gateway.mjs)', () => {
       syncHook: async () => ({ ran: true, ok: true }),
       spawnGen: async () => newGen1,
       waitReady: async () => ({ ready: true, failedEntries: [] }),
+      probeCandidate: async () => ({ ok: true }),
       drainGen: async (g) => { g.state = 'draining' },
       writePidFile: () => { throw new Error('ENOSPC') },
       monitorDrain: (g, ms) => monitored1.push({ genId: g.genId, ms }),
@@ -2215,6 +2222,7 @@ describe('Dual-Generation Gateway Drain Safety (gateway.mjs)', () => {
           syncHook: async () => ({ ran: true, ok: true }),
           spawnGen: async () => newGen2,
           waitReady: async () => ({ ready: true, failedEntries: [] }),
+          probeCandidate: async () => ({ ok: true }),
           drainGen: async (g) => { g.state = 'draining' },
           activateGen: (g) => {
             g.state = 'active'
@@ -2267,9 +2275,10 @@ describe('Fail-Closed Audit Regressions (KernelConsoleService)', () => {
       assert.equal(body.error.errors.length, 2)
       assert.ok(logged.length >= 2)
 
-      const drainRes = service.enterDraining({ reason: 'audit-test' })
+      const drainRes = await service.enterDraining({ reason: 'audit-test' })
       assert.equal(drainRes.ok, true)
       assert.equal(drainRes.draining, true)
+      assert.equal(drainRes.storageWritesDrained, true)
       assert.equal(drainRes.drainStatusOk, false)
       assert.equal(drainRes.runningSessions, null)
 
@@ -2571,5 +2580,3206 @@ describe('Fail-Closed Audit Regressions (KernelConsoleService)', () => {
     } finally {
       service.dispose()
     }
+  })
+
+  it('enterDraining flips draining barrier immediately and awaits in-flight storage drain waiters (with bounded timeout)', async () => {
+    const waitersKey = Symbol.for('dsh.kernel.drainWaiters')
+    const prevWaiters = globalThis[waitersKey]
+    const testWaiters = new Set()
+    globalThis[waitersKey] = testWaiters
+
+    let releaseWrite
+    let writeDone = false
+    let sawDrainingInsideWaiter = false
+    testWaiters.add(async () => {
+      sawDrainingInsideWaiter = globalThis[Symbol.for('dsh.kernel.draining')] === true
+      await new Promise((resolve) => { releaseWrite = resolve })
+      writeDone = true
+    })
+
+    const service = new KernelConsoleService({
+      ctx: {
+        logger: { warn: () => {}, error: () => {} },
+        root: { get: () => null },
+      },
+      policyPath: false,
+    })
+
+    try {
+      const drainPromise = service.enterDraining({ reason: 'await-storage-test', storageDrainTimeoutMs: 1000 })
+      // Draining barrier must already be active synchronously while the waiter is still pending.
+      assert.equal(globalThis[Symbol.for('dsh.kernel.draining')], true)
+      assert.equal(sawDrainingInsideWaiter, true)
+      assert.equal(writeDone, false)
+
+      let settledEarly = false
+      drainPromise.then(() => { settledEarly = true })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(settledEarly, false, 'enterDraining must wait for in-flight storage writes before resolving')
+
+      releaseWrite()
+      const res = await drainPromise
+      assert.equal(writeDone, true)
+      assert.equal(res.ok, true)
+      assert.equal(res.draining, true)
+      assert.equal(res.storageWritesDrained, true)
+      assert.equal(res.storageDrainTimedOut, false)
+
+      // Bounded timeout case: a stuck waiter never hangs cutover beyond storageDrainTimeoutMs.
+      testWaiters.clear()
+      testWaiters.add(() => new Promise(() => {}))
+      const timedOut = await service.enterDraining({ reason: 'timeout-test', storageDrainTimeoutMs: 40 })
+      assert.equal(timedOut.ok, true)
+      assert.equal(timedOut.draining, true)
+      assert.equal(timedOut.storageWritesDrained, false)
+      assert.equal(timedOut.storageDrainTimedOut, true)
+    } finally {
+      service.dispose()
+      delete globalThis[Symbol.for('dsh.kernel.draining')]
+      if (prevWaiters === undefined) delete globalThis[waitersKey]
+      else globalThis[waitersKey] = prevWaiters
+    }
+  })
+
+  it('waitForReady waits for coreServicesReady=true and probeCandidateGeneration fails closed on broken agent/pre-step (P0-2)', async () => {
+    const { waitForReady, probeCandidateGeneration, executeRolloutSteps } = await import('../../gateway/gateway.mjs')
+
+    // 1. waitForReady keeps polling while coreServicesReady=false and resolves once true
+    let polls = 0
+    const bootingGen = { genId: 50, pid: 1050, port: 13050, state: 'starting', exitCode: null }
+    const readyCheck = await waitForReady(bootingGen, 2000, {
+      requireHealthyEntries: true,
+      requireCoreServices: true,
+      pollIntervalMs: 5,
+      requestJson: async () => {
+        polls += 1
+        if (polls < 3) {
+          return {
+            status: 200,
+            text: '',
+            json: {
+              ok: true,
+              failedEntries: [],
+              coreServicesReady: false,
+              missingCoreServices: ['sessionController'],
+            },
+          }
+        }
+        return {
+          status: 200,
+          text: '',
+          json: {
+            ok: true,
+            failedEntries: [],
+            coreServicesReady: true,
+            missingCoreServices: [],
+          },
+        }
+      },
+    })
+    assert.equal(polls, 3)
+    assert.equal(readyCheck.ready, true)
+    assert.equal(readyCheck.coreServicesReady, true)
+
+    // 2. probePreStepWaterfall passes when listeners forward next() and fails closed when one omits return next()
+    const prevToken = process.env.DSH_GEN_CONTROL_TOKEN
+    process.env.DSH_GEN_CONTROL_TOKEN = 'test-prestep-token'
+    let brokenListener = false
+    let announced = false
+    let detached = false
+    const mockCtx = {
+      sessionController: {},
+      agents: {},
+      typertGateway: {},
+      sessions: {
+        prepare(id, opts) { return { id, meta: opts?.meta } },
+        enter() { return () => { detached = true } },
+        announce() { announced = true },
+      },
+      async waterfall(eventName, payload, terminal) {
+        assert.equal(eventName, 'agent/pre-step')
+        assert.deepEqual(payload.messages, [])
+        if (brokenListener) {
+          // Simulates 12-25 bug: listener forgets `return next()`
+          return undefined
+        }
+        return await terminal()
+      },
+    }
+    const service = new KernelConsoleService({ ctx: mockCtx, policyPath: false })
+    const routes = new Map()
+    const dispose = registerKernelConsoleHttpRoutes(
+      { fetch: { register: (spec) => { routes.set(spec.path, spec); return () => routes.delete(spec.path) } } },
+      { service },
+    )
+    try {
+      const okRes = await routes.get('/api/dsh-kernel-console.internal.probe-prestep').fetch(
+        new Request('http://127.0.0.1:13050/api/dsh-kernel-console.internal.probe-prestep', {
+          method: 'POST',
+          headers: { 'x-dsh-gen-control-token': 'test-prestep-token' },
+        }),
+      )
+      assert.equal(okRes.status, 200)
+      const okBody = await okRes.json()
+      assert.equal(okBody.ok, true)
+      assert.equal(okBody.terminalReached, true)
+      assert.equal(announced, false)
+      assert.equal(detached, true)
+
+      brokenListener = true
+      detached = false
+      const badRes = await routes.get('/api/dsh-kernel-console.internal.probe-prestep').fetch(
+        new Request('http://127.0.0.1:13050/api/dsh-kernel-console.internal.probe-prestep', {
+          method: 'POST',
+          headers: { 'x-dsh-gen-control-token': 'test-prestep-token' },
+        }),
+      )
+      assert.equal(badRes.status, 503)
+      const badBody = await badRes.json()
+      assert.equal(badBody.ok, false)
+      assert.match(badBody.error, /invalid decision/)
+      assert.equal(detached, true)
+
+      // 3. probeCandidateGeneration + executeRolloutSteps fails closed on 503 probe-prestep without draining oldGen
+      const oldGen = { genId: 51, pid: 1051, port: 13051, state: 'active' }
+      const badCandidate = { genId: 52, pid: 1052, port: 13052, state: 'starting' }
+      const retired = []
+      let drainedOld = false
+      let activated = false
+      await assert.rejects(
+        () =>
+          executeRolloutSteps({
+            oldGen,
+            reason: 'p0-2-bad-candidate',
+            sourceSessionId: 'sess-src-123',
+            actor: 'lead',
+            syncHook: async () => ({ ran: true, ok: true }),
+            spawnGen: async () => badCandidate,
+            waitReady: async () => ({ ready: true, failedEntries: [], coreServicesReady: true }),
+            probeCandidate: (gen) =>
+              probeCandidateGeneration(gen, {
+                controlToken: 'test-prestep-token',
+                logPath: '/nonexistent-probe-log',
+                rpc: async (_port, method) => {
+                  assert.equal(method, 'session/modelCatalog')
+                  return { providers: [] }
+                },
+                requestJson: async () => ({
+                  status: 503,
+                  text: JSON.stringify(badBody),
+                  json: badBody,
+                }),
+              }),
+            drainGen: async () => { drainedOld = true },
+            retireGen: (gen, reason) => retired.push({ genId: gen.genId, reason }),
+            activateGen: () => { activated = true },
+            monitorDrain: () => {},
+          }),
+        /candidate probe failed \(pre-step\)/,
+      )
+      assert.equal(drainedOld, false)
+      assert.equal(activated, false)
+      assert.equal(oldGen.state, 'active')
+      assert.deepEqual(retired, [{ genId: 52, reason: 'probe-failed' }])
+
+      // 4. kernel_update rollout forwards sourceSessionId and actor to gateway
+      const prevUrl = process.env.DSH_GATEWAY_URL
+      const prevFetch = globalThis.fetch
+      process.env.DSH_GATEWAY_URL = 'http://127.0.0.1:19996'
+      const sentBodies = []
+      globalThis.fetch = async (_url, init) => {
+        sentBodies.push(JSON.parse(String(init?.body || '{}')))
+        return new Response(JSON.stringify({ ok: true, activeGenId: 53, previousGenId: 51, activePid: 1053, activePort: 13053 }), { status: 200 })
+      }
+      try {
+        const tool = createKernelUpdateTool(service)
+        const res = await tool.execute(
+          { action: 'rollout', reason: 'source-trace-test' },
+          { agent: { name: 'lead', id: 'agent-1', session: { id: 'sess-trace-42' } } },
+        )
+        assert.equal(res.data.ok, true)
+        assert.equal(sentBodies.length, 1)
+        assert.equal(sentBodies[0].sourceSessionId, 'sess-trace-42')
+        assert.equal(sentBodies[0].actor, 'lead')
+        assert.equal(sentBodies[0].reason, 'source-trace-test')
+      } finally {
+        globalThis.fetch = prevFetch
+        if (prevUrl === undefined) delete process.env.DSH_GATEWAY_URL
+        else process.env.DSH_GATEWAY_URL = prevUrl
+      }
+    } finally {
+      dispose()
+      service.dispose()
+      if (prevToken === undefined) delete process.env.DSH_GEN_CONTROL_TOKEN
+      else process.env.DSH_GEN_CONTROL_TOKEN = prevToken
+    }
+  })
+})
+
+it('requires explicit revision approval even with automatic slot reload enabled', async () => {
+  const pending = [{ id: 'chg-a', target: 'a', contentDigest: 'abc', files: [] }]
+  const service = new KernelConsoleService({
+    ctx: {
+      hmr: { config: { confirmBeforeApply: true } },
+      kernel: {
+        slots: { listSlots: () => [], listOperationCapturedNames: () => [] },
+        getPendingChanges: () => pending,
+        getPendingPlan: () => ({ planId: 'plan-a', mode: 'slot-cutover', changedTargets: ['a'] }),
+        applyTransition() { throw new Error('unexpected activation') },
+      },
+    },
+    policyPath: false,
+  })
+  try {
+    service.updatePolicy({ autoReload: { enabled: true, allowSlotCutover: true } })
+    assert.equal((await service._runAutoReloadPass()).reason, 'confirmation-required')
+    service.preview = () => ({ preview: { mode: 'slot-cutover' } })
+    const tool = createKernelUpdateTool(service)
+    const view = await tool.execute({ action: 'preview' })
+    assert.equal(view.data.planId, 'plan-a')
+    assert.deepEqual(view.data.selectedChangeIds, ['chg-a'])
+    service.getKernelSessionInfo = () => ({ pendingChanges: pending, pendingPlan: { shellRebootTriggers: [{ target: 'a' }] } })
+    const request = { action: 'apply', planId: 'plan-a', selectedChangeIds: ['chg-a'] }
+    assert.equal((await tool.execute(request)).data.code, 'ROLLOUT_REQUIRED')
+    for (const args of [{}, { selectedChangeIds: ['chg-a'] }, { planId: 'plan-a', selectedChangeIds: ['a'] }]) {
+      assert.equal((await tool.execute({ action: 'apply', ...args })).data.code, 'REVIEW_REQUIRED')
+    }
+  } finally { service.dispose() }
+})
+
+describe('kernel_eval in-process debugging tool', () => {
+  it('enforces danger-full-access via host sandboxPolicy (fail-closed otherwise)', async () => {
+    let executed = false
+    const makeCtx = (mode) => {
+      const store = new Map()
+      if (mode !== undefined) {
+        store.set('sandboxPolicy', {
+          resolve: ({ session } = {}) => ({ mode: session?.overrideMode || mode }),
+        })
+      }
+      const root = {
+        reflect: { store },
+        get: (name) => store.get(name),
+      }
+      return { root, get: (name) => store.get(name) }
+    }
+
+    // Missing sandboxPolicy -> fail-closed
+    const noPolicyTool = createKernelEvalTool({ ctx: makeCtx(undefined), service: null })
+    const r0 = await noPolicyTool.execute({ code: '1 + 1' })
+    assert.equal(r0.data.ok, false)
+    assert.equal(r0.data.code, 'DANGER_FULL_ACCESS_REQUIRED')
+    assert.equal(r0.data.effectiveMode, 'unavailable')
+
+    // read-only & workspace-write -> refused without running code
+    const roTool = createKernelEvalTool({ ctx: makeCtx('read-only'), service: null })
+    const r1 = await roTool.execute(
+      { code: 'globalThis.__shouldNotRun = true; 42' },
+      { agent: { name: 'sub', session: { id: 's1' } } },
+    )
+    assert.equal(r1.data.ok, false)
+    assert.equal(r1.data.code, 'DANGER_FULL_ACCESS_REQUIRED')
+    assert.equal(r1.data.effectiveMode, 'read-only')
+    assert.equal(globalThis.__shouldNotRun, undefined)
+
+    const wwTool = createKernelEvalTool({ ctx: makeCtx('workspace-write'), service: null })
+    const r2 = await wwTool.execute(
+      { code: '42' },
+      { agent: { name: 'sub', session: { id: 's2' } } },
+    )
+    assert.equal(r2.data.ok, false)
+    assert.equal(r2.data.effectiveMode, 'workspace-write')
+
+    // danger-full-access -> allowed
+    const fullCtx = makeCtx('danger-full-access')
+    fullCtx.root.reflect.store.set('probe', { mark: () => { executed = true; return 'ok' } })
+    const fullTool = createKernelEvalTool({ ctx: fullCtx, service: null })
+    const r3 = await fullTool.execute(
+      { code: 'services.probe.mark()' },
+      { agent: { name: 'lead', session: { id: 's3' } } },
+    )
+    assert.equal(r3.data.ok, true)
+    assert.equal(executed, true)
+    assert.equal(r3.text, 'ok')
+  })
+
+  it('introspects live services, supports async/await, persistent state, captured logs, circular objects, truncation & timeout', async () => {
+    const actions = []
+    const liveContextProvider = { activeSessions: new Map([['sess-99', { tokenScale: 1.42 }]]) }
+    const store = new Map([
+      ['sandboxPolicy', { resolve: () => ({ mode: 'danger-full-access' }) }],
+      ['contextProvider', liveContextProvider],
+      ['agents', { count: 3 }],
+      ['web', { port: 3082 }],
+    ])
+    // Mirror real Cordis root shape: symbol-keyed reflect.store, string-keyed reflect.props & Symbol(cordis.isolate)
+    const cordisIsolate = Symbol('cordis.isolate')
+    const root = {
+      reflect: {
+        store: Object.create(null),
+        props: { sandboxPolicy: {}, contextProvider: {}, agents: {} },
+      },
+      [cordisIsolate]: { web: Symbol('web') },
+      get: (name) => store.get(name),
+    }
+    const ctx = { root, get: (name) => store.get(name) }
+    const fakeService = { recordAgentAction: (entry) => actions.push(entry) }
+    const exec = { agent: { name: 'lead', session: { id: 'sess-99' } } }
+
+    const evalTool = createKernelEvalTool({ ctx, service: fakeService })
+
+    // 1. Single-expression auto-return & service discovery (including reflect.props + cordis.isolate)
+    const listRes = await evalTool.execute({ code: 'listServices()' }, exec)
+    assert.equal(listRes.data.ok, true)
+    assert.match(listRes.text, /contextProvider/)
+    assert.match(listRes.text, /agents/)
+    assert.match(listRes.text, /web/)
+
+    // 2. Multi-line async/await + persistent state + print/console capture + live object introspection
+    const asyncRes = await evalTool.execute({
+      code: `
+        const cp = services.contextProvider
+        state.lastScale = cp.activeSessions.get(session.id).tokenScale
+        await new Promise((r) => setTimeout(r, 5))
+        print('scale=', state.lastScale)
+        console.warn('check')
+        return { sid: session.id, scale: state.lastScale }
+      `,
+    }, exec)
+    assert.equal(asyncRes.data.ok, true)
+    assert.equal(asyncRes.data.logLines, 2)
+    assert.match(asyncRes.text, /scale= 1\.42/)
+    assert.match(asyncRes.text, /\[warn\] check/)
+    assert.match(asyncRes.text, /sess-99/)
+
+    // 3. Persistent state survives across calls & resetState clears it
+    const stateRes = await evalTool.execute({ code: 'state.lastScale' }, exec)
+    assert.equal(stateRes.text, '1.42')
+    const resetRes = await evalTool.execute({ code: 'state.lastScale', resetState: true }, exec)
+    assert.equal(resetRes.text, 'undefined')
+
+    // 4. Circular object inspection & output truncation
+    const circRes = await evalTool.execute({
+      code: `const a = { tag: 'loop', big: 'x'.repeat(2000) }; a.self = a; return a`,
+      maxOutputChars: 600,
+    }, exec)
+    assert.equal(circRes.data.ok, true)
+    assert.equal(circRes.data.truncated, true)
+    assert.match(circRes.text, /truncated/)
+
+    // 5. Async timeout returns clean error without crashing
+    const timeoutRes = await evalTool.execute({
+      code: 'await new Promise((r) => setTimeout(r, 5000))',
+      timeoutMs: 100,
+    }, exec)
+    assert.equal(timeoutRes.data.ok, false)
+    assert.equal(timeoutRes.data.code, 'TIMEOUT')
+
+    // 6. Audit actions recorded
+    assert.ok(actions.length >= 5)
+    assert.equal(actions[0].action, 'eval')
+
+    // 7. registerKernelConsoleTools registers both kernel_update and kernel_eval and disposes cleanly
+    const registered = new Map()
+    const fakeTools = {
+      register(def) {
+        registered.set(def.name, def)
+        return () => registered.delete(def.name)
+      },
+    }
+    const dispose = registerKernelConsoleTools(fakeTools, { ctx, service: fakeService })
+    assert.equal(registered.has('kernel_update'), true)
+    assert.equal(registered.has('kernel_eval'), true)
+    dispose()
+    assert.equal(registered.size, 0)
+  })
+
+  it('contains detached unawaited rejections via AsyncLocalStorage guard and late rejections after timeout', async () => {
+    const evalToolUrl = pathToFileURL(path.resolve(import.meta.dirname, '../src/host/eval-tool.js')).href
+    const script = `
+      import { createKernelEvalTool } from ${JSON.stringify(evalToolUrl)};
+      const REJECTION_GUARDS_SYMBOL = Symbol.for('dsh.appBoot.rejectionGuards');
+      const store = new Map([
+        ['sandboxPolicy', { resolve: () => ({ mode: 'danger-full-access' }) }],
+        ['dshAcp', {
+          async backendOf(sid) {
+            await Promise.resolve();
+            throw new Error(\`session "\${sid}" does not exist\`);
+          },
+        }],
+      ]);
+      const root = { reflect: { store }, get: (name) => store.get(name) };
+      const ctx = { root, get: (name) => store.get(name) };
+      const exec = { agent: { name: 'lead', session: { id: 'sess-guard' } } };
+      const disposers = [];
+      const evalTool = createKernelEvalTool({
+        ctx,
+        service: null,
+        registerDisposer: (fn) => disposers.push(fn),
+      });
+      const guards = globalThis[REJECTION_GUARDS_SYMBOL];
+      let escaped = 0;
+      process.on('unhandledRejection', (err, promise) => {
+        for (const guard of [...guards]) {
+          if (guard(err, promise) === true) return;
+        }
+        escaped += 1;
+      });
+
+      const res = await evalTool.execute({
+        code: \`
+          services.dshAcp.backendOf('acp-antigravity')
+          return 'still-alive'
+        \`,
+      }, exec);
+
+      const tRes = await evalTool.execute({
+        code: \`
+          await new Promise((_, reject) => setTimeout(() => reject(new Error('late timeout reject')), 160))
+        \`,
+        timeoutMs: 100,
+      }, exec);
+
+      await new Promise((r) => setTimeout(r, 140));
+      for (const fn of disposers) fn();
+      process.stdout.write(JSON.stringify({
+        ok: res.data.ok,
+        containedRejections: res.data.containedRejections,
+        text: res.text,
+        timeoutOk: tRes.data.ok,
+        timeoutCode: tRes.data.code,
+        escaped,
+        guardCountAfterDispose: guards.size,
+      }));
+    `
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+      timeout: 10_000,
+    })
+    assert.equal(child.status, 0, `subprocess failed: ${child.stderr}`)
+    const out = JSON.parse(child.stdout)
+    assert.equal(out.ok, true)
+    assert.equal(out.containedRejections, 1)
+    assert.equal(out.escaped, 0)
+    assert.match(out.text, /detached rejection contained/)
+    assert.match(out.text, /still-alive/)
+    assert.equal(out.timeoutOk, false)
+    assert.equal(out.timeoutCode, 'TIMEOUT')
+    assert.equal(out.guardCountAfterDispose, 0)
+    assert.match(child.stderr, /contained detached unhandledRejection from kernel_eval/)
+    assert.match(child.stderr, /contained late kernel_eval rejection after timeout\/abort/)
+  })
+
+  it('gateway selectTargetGeneration cuts over browser refresh to activeGen and retires idle WS after idleWsGraceMs', async () => {
+    const { selectTargetGeneration, evaluateDrainRetireDecision } = await import('../../gateway/gateway.mjs')
+    const gen4 = {
+      genId: 4,
+      state: 'draining',
+      retiring: false,
+      runningSessions: 3,
+      runningSessionIds: new Set(['sess-run-1', 'sess-run-2', 'sess-run-3']),
+      lastDrainProbeOk: true,
+      drainProbeUnsupported: false,
+    }
+    const gen5 = {
+      genId: 5,
+      state: 'active',
+      retiring: false,
+      runningSessions: 0,
+      runningSessionIds: null,
+      lastDrainProbeOk: true,
+      drainProbeUnsupported: false,
+    }
+    const genMap = new Map([[4, gen4], [5, gen5]])
+
+    // Refresh GET / ALWAYS enters activeGen (Gen 5) even while Gen 4 still has running sessions
+    // so browser tabs are never trapped on a read-only draining generation.
+    const refreshed = selectTargetGeneration(
+      { method: 'GET', url: '/', headers: { host: 'dsh.example.test', 'sec-fetch-mode': 'navigate', cookie: 'dsh_gen=4' } },
+      false,
+      { active: gen5, genMap },
+    )
+    assert.equal(refreshed.gen, gen5)
+    assert.equal(refreshed.stickyDrain, false)
+    assert.equal(refreshed.refreshCookie, true)
+
+    // Explicit x-dsh-gen header still pins Gen 4 for debugging.
+    const pinned = selectTargetGeneration(
+      { method: 'GET', url: '/', headers: { host: 'dsh.example.test', 'sec-fetch-mode': 'navigate', 'x-dsh-gen': '4' } },
+      false,
+      { active: gen5, genMap },
+    )
+    assert.equal(pinned.gen, gen4)
+    assert.equal(pinned.stickyDrain, false)
+    assert.equal(pinned.refreshCookie, false)
+
+    // Explicit ?gen=latest switches to Gen 5 and refreshes cookie.
+    const forced = selectTargetGeneration(
+      { method: 'GET', url: '/?gen=latest', headers: { host: 'dsh.example.test', 'sec-fetch-mode': 'navigate', cookie: 'dsh_gen=4' } },
+      false,
+      { active: gen5, genMap },
+    )
+    assert.equal(forced.gen, gen5)
+    assert.equal(forced.stickyDrain, false)
+    assert.equal(forced.refreshCookie, true)
+
+    // Lingering idle WS with runningSessions=0 retires after idleWsGraceMs instead of pinning RAM for 30m
+    const t0 = 100_000
+    const d1 = evaluateDrainRetireDecision({
+      activeWs: 2, activeStreams: 1, activeHttp: 1,
+      lastDrainProbeOk: true, runningSessions: 0,
+      drainedMs: 10_000, graceTimeoutMs: 1_800_000,
+      idleWsGraceMs: 10_000, noRunningSessionsSince: null, now: t0,
+    })
+    assert.equal(d1.action, 'wait')
+    assert.equal(d1.nextNoRunningSessionsSince, t0)
+
+    const d2 = evaluateDrainRetireDecision({
+      activeWs: 2, activeStreams: 1, activeHttp: 1,
+      lastDrainProbeOk: true, runningSessions: 0,
+      drainedMs: 25_000, graceTimeoutMs: 1_800_000,
+      idleWsGraceMs: 10_000, noRunningSessionsSince: d1.nextNoRunningSessionsSince, now: t0 + 11_000,
+    })
+    assert.equal(d2.action, 'retire')
+    assert.equal(d2.reason, 'idle-ws-grace-10000ms')
+
+    // If runningSessions > 0, idleWsGraceMs NEVER retires early
+    const d3 = evaluateDrainRetireDecision({
+      activeWs: 2, activeStreams: 1, activeHttp: 1,
+      lastDrainProbeOk: true, runningSessions: 1,
+      drainedMs: 500_000, graceTimeoutMs: 1_800_000,
+      idleWsGraceMs: 10_000, noRunningSessionsSince: t0, now: t0 + 500_000,
+    })
+    assert.equal(d3.action, 'wait')
+    assert.equal(d3.nextNoRunningSessionsSince, null)
+  })
+
+  it('gateway seamlessly cuts over global/idle writes, preserves running sessions on draining gen, and supports cross-gen Stop', async () => {
+    const {
+      selectTargetGeneration,
+      validateDrainResponse,
+      notifyDraining,
+      probeGenDrainStatus,
+      extractSessionIdFromRpcPrefix,
+      genOwnsRunningSession,
+      readRequestPrefixForRouting,
+    } = await import('../../gateway/gateway.mjs')
+
+    // 1. validateDrainResponse + notifyDraining + probeGenDrainStatus propagate runningSessionIds
+    const checked = validateDrainResponse({
+      status: 200,
+      json: { ok: true, draining: true, runningSessions: 1, runningSessionIds: ['sess-running', '', 42] },
+    })
+    assert.equal(checked.ok, true)
+    assert.deepEqual(checked.runningSessionIds, ['sess-running'])
+
+    const gen4 = {
+      genId: 4,
+      pid: 4444,
+      port: 14004,
+      state: 'active',
+      retiring: false,
+      runningSessions: null,
+      runningSessionIds: null,
+      lastDrainProbeOk: false,
+      drainProbeUnsupported: false,
+      drainProbeInFlight: false,
+    }
+    const gen5 = {
+      genId: 5,
+      pid: 5555,
+      port: 14005,
+      state: 'active',
+      retiring: false,
+      runningSessions: 0,
+      runningSessionIds: null,
+      lastDrainProbeOk: true,
+      drainProbeUnsupported: false,
+    }
+    const genMap = new Map([[4, gen4], [5, gen5]])
+
+    await notifyDraining(gen4, 'test-rollout', {
+      requestJson: async () => ({
+        status: 200,
+        json: { ok: true, draining: true, runningSessions: 1, runningSessionIds: ['sess-run'] },
+      }),
+    })
+    assert.equal(gen4.state, 'draining')
+    assert.equal(gen4.runningSessionIds instanceof Set, true)
+    assert.equal(genOwnsRunningSession(gen4, 'sess-run'), true)
+    assert.equal(genOwnsRunningSession(gen4, 'sess-idle'), false)
+
+    // 2. Host-global mutations cut over immediately from draining Gen 4 -> Gen 5
+    for (const url of [
+      '/api/session/create',
+      '/api/session/fork',
+      '/api/workspace/archiveSession',
+      '/api/settings/update',
+      '/api/credentials/set',
+      '/api/pluginManager/installBundle',
+      '/api/schedule/create',
+      '/api/dsh-kernel-console.probe',
+    ]) {
+      const r = selectTargetGeneration(
+        { method: 'POST', url, headers: { host: 'dsh.example.test', cookie: 'dsh_gen=4' } },
+        false,
+        { active: gen5, genMap },
+      )
+      assert.equal(r.gen, gen5, `expected global cutover for ${url}`)
+      assert.equal(r.cutover, true, `expected cutover=true for ${url}`)
+      assert.equal(r.refreshCookie, true, `expected refreshCookie=true for ${url}`)
+      assert.equal(r.crossGen, false)
+    }
+
+    // Internal kernel endpoints remain on Gen 4 (never cut over)
+    const internal = selectTargetGeneration(
+      { method: 'GET', url: '/api/dsh-kernel-console.internal.drain-status', headers: { host: '127.0.0.1:3082', cookie: 'dsh_gen=4' } },
+      false,
+      { active: gen5, genMap },
+    )
+    assert.equal(internal.gen, gen4)
+    assert.equal(internal.cutover, false)
+
+    // 3. Session-scoped writes: idle session cuts over to Gen 5; running session stays on Gen 4
+    for (const url of [
+      '/api/session/prompt',
+      '/api/session/selectModel',
+      '/api/session/rename',
+      '/api/fileUploads/upload',
+      '/api/dshAcp/handoff',
+    ]) {
+      const idle = selectTargetGeneration(
+        { method: 'POST', url, headers: { host: 'dsh.example.test', cookie: 'dsh_gen=4' } },
+        false,
+        { active: gen5, genMap, sessionId: 'sess-idle' },
+      )
+      assert.equal(idle.gen, gen5, `idle session should cut over for ${url}`)
+      assert.equal(idle.cutover, true)
+      assert.equal(idle.refreshCookie, true)
+
+      const running = selectTargetGeneration(
+        { method: 'POST', url, headers: { host: 'dsh.example.test', cookie: 'dsh_gen=4' } },
+        false,
+        { active: gen5, genMap, sessionId: 'sess-run' },
+      )
+      assert.equal(running.gen, gen4, `running session should remain on Gen 4 for ${url}`)
+      assert.equal(running.cutover, false)
+    }
+
+    // Binary file upload uses ?sessionId= query parameter
+    const idleUpload = selectTargetGeneration(
+      { method: 'POST', url: '/api/session/uploadFileBinary?sessionId=sess-idle', headers: { host: 'dsh.example.test', cookie: 'dsh_gen=4' } },
+      false,
+      { active: gen5, genMap },
+    )
+    assert.equal(idleUpload.gen, gen5)
+    assert.equal(idleUpload.cutover, true)
+
+    const runningUpload = selectTargetGeneration(
+      { method: 'POST', url: '/api/session/uploadFileBinary?sessionId=sess-run', headers: { host: 'dsh.example.test', cookie: 'dsh_gen=4' } },
+      false,
+      { active: gen5, genMap },
+    )
+    assert.equal(runningUpload.gen, gen4)
+    assert.equal(runningUpload.cutover, false)
+
+    // Fallback to OS session.lock inspection when runningSessionIds is unavailable (legacy gen)
+    const legacyGen = { ...gen4, runningSessionIds: null }
+    assert.equal(
+      genOwnsRunningSession(legacyGen, 'sess-locked', {
+        listLocks: () => ['/tmp/dsh-test/home/sessions/sess-locked/session.lock'],
+      }),
+      true,
+    )
+    assert.equal(
+      genOwnsRunningSession(legacyGen, 'sess-unlocked', {
+        listLocks: () => ['/tmp/dsh-test/home/sessions/sess-locked/session.lock'],
+      }),
+      false,
+    )
+
+    // 4. Cross-gen Stop: tab on Gen 5 (or no cookie) cancels session still running on Gen 4
+    for (const url of ['/api/session/cancel', '/api/subagents/interruptByUser']) {
+      for (const cookie of ['dsh_gen=5', '']) {
+        const cross = selectTargetGeneration(
+          { method: 'POST', url, headers: { host: 'dsh.example.test', ...(cookie ? { cookie } : {}) } },
+          false,
+          { active: gen5, genMap, sessionId: 'sess-run' },
+        )
+        assert.equal(cross.gen, gen4, `cross-gen cancel should hit Gen 4 for ${url} (cookie=${cookie})`)
+        assert.equal(cross.crossGen, true)
+        assert.equal(cross.refreshCookie, false)
+        assert.equal(cross.cutover, false)
+      }
+      // Cancelling an idle session on Gen 5 stays on Gen 5
+      const localCancel = selectTargetGeneration(
+        { method: 'POST', url, headers: { host: 'dsh.example.test', cookie: 'dsh_gen=5' } },
+        false,
+        { active: gen5, genMap, sessionId: 'sess-idle' },
+      )
+      assert.equal(localCancel.gen, gen5)
+      assert.equal(localCancel.crossGen, false)
+    }
+
+    // 5. Confirmed zero running sessions: /api/ HTTP and WS upgrades cut over, hashed static chunks stay on Gen 4
+    await probeGenDrainStatus(gen4, {
+      requestJson: async () => ({
+        status: 200,
+        json: { ok: true, draining: true, runningSessions: 0, runningSessionIds: [] },
+      }),
+    })
+    assert.equal(gen4.runningSessions, 0)
+    assert.equal(gen4.runningSessionIds.size, 0)
+
+    const apiCutover = selectTargetGeneration(
+      { method: 'POST', url: '/api/session/list', headers: { host: 'dsh.example.test', cookie: 'dsh_gen=4' } },
+      false,
+      { active: gen5, genMap },
+    )
+    assert.equal(apiCutover.gen, gen5)
+    assert.equal(apiCutover.cutover, true)
+    assert.equal(apiCutover.refreshCookie, true)
+
+    const wsCutover = selectTargetGeneration(
+      { method: 'GET', url: '/api/remote.mux', headers: { host: 'dsh.example.test', cookie: 'dsh_gen=4' } },
+      true,
+      { active: gen5, genMap },
+    )
+    assert.equal(wsCutover.gen, gen5)
+    assert.equal(wsCutover.cutover, true)
+
+    const staticAsset = selectTargetGeneration(
+      { method: 'GET', url: '/assets/chunk-abc123.js', headers: { host: 'dsh.example.test', cookie: 'dsh_gen=4' } },
+      false,
+      { active: gen5, genMap },
+    )
+    assert.equal(staticAsset.gen, gen4)
+    assert.equal(staticAsset.cutover, false)
+
+    // 6. extractSessionIdFromRpcPrefix covers all Typert wire shapes + truncated streaming payloads
+    assert.equal(
+      extractSessionIdFromRpcPrefix(JSON.stringify({
+        type: 'client-request',
+        rpcId: 'r1',
+        method: 'session/prompt',
+        payload: { args: { request: { requestId: 'q1', sessionId: 'sess-a', content: [] } } },
+      }), true),
+      'sess-a',
+    )
+    assert.equal(
+      extractSessionIdFromRpcPrefix(JSON.stringify({
+        type: 'client-request',
+        rpcId: 'r2',
+        method: 'fileUploads/upload',
+        payload: { args: { agentId: 'sess-b', request: { name: 'a.txt' } } },
+      }), true),
+      'sess-b',
+    )
+    assert.equal(
+      extractSessionIdFromRpcPrefix(JSON.stringify({
+        type: 'client-request',
+        rpcId: 'r3',
+        method: 'subagents/interruptByUser',
+        payload: { args: { childSessionId: 'sess-child' } },
+      }), true),
+      'sess-child',
+    )
+    assert.equal(
+      extractSessionIdFromRpcPrefix(JSON.stringify({
+        type: 'client-request',
+        rpcId: 'r4',
+        method: 'dshAcp/setAgentSessionOption',
+        payload: { args: { target: { sessionId: 'sess-acp', provider: 'acp-antigravity' } } },
+      }), true),
+      'sess-acp',
+    )
+    // Reject unsafe path-traversal sessionId
+    assert.equal(
+      extractSessionIdFromRpcPrefix(JSON.stringify({
+        payload: { args: { request: { sessionId: '../escape' } } },
+      }), true),
+      null,
+    )
+    // Truncated >64 KiB streaming prefix still extracts sessionId
+    const truncatedPrefix = '{"type":"client-request","rpcId":"r5","method":"session/prompt","payload":{"args":{"request":{"requestId":"q5","sessionId":"sess-big","content":[{"type":"text","text":"' + 'A'.repeat(2048)
+    assert.equal(extractSessionIdFromRpcPrefix(truncatedPrefix, false), 'sess-big')
+
+    // 7. Real HTTP round-trip for readRequestPrefixForRouting: lossless for both small and >maxBytes streaming bodies
+    const httpMod = await import('node:http')
+    const received = []
+    const srv = httpMod.createServer(async (req, res) => {
+      const peek = await readRequestPrefixForRouting(req, 1024)
+      const tailChunks = []
+      if (!peek.ended && !req.readableEnded) {
+        for await (const chunk of req) tailChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      }
+      const full = Buffer.concat([peek.prefix, ...tailChunks])
+      received.push({ ended: peek.ended, prefixLen: peek.prefix.length, full })
+      res.writeHead(200)
+      res.end('ok')
+    })
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+    try {
+      const port = srv.address().port
+      const sendBody = (buf) => new Promise((resolve, reject) => {
+        const req = httpMod.request({ hostname: '127.0.0.1', port, method: 'POST', path: '/api/session/prompt' }, (res) => {
+          res.resume()
+          res.on('end', resolve)
+        })
+        req.on('error', reject)
+        // Write in small chunks to exercise streaming boundary
+        for (let off = 0; off < buf.length; off += 333) {
+          req.write(buf.subarray(off, Math.min(buf.length, off + 333)))
+        }
+        req.end()
+      })
+
+      const smallBuf = Buffer.from(JSON.stringify({ payload: { args: { request: { sessionId: 'sess-small' } } } }))
+      const largeBuf = Buffer.from(
+        '{"payload":{"args":{"request":{"sessionId":"sess-large","blob":"' + 'Z'.repeat(131072) + '"}}}}',
+      )
+      await sendBody(smallBuf)
+      await sendBody(largeBuf)
+
+      assert.equal(received.length, 2)
+      assert.equal(received[0].ended, true)
+      assert.equal(Buffer.compare(received[0].full, smallBuf), 0)
+      assert.equal(received[1].ended, false)
+      assert.equal(received[1].prefixLen, 1024)
+      assert.equal(Buffer.compare(received[1].full, largeBuf), 0)
+    } finally {
+      await new Promise((resolve) => srv.close(resolve))
+    }
+  })
+
+  it('real createGatewayHttpHandler & createGatewayUpgradeHandler: B1 small/large/chunked/aborted bodies, I3 3-gen routing, I4 stale/lock fallback & handoff wait, I5 $events/result, I6 archive sync, I7 endpoints, I8-I10 invariants', async () => {
+    const httpMod = await import('node:http')
+    const netMod = await import('node:net')
+    const {
+      createGatewayHttpHandler,
+      createGatewayUpgradeHandler,
+      evaluateDrainRetireDecision,
+      validateDrainResponse,
+      probeGenDrainStatus,
+      selectTargetGeneration,
+      genOwnsRunningSession,
+      extractSessionIdsFromRpcPrefix,
+    } = await import('../../gateway/gateway.mjs')
+
+    // Start three real upstream HTTP servers representing Gen 1 (draining), Gen 2 (draining), Gen 3 (active).
+    const hits = { 1: [], 2: [], 3: [] }
+    let upstreamStatusOverride = { 1: 200, 2: 200, 3: 200 }
+    let upstreamDelayMs = 0
+    const startUpstream = (genNum) =>
+      new Promise((resolve) => {
+        const srv = httpMod.createServer(async (req, res) => {
+          const chunks = []
+          for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+          const body = Buffer.concat(chunks)
+          hits[genNum].push({
+            method: req.method,
+            url: req.url,
+            headers: { ...req.headers },
+            body,
+          })
+          if (upstreamDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, upstreamDelayMs))
+          }
+          const code = upstreamStatusOverride[genNum] || 200
+          res.writeHead(code, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ gen: genNum, bytes: body.length }))
+        })
+        srv.on('upgrade', (req, socket) => {
+          hits[genNum].push({ method: 'UPGRADE', url: req.url, headers: { ...req.headers } })
+          const status = upstreamStatusOverride[genNum] === 403 ? '403 Forbidden' : '101 Switching Protocols'
+          const payload =
+            `HTTP/1.1 ${status}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n` +
+            (status.startsWith('101') ? 'WSFRAME_OK' : '')
+          socket.write(payload)
+          socket.end()
+        })
+        srv.listen(0, '127.0.0.1', () => resolve({ srv, port: srv.address().port }))
+      })
+
+    const u1 = await startUpstream(1)
+    const u2 = await startUpstream(2)
+    const u3 = await startUpstream(3)
+
+    const nowMs = Date.now()
+    const gen1 = {
+      genId: 1, pid: 1001, port: u1.port, state: 'draining', retiring: false,
+      runningSessions: 1, runningSessionIds: new Set(['sess-g1']),
+      heldSessionIds: new Set(['sess-g1']), pendingAdmissions: 0,
+      lastDrainProbeOk: true, lastDrainProbeAt: nowMs, drainProbeUnsupported: false,
+      activeHttp: 0, activeStreams: 0, activeUnaryHttp: 0, activeWs: 0,
+    }
+    const gen2 = {
+      genId: 2, pid: 1002, port: u2.port, state: 'draining', retiring: false,
+      runningSessions: 0, runningSessionIds: new Set(),
+      heldSessionIds: new Set(), pendingAdmissions: 0,
+      lastDrainProbeOk: true, lastDrainProbeAt: nowMs, drainProbeUnsupported: false,
+      activeHttp: 0, activeStreams: 0, activeUnaryHttp: 0, activeWs: 0,
+    }
+    const gen3 = {
+      genId: 3, pid: 1003, port: u3.port, state: 'active', retiring: false,
+      runningSessions: 0, runningSessionIds: new Set(),
+      heldSessionIds: new Set(), pendingAdmissions: 0,
+      lastDrainProbeOk: true, lastDrainProbeAt: nowMs, drainProbeUnsupported: false,
+      activeHttp: 0, activeStreams: 0, activeUnaryHttp: 0, activeWs: 0,
+    }
+    let currentActive = gen3
+    const genMap = new Map([[1, gen1], [2, gen2], [3, gen3]])
+    let dynamicLocks = { 1001: [], 1002: [], 1003: [] }
+    const archiveEvents = []
+
+    const gwServer = httpMod.createServer(
+      createGatewayHttpHandler({
+        getActiveGen: () => currentActive,
+        genMap,
+        listLocks: (pid) => dynamicLocks[pid] || [],
+        onCheckDrainingRetire: () => {},
+        probeDrain: async (g) => {
+          archiveEvents.push(`probe:${g.genId}`)
+        },
+        syncOwners: async ({ active }) => {
+          archiveEvents.push(`sync:${active.genId}`)
+          return { ok: true }
+        },
+        gatewayEpoch: 'ep-test',
+        handoffLockWaitMs: 300,
+        handleControlRoutes: false,
+      }),
+    )
+    gwServer.on(
+      'upgrade',
+      createGatewayUpgradeHandler({
+        getActiveGen: () => currentActive,
+        genMap,
+        listLocks: (pid) => dynamicLocks[pid] || [],
+        onCheckDrainingRetire: () => {},
+        gatewayEpoch: 'ep-test',
+      }),
+    )
+    await new Promise((resolve) => gwServer.listen(0, '127.0.0.1', resolve))
+    const gwPort = gwServer.address().port
+
+    const postGw = (path, bodyBuf, headers = {}, { chunkSize = 0 } = {}) =>
+      new Promise((resolve, reject) => {
+        const req = httpMod.request(
+          {
+            hostname: '127.0.0.1',
+            port: gwPort,
+            method: 'POST',
+            path,
+            headers: {
+              ...(chunkSize > 0 ? { 'transfer-encoding': 'chunked' } : { 'content-length': bodyBuf.length }),
+              ...headers,
+            },
+          },
+          (res) => {
+            const chunks = []
+            res.on('data', (c) => chunks.push(c))
+            res.on('end', () =>
+              resolve({
+                status: res.statusCode,
+                headers: res.headers,
+                text: Buffer.concat(chunks).toString('utf8'),
+              }),
+            )
+          },
+        )
+        req.on('error', reject)
+        if (chunkSize > 0 && bodyBuf.length > 0) {
+          for (let off = 0; off < bodyBuf.length; off += chunkSize) {
+            req.write(bodyBuf.subarray(off, Math.min(bodyBuf.length, off + chunkSize)))
+          }
+          req.end()
+        } else {
+          req.end(bodyBuf)
+        }
+      })
+
+    try {
+      // B1: REAL gateway HTTP handler handles 0B, 3B, 65535B, 65536B, 65537B, 131072B and chunked
+      // bodies byte-for-byte on peeked routes (no hanging / dropped requests when req.destroyed=true on end).
+      const prefix = '{"payload":{"args":{"request":{"sessionId":"sess-g1","pad":"'
+      const suffix = '"}}}}'
+      const makeSizedJson = (targetLen) => {
+        if (targetLen === 0) return Buffer.alloc(0)
+        if (targetLen === 3) return Buffer.from('{} ')
+        const padLen = Math.max(0, targetLen - prefix.length - suffix.length)
+        return Buffer.from(prefix + 'x'.repeat(padLen) + suffix)
+      }
+      for (const size of [0, 3, 65535, 65536, 65537, 131072]) {
+        const buf = makeSizedJson(size)
+        const expectedGen = size >= prefix.length + suffix.length ? 1 : 3
+        hits[1].length = 0
+        hits[3].length = 0
+        const res = await postGw('/api/session/cancel', buf, { cookie: 'dsh_gen=3' })
+        assert.equal(res.status, 200, `size=${size} must not hang or fail`)
+        const json = JSON.parse(res.text)
+        assert.equal(json.gen, expectedGen, `size=${size} routed to gen ${expectedGen}`)
+        assert.equal(json.bytes, buf.length, `size=${size} exact byte length preserved`)
+        assert.equal(Buffer.compare(hits[expectedGen][0].body, buf), 0, `size=${size} byte-for-byte identical`)
+        assert.equal(res.headers['x-dsh-gen-epoch'], 'ep-test')
+      }
+
+      // B1 chunked body fidelity
+      const chunkedBuf = makeSizedJson(70000)
+      hits[1].length = 0
+      const chunkedRes = await postGw('/api/session/prompt', chunkedBuf, { cookie: 'dsh_gen=3' }, { chunkSize: 1024 })
+      assert.equal(chunkedRes.status, 200)
+      assert.equal(Buffer.compare(hits[1][0].body, chunkedBuf), 0)
+
+      // B1 aborted mid-body does not crash or leak upstream active counters
+      await new Promise((resolve) => {
+        const sock = netMod.connect(gwPort, '127.0.0.1', () => {
+          sock.write(
+            'POST /api/session/prompt HTTP/1.1\r\n' +
+            'Host: 127.0.0.1\r\n' +
+            'Cookie: dsh_gen=1\r\n' +
+            'Content-Length: 4096\r\n\r\n{"partial":true',
+          )
+          setTimeout(() => {
+            sock.destroy()
+            setTimeout(resolve, 40)
+          }, 20)
+        })
+      })
+      assert.equal(gen1.activeHttp, 0)
+      assert.equal(gen1.activeUnaryHttp, 0)
+
+      // I3 + M1 + I7: 3-gen stack (G1 owns sess-g1, browser holds intermediate draining cookie dsh_gen=2, G3 active).
+      // Header-first x-dsh-route-session routes Stop, prompt, state, ACP team model/mode, retryModelSwitchInput,
+      // and job/kill directly to G1, and strips internal routing headers before upstream!
+      for (const [path, routeHeader] of [
+        ['/api/session/cancel', 'sess-g1'],
+        ['/api/session/prompt', 'sess-g1'],
+        ['/api/session/state', 'sess-g1'],
+        ['/api/dshAcp/retryModelSwitchInput', 'sess-g1'],
+        ['/api/dshAcp/setTeamMemberModel', 'sess-member,sess-g1'],
+        ['/api/dshAcp/setTeamMemberMode', 'sess-g1'],
+        ['/api/job/kill', 'sess-g1'],
+      ]) {
+        hits[1].length = 0
+        const r = await postGw(path, Buffer.from('{}'), {
+          cookie: 'dsh_gen=2',
+          'x-dsh-route-session': routeHeader,
+        })
+        assert.equal(r.status, 200)
+        assert.equal(JSON.parse(r.text).gen, 1, `3-gen ${path} must hit real owner G1`)
+        assert.equal(r.headers['x-dsh-gen-cross-gen'], '1')
+        assert.equal(r.headers['set-cookie'], undefined, 'cross-gen must not overwrite browser cookie')
+        assert.equal(hits[1][0].headers['x-dsh-route-session'], undefined, 'x-dsh-route-session must be stripped')
+      }
+
+      // I7 multi-ID body extraction (unrefreshed tab without header)
+      assert.deepEqual(
+        extractSessionIdsFromRpcPrefix(
+          JSON.stringify({ payload: { args: { lead: 'sess-lead', sessionId: 'sess-member', model: 'm' } } }),
+          true,
+        ),
+        ['sess-member', 'sess-lead'],
+      )
+
+      // I5: POST /api/$events/result routes by x-dsh-target-gen + matching x-dsh-target-epoch, strips headers,
+      // and ignores mismatched epoch.
+      hits[1].length = 0
+      hits[3].length = 0
+      const evHit = await postGw('/api/$events/result', Buffer.from('{"ok":true}'), {
+        cookie: 'dsh_gen=3',
+        'x-dsh-target-gen': '1',
+        'x-dsh-target-epoch': 'ep-test',
+      })
+      assert.equal(evHit.status, 200)
+      assert.equal(JSON.parse(evHit.text).gen, 1)
+      assert.equal(evHit.headers['x-dsh-gen-cross-gen'], '1')
+      assert.equal(hits[1][0].headers['x-dsh-target-gen'], undefined)
+      assert.equal(hits[1][0].headers['x-dsh-target-epoch'], undefined)
+
+      const evWrongEpoch = await postGw('/api/$events/result', Buffer.from('{"ok":true}'), {
+        cookie: 'dsh_gen=3',
+        'x-dsh-target-gen': '1',
+        'x-dsh-target-epoch': 'ep-other',
+      })
+      assert.equal(JSON.parse(evWrongEpoch.text).gen, 3, 'mismatched epoch must fall back to activeGen')
+
+      // I6: POST /api/workspace/archiveSession probes draining gens and syncs owners BEFORE forwarding to activeGen.
+      archiveEvents.length = 0
+      hits[3].length = 0
+      const archRes = await postGw('/api/workspace/archiveSession', Buffer.from('{"payload":{"args":{"sessionId":"sess-g1"}}}'), {
+        cookie: 'dsh_gen=1',
+        'x-dsh-route-session': 'sess-g1',
+      })
+      assert.equal(archRes.status, 200)
+      assert.equal(JSON.parse(archRes.text).gen, 3, 'workspace/archiveSession must always go to activeGen')
+      assert.equal(archiveEvents.includes('probe:1'), true)
+      assert.equal(archiveEvents.includes('probe:2'), true)
+      assert.equal(archiveEvents.at(-1), 'sync:3')
+
+      // I4: Probe failure / 404 / cardinality mismatch atomically invalidate runningSessionIds -> falls back to listLocks.
+      const probeGen = {
+        genId: 9, pid: 9009, port: 19009, state: 'draining', retiring: false,
+        runningSessions: 1, runningSessionIds: new Set(['sess-old']),
+        lastDrainProbeOk: true, lastDrainProbeAt: Date.now(), drainProbeUnsupported: false,
+        drainProbeInFlight: false,
+      }
+      await probeGenDrainStatus(probeGen, {
+        requestJson: async () => ({ status: 200, json: { ok: true, runningSessions: 2, runningSessionIds: ['only-one'] } }),
+        onUpdated: () => {},
+      })
+      assert.equal(probeGen.lastDrainProbeOk, false)
+      assert.equal(probeGen.runningSessionIds, null)
+      assert.equal(probeGen.runningSessions, null)
+      assert.equal(
+        genOwnsRunningSession(probeGen, 'sess-locked', {
+          listLocks: () => ['/home/sessions/sess-locked/session.lock'],
+        }),
+        true,
+      )
+      // Stale probe (> DRAIN_PROBE_STALE_MS) also falls back to listLocks instead of trusting stale runningSessionIds.
+      const staleGen = {
+        ...probeGen,
+        runningSessions: 0,
+        runningSessionIds: new Set(),
+        lastDrainProbeOk: true,
+        lastDrainProbeAt: Date.now() - 30_000,
+      }
+      assert.equal(
+        genOwnsRunningSession(staleGen, 'sess-stale-lock', {
+          listLocks: () => ['/home/sessions/sess-stale-lock/session.lock'],
+        }),
+        true,
+      )
+
+      // I4/B2: Handoff lock-wait pauses briefly when a draining gen no longer reports sess-handoff as running
+      // yet still holds its session.lock, letting the lock clear before proxying to activeGen.
+      dynamicLocks[1001] = ['/home/sessions/sess-handoff/session.lock']
+      setTimeout(() => { dynamicLocks[1001] = [] }, 60)
+      const waitStart = Date.now()
+      const handoffRes = await postGw('/api/session/prompt', Buffer.from('{}'), {
+        cookie: 'dsh_gen=3',
+        'x-dsh-route-session': 'sess-handoff',
+      })
+      const elapsed = Date.now() - waitStart
+      assert.equal(handoffRes.status, 200)
+      assert.equal(JSON.parse(handoffRes.text).gen, 3)
+      assert.equal(elapsed >= 45, true, `expected handoff lock wait >=45ms, got ${elapsed}ms`)
+
+      // I9: Response-time Set-Cookie and x-dsh-gen-cutover are suppressed on upstream 5xx AND when activeGen moves mid-flight.
+      upstreamStatusOverride[3] = 500
+      const errCutover = await postGw('/api/session/create', Buffer.from('{}'), { cookie: 'dsh_gen=2' })
+      assert.equal(errCutover.status, 500)
+      assert.equal(errCutover.headers['set-cookie'], undefined, '5xx must not emit Set-Cookie')
+      assert.equal(errCutover.headers['x-dsh-gen-cutover'], undefined, '5xx must not emit x-dsh-gen-cutover')
+      upstreamStatusOverride[3] = 200
+
+      // I9: Active gen moves mid-flight during slow upstream response -> suppress stale Set-Cookie & cutover.
+      upstreamDelayMs = 80
+      const inFlightCutover = postGw('/api/session/create', Buffer.from('{}'), { cookie: 'dsh_gen=2' })
+      setTimeout(() => {
+        currentActive = { ...gen3, genId: 4 }
+      }, 20)
+      const movedRes = await inFlightCutover
+      assert.equal(movedRes.status, 200)
+      assert.equal(movedRes.headers['set-cookie'], undefined, 'moved activeGen must suppress Set-Cookie')
+      assert.equal(movedRes.headers['x-dsh-gen-cutover'], undefined, 'moved activeGen must suppress cutover')
+      upstreamDelayMs = 0
+      currentActive = gen3
+
+      // I9: WebSocket Upgrade cutover injects Set-Cookie on 101 Switching Protocols without corrupting trailing WS bytes,
+      // and does NOT inject on non-101 response.
+      const runRawUpgrade = (cookieHeader) =>
+        new Promise((resolve, reject) => {
+          const sock = netMod.connect(gwPort, '127.0.0.1', () => {
+            sock.write(
+              'GET /api/remote.mux HTTP/1.1\r\n' +
+              'Host: 127.0.0.1\r\n' +
+              'Upgrade: websocket\r\n' +
+              'Connection: Upgrade\r\n' +
+              `Cookie: ${cookieHeader}\r\n\r\n`,
+            )
+          })
+          const chunks = []
+          sock.on('data', (c) => chunks.push(c))
+          sock.on('end', () => resolve(Buffer.concat(chunks).toString('latin1')))
+          sock.on('error', reject)
+        })
+      const ws101 = await runRawUpgrade('dsh_gen=2')
+      assert.equal(ws101.includes('HTTP/1.1 101 Switching Protocols'), true)
+      assert.equal(ws101.includes('Set-Cookie: dsh_gen=3; Path=/; SameSite=Lax'), true)
+      assert.equal(ws101.endsWith('\r\n\r\nWSFRAME_OK'), true)
+
+      upstreamStatusOverride[3] = 403
+      const ws403 = await runRawUpgrade('dsh_gen=2')
+      assert.equal(ws403.includes('HTTP/1.1 403 Forbidden'), true)
+      assert.equal(ws403.includes('Set-Cookie:'), false)
+      upstreamStatusOverride[3] = 200
+
+      // I8: validateDrainResponse rejects incomplete admission / storage draining.
+      assert.equal(
+        validateDrainResponse({ status: 200, json: { ok: true, draining: true, admissionsDrained: false } }).ok,
+        false,
+      )
+      assert.equal(
+        validateDrainResponse({ status: 200, json: { ok: true, draining: true, storageWritesDrained: false } }).ok,
+        false,
+      )
+
+      // I10: evaluateDrainRetireDecision waits past idleWsGraceMs when activeUnaryHttp > 0 (activeHttp=1, activeStreams=0)
+      // or pendingAdmissions > 0.
+      const t0 = 5_000_000
+      const unaryWait = evaluateDrainRetireDecision({
+        activeWs: 1,
+        activeStreams: 0,
+        activeHttp: 1,
+        activeUnaryHttp: 1,
+        activeSessionLocks: 0,
+        pendingAdmissions: 0,
+        drainProbeUnsupported: false,
+        lastDrainProbeOk: true,
+        runningSessions: 0,
+        drainedMs: 30_000,
+        graceTimeoutMs: 1_800_000,
+        idleWsGraceMs: 10_000,
+        noRunningSessionsSince: t0,
+        now: t0 + 25_000,
+      })
+      assert.equal(unaryWait.action, 'wait', 'in-flight unary HTTP must block idle-ws-grace retirement')
+
+      const admWait = evaluateDrainRetireDecision({
+        activeWs: 1,
+        activeStreams: 0,
+        activeHttp: 0,
+        activeUnaryHttp: 0,
+        activeSessionLocks: 0,
+        pendingAdmissions: 1,
+        drainProbeUnsupported: false,
+        lastDrainProbeOk: true,
+        runningSessions: 0,
+        drainedMs: 30_000,
+        graceTimeoutMs: 1_800_000,
+        idleWsGraceMs: 10_000,
+        noRunningSessionsSince: t0,
+        now: t0 + 25_000,
+      })
+      assert.equal(admWait.action, 'wait', 'pendingAdmissions must block idle-ws-grace retirement')
+
+      // Check selectTargetGeneration with stale drainingZeroRunning does NOT prematurely cut over generic /api/ reads.
+      const staleRead = selectTargetGeneration(
+        { method: 'POST', url: '/api/session/list', headers: { host: 'dsh.example.test', cookie: 'dsh_gen=2' } },
+        false,
+        { active: gen3, genMap, now: nowMs + 60_000 },
+      )
+      assert.equal(staleRead.gen, gen2, 'stale drain probe must not trigger drainingZeroRunning cutover')
+    } finally {
+      await new Promise((resolve) => gwServer.close(resolve))
+      await new Promise((resolve) => u1.srv.close(resolve))
+      await new Promise((resolve) => u2.srv.close(resolve))
+      await new Promise((resolve) => u3.srv.close(resolve))
+    }
+  })
+
+  it('KernelConsoleService two-phase enterDraining, inbox/pending drain status, updateDrainingOwners, and archiveStopSession', async () => {
+    const { KernelConsoleService } = await import('../src/host/service.js')
+    const clearGlobals = () => {
+      delete globalThis[Symbol.for('dsh.kernel.draining')]
+      delete globalThis[Symbol.for('dsh.kernel.closingAdmissions')]
+      delete globalThis[Symbol.for('dsh.kernel.admissionWaiters')]
+      delete globalThis[Symbol.for('dsh.kernel.pendingAdmissionSessions')]
+      delete globalThis[Symbol.for('dsh.kernel.pendingPromptSessions')]
+      delete globalThis[Symbol.for('dsh.kernel.drainWaiters')]
+    }
+    clearGlobals()
+    try {
+      const stopCalls = []
+      const syncedCalls = []
+      const fakeCtx = {
+        root: {
+          parallel: async (event, payload) => {
+            if (event === 'workspace/session-stop') stopCalls.push(payload.sessionId)
+            return []
+          },
+        },
+        get(name) {
+          if (name === 'agents') {
+            return {
+              list: () => [
+                { id: 'sess-inbox', status: 'idle', inbox: { hasPending: true, nextTurn: ['queued'] } },
+                { id: 'sess-held-idle', status: 'idle', inbox: { hasPending: false, nextTurn: [] } },
+              ],
+            }
+          }
+          if (name === 'sessionController') {
+            return {
+              externalObservedRunning: new Set(),
+              setDrainingCrossGenRunning: (ids, opts) => {
+                syncedCalls.push({ ids: [...ids], uncertain: Boolean(opts?.uncertain), hasStop: typeof opts?.archiveStop === 'function' })
+              },
+            }
+          }
+          return undefined
+        },
+      }
+      const svc = new KernelConsoleService({ ctx: fakeCtx, workspaceRoot: process.cwd() })
+
+      // 1. getDrainStatus includes inbox-pending agents, pendingPromptSessions, pendingAdmissionSessions, and heldSessionIds.
+      globalThis[Symbol.for('dsh.kernel.pendingPromptSessions')] = new Map([['sess-prompting', 1]])
+      globalThis[Symbol.for('dsh.kernel.pendingAdmissionSessions')] = new Set(['sess-admitting'])
+      let resolveAdm
+      const admPromise = new Promise((resolve) => { resolveAdm = resolve })
+      globalThis[Symbol.for('dsh.kernel.admissionWaiters')] = new Set([admPromise])
+
+      const st = svc.getDrainStatus()
+      assert.equal(st.ok, true)
+      assert.deepEqual(st.runningSessionIds, ['sess-admitting', 'sess-inbox', 'sess-prompting'])
+      assert.deepEqual(st.heldSessionIds, ['sess-admitting', 'sess-held-idle', 'sess-inbox', 'sess-prompting'])
+      assert.equal(st.pendingAdmissions, 1)
+
+      // 2. updateDrainingOwners forwards running ids + uncertainty + delegates while active.
+      const upd = svc.updateDrainingOwners({
+        sessions: [{ sessionId: 'sess-remote', genId: 1, port: 13999 }],
+        uncertain: false,
+      })
+      assert.equal(upd.ok, true)
+      assert.deepEqual(syncedCalls, [{ ids: ['sess-remote'], uncertain: false, hasStop: true }])
+
+      // 3. enterDraining Phase 1 sets closingAdmissions BEFORE awaiting admissionWaiters, then flips Phase 2 draining
+      //    and clears cross-gen mirrors; subsequent updateDrainingOwners on a draining service returns 409.
+      let enteredPhase2 = false
+      const drainCall = svc.enterDraining({ reason: 'test', rolloutId: 'roll-1', admissionDrainTimeoutMs: 1000 })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(globalThis[Symbol.for('dsh.kernel.closingAdmissions')], true)
+      assert.equal(globalThis[Symbol.for('dsh.kernel.draining')], undefined, 'Phase 2 draining must wait for admissionWaiters')
+      globalThis[Symbol.for('dsh.kernel.admissionWaiters')].delete(admPromise)
+      resolveAdm()
+      const drainRes = await drainCall
+      enteredPhase2 = globalThis[Symbol.for('dsh.kernel.draining')] === true
+      assert.equal(enteredPhase2, true)
+      assert.equal(drainRes.admissionsDrained, true)
+      assert.equal(drainRes.storageWritesDrained, true)
+
+      const updWhileDraining = svc.updateDrainingOwners({
+        sessions: [{ sessionId: 'sess-remote', genId: 1, port: 13999 }],
+        uncertain: false,
+      })
+      assert.equal(updWhileDraining.ok, false)
+      assert.equal(updWhileDraining.statusCode, 409)
+
+      // 4. archiveStopSession triggers authentic workspace/session-stop parallel hook.
+      const stopped = await svc.archiveStopSession('sess-inbox')
+      assert.equal(stopped.ok, true)
+      assert.deepEqual(stopCalls, ['sess-inbox'])
+    } finally {
+      clearGlobals()
+    }
+  })
+
+  it('R2-B1 deterministic >64 KiB body with complete=true and readableEnded=false forwards 100% byte-for-byte', async () => {
+    const httpMod = await import('node:http')
+    const { Readable } = await import('node:stream')
+    const { createGatewayHttpHandler } = await import('../../gateway/gateway.mjs')
+
+    const received = []
+    const upstream = httpMod.createServer(async (req, res) => {
+      const chunks = []
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+      const body = Buffer.concat(chunks)
+      received.push(body)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ bytes: body.length }))
+    })
+    await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+    const upPort = upstream.address().port
+
+    const nowMs = Date.now()
+    const gen1 = {
+      genId: 1, pid: 2001, port: upPort, state: 'draining', retiring: false,
+      runningSessions: 1, runningSessionIds: new Set(['sess-big']),
+      heldSessionIds: new Set(['sess-big']), pendingAdmissions: 0,
+      lastDrainProbeOk: true, lastDrainProbeAt: nowMs, drainProbeUnsupported: false,
+      activeHttp: 0, activeStreams: 0, activeUnaryHttp: 0, activeWs: 0,
+    }
+    const gen2 = {
+      genId: 2, pid: 2002, port: upPort, state: 'active', retiring: false,
+      runningSessions: 0, runningSessionIds: new Set(),
+      heldSessionIds: new Set(), pendingAdmissions: 0,
+      lastDrainProbeOk: true, lastDrainProbeAt: nowMs, drainProbeUnsupported: false,
+      activeHttp: 0, activeStreams: 0, activeUnaryHttp: 0, activeWs: 0,
+    }
+    const handler = createGatewayHttpHandler({
+      getActiveGen: () => gen2,
+      genMap: new Map([[1, gen1], [2, gen2]]),
+      listLocks: (pid) => (pid === 2001 ? ['/home/sessions/sess-big/session.lock'] : []),
+      onCheckDrainingRetire: () => {},
+      gatewayEpoch: 'ep-r2b1',
+      handleControlRoutes: false,
+    })
+
+    const prefix = '{"payload":{"args":{"request":{"sessionId":"sess-big","pad":"'
+    const suffix = '"}}}}'
+    try {
+      for (const size of [65537, 70000, 131072]) {
+        const bodyBuf = Buffer.from(prefix + 'a'.repeat(size - prefix.length - suffix.length) + suffix)
+        assert.equal(bodyBuf.length, size)
+        received.length = 0
+
+        // Construct an in-memory IncomingMessage where the parser has already buffered the entire body
+        // (`complete=true`) while Node's readable buffer still holds unread bytes (`readableEnded=false`).
+        const req = new Readable({ read() {} })
+        req.method = 'POST'
+        req.url = '/api/session/prompt'
+        req.headers = {
+          host: '127.0.0.1',
+          cookie: 'dsh_gen=2',
+          'content-type': 'application/json',
+          'content-length': String(bodyBuf.length),
+        }
+        req.complete = true
+        req.aborted = false
+        req.push(bodyBuf.subarray(0, 65536))
+        req.push(bodyBuf.subarray(65536))
+        req.push(null)
+
+        const responseDone = new Promise((resolve, reject) => {
+          const outChunks = []
+          const res = {
+            headersSent: false,
+            destroyed: false,
+            writableEnded: false,
+            statusCode: 200,
+            headers: {},
+            writeHead(code, hdrs) {
+              this.statusCode = code
+              this.headers = hdrs || {}
+              this.headersSent = true
+            },
+            setHeader(k, v) { this.headers[k.toLowerCase()] = v },
+            write(chunk) { outChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); return true },
+            end(chunk) {
+              if (chunk) outChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+              this.writableEnded = true
+              resolve({ status: this.statusCode, text: Buffer.concat(outChunks).toString('utf8') })
+            },
+            on() {},
+            once() {},
+            emit() {},
+            destroy(err) { this.destroyed = true; if (err) reject(err) },
+          }
+          Promise.resolve(handler(req, res)).catch(reject)
+        })
+
+        const result = await responseDone
+        assert.equal(result.status, 200, `size=${size} must succeed`)
+        assert.equal(JSON.parse(result.text).bytes, size, `size=${size} upstream must receive all bytes`)
+        assert.equal(received.length, 1)
+        assert.equal(Buffer.compare(received[0], bodyBuf), 0, `size=${size} must be byte-for-byte identical`)
+      }
+    } finally {
+      await new Promise((resolve) => upstream.close(resolve))
+    }
+  })
+
+  it('R2-B4 prevents cross-gen mirror ghost owners across G1->G2->G3 and unifies owner arbitration between sync and HTTP routing', async () => {
+    const { KernelConsoleService } = await import('../src/host/service.js')
+    const {
+      resolveDrainingOwnerForSession,
+      findDrainingOwnerForSessions,
+      syncDrainingOwnersToActiveGen,
+    } = await import('../../gateway/gateway.mjs')
+
+    // Part A: G2 receives synthetic cross-gen api-session/status(sess-g1, true) -> MUST NOT report sess-g1 in getDrainStatus()!
+    const statusListeners = []
+    const crossGenSet = new Set(['sess-g1'])
+    const fakeCtx = {
+      on(event, fn) {
+        if (event === 'api-session/status') statusListeners.push(fn)
+        return () => {}
+      },
+      get(name) {
+        if (name === 'agents') return { list: () => [], activeLeaseSessionIds: () => [] }
+        if (name === 'sessionController') {
+          return {
+            externalObservedRunning: new Set(),
+            isDrainingCrossGenRunning: (id) => crossGenSet.has(id),
+            setDrainingCrossGenRunning: (ids) => {
+              crossGenSet.clear()
+              for (const id of ids) crossGenSet.add(id)
+            },
+          }
+        }
+        return undefined
+      },
+    }
+    const g2Svc = new KernelConsoleService({ ctx: fakeCtx, workspaceRoot: process.cwd() })
+    for (const fn of statusListeners) fn('sess-g1', true)
+    const status = g2Svc.getDrainStatus()
+    assert.equal(status.ok, true)
+    assert.deepEqual(status.runningSessionIds, [], 'cross-gen mirror must never leak into local drain telemetry')
+
+    // Part B: Unified arbitration between syncDrainingOwnersToActiveGen and findDrainingOwnerForSessions.
+    const nowMs = Date.now()
+    const g1 = {
+      genId: 1, pid: 3001, port: 13101, state: 'draining', retiring: false,
+      runningSessions: 1, runningSessionIds: new Set(['sess-dup']),
+      lastDrainProbeOk: true, lastDrainProbeAt: nowMs, drainProbeUnsupported: false,
+    }
+    const g2 = {
+      genId: 2, pid: 3002, port: 13102, state: 'draining', retiring: false,
+      runningSessions: 1, runningSessionIds: new Set(['sess-dup']),
+      lastDrainProbeOk: true, lastDrainProbeAt: nowMs, drainProbeUnsupported: false,
+    }
+    const g3 = {
+      genId: 3, pid: 3003, port: 13103, state: 'active', retiring: false,
+      runningSessions: 0, runningSessionIds: new Set(),
+      lastDrainProbeOk: true, lastDrainProbeAt: nowMs, drainProbeUnsupported: false,
+    }
+    const genMap = new Map([[1, g1], [2, g2], [3, g3]])
+
+    // Case 1: No OS lock -> both sync and HTTP pick highest genId (G2).
+    let syncedPayload = null
+    await syncDrainingOwnersToActiveGen({
+      active: g3,
+      genMap,
+      listLocks: () => [],
+      now: nowMs,
+      requestJson: async (_port, _m, _p, _h, body) => {
+        syncedPayload = body
+        return { status: 200, json: { ok: true } }
+      },
+    })
+    const httpWinnerNoLock = findDrainingOwnerForSessions(['sess-dup'], { active: g3, genMap, listLocks: () => [], now: nowMs })
+    assert.equal(syncedPayload.sessions[0].genId, 2)
+    assert.equal(httpWinnerNoLock.genId, 2)
+
+    // Case 2: OS lock on G1 -> both sync and HTTP pick G1!
+    const lockG1 = (pid) => (pid === 3001 ? ['/home/sessions/sess-dup/session.lock'] : [])
+    await syncDrainingOwnersToActiveGen({
+      active: g3,
+      genMap,
+      listLocks: lockG1,
+      now: nowMs,
+      requestJson: async (_port, _m, _p, _h, body) => {
+        syncedPayload = body
+        return { status: 200, json: { ok: true } }
+      },
+    })
+    const httpWinnerLockG1 = findDrainingOwnerForSessions(['sess-dup'], { active: g3, genMap, listLocks: lockG1, now: nowMs })
+    assert.equal(syncedPayload.sessions[0].genId, 1)
+    assert.equal(httpWinnerLockG1.genId, 1)
+
+    // Case 3: OS lock on activeGen G3 -> resolveDrainingOwnerForSession returns null (active owns it!).
+    const lockActive = (pid) => (pid === 3003 ? ['/home/sessions/sess-dup/session.lock'] : [])
+    assert.equal(
+      resolveDrainingOwnerForSession('sess-dup', { active: g3, genMap, listLocks: lockActive, now: nowMs }),
+      null,
+    )
+  })
+
+  it('R2-B5 two-phase reversible enterDraining rollback, abortDraining, and Phase-2 storage-drain reconciliation', async () => {
+    const { KernelConsoleService } = await import('../src/host/service.js')
+    const { notifyDraining } = await import('../../gateway/gateway.mjs')
+    const clearGlobals = () => {
+      delete globalThis[Symbol.for('dsh.kernel.draining')]
+      delete globalThis[Symbol.for('dsh.kernel.closingAdmissions')]
+      delete globalThis[Symbol.for('dsh.kernel.admissionWaiters')]
+      delete globalThis[Symbol.for('dsh.kernel.pendingAdmissionSessions')]
+      delete globalThis[Symbol.for('dsh.kernel.drainWaiters')]
+    }
+    clearGlobals()
+    try {
+      const fakeCtx = {
+        get(name) {
+          if (name === 'agents') return { list: () => [], activeLeaseSessionIds: () => [] }
+          if (name === 'sessionController') return { externalObservedRunning: new Set() }
+          return undefined
+        },
+      }
+      const svc = new KernelConsoleService({ ctx: fakeCtx, workspaceRoot: process.cwd() })
+
+      // 1. Stuck admission waiter -> Phase 1 times out -> rolls back to active with HTTP 409 (NOT locked read-only!).
+      const stuckAdm = new Promise(() => {})
+      globalThis[Symbol.for('dsh.kernel.admissionWaiters')] = new Set([stuckAdm])
+      const timedOut = await svc.enterDraining({
+        reason: 'r2-b5-timeout',
+        rolloutId: 'roll-timeout',
+        admissionDrainTimeoutMs: 40,
+      })
+      assert.equal(timedOut.ok, false)
+      assert.equal(timedOut.statusCode, 409)
+      assert.equal(timedOut.phase, 'active')
+      assert.equal(timedOut.draining, false)
+      assert.equal(globalThis[Symbol.for('dsh.kernel.closingAdmissions')], false)
+      assert.equal(globalThis[Symbol.for('dsh.kernel.draining')], undefined)
+
+      // 2. Explicit abortDraining during closing-admissions cancels Phase 1 cleanly and restores writable active state.
+      const pendingDrain = svc.enterDraining({
+        reason: 'r2-b5-abort',
+        rolloutId: 'roll-abort',
+        admissionDrainTimeoutMs: 2000,
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(svc.getDrainStatus().drainPhase, 'closing-admissions')
+      const aborted = svc.abortDraining({ rolloutId: 'roll-abort' })
+      assert.equal(aborted.ok, true)
+      assert.equal(aborted.aborted, true)
+      const drainAbortedRes = await pendingDrain
+      assert.equal(drainAbortedRes.ok, false)
+      assert.equal(drainAbortedRes.statusCode, 409)
+      assert.equal(globalThis[Symbol.for('dsh.kernel.closingAdmissions')], false)
+      assert.equal(globalThis[Symbol.for('dsh.kernel.draining')], undefined)
+
+      // 3. Once Phase 2 commits, abortDraining refuses rollback with 409.
+      globalThis[Symbol.for('dsh.kernel.admissionWaiters')].clear()
+      const committed = await svc.enterDraining({ reason: 'r2-b5-commit', rolloutId: 'roll-commit' })
+      assert.equal(committed.ok, true)
+      assert.equal(committed.phase, 'draining')
+      const lateAbort = svc.abortDraining({ rolloutId: 'roll-commit' })
+      assert.equal(lateAbort.ok, false)
+      assert.equal(lateAbort.statusCode, 409)
+
+      // 4. Gateway notifyDraining rejects on 409 Phase-1 rollback with `oldGenStillActive=true`.
+      const oldGen1 = { genId: 10, port: 13910, state: 'active' }
+      await assert.rejects(
+        () => notifyDraining(oldGen1, 'test-r2-b5', {
+          rolloutId: 'roll-gw-1',
+          requestJson: async () => ({
+            status: 409,
+            json: { ok: false, code: 'DRAIN_ADMISSIONS_TIMEOUT', draining: false, phase: 'active' },
+          }),
+        }),
+        (err) => err && err.oldGenStillActive === true,
+      )
+
+      // 5. Gateway notifyDraining reconciles Phase-2 `draining-storage` until storageWritesDrained=true!
+      const oldGen2 = { genId: 11, port: 13911, state: 'active' }
+      let pollCount = 0
+      const phase2Res = await notifyDraining(oldGen2, 'test-r2-b5', {
+        rolloutId: 'roll-gw-2',
+        storageReconcilePollMs: 10,
+        requestJson: async (_port, method, path) => {
+          if (method === 'POST' && path.includes('drain')) {
+            return {
+              status: 200,
+              json: {
+                ok: true,
+                draining: true,
+                phase: 'draining-storage',
+                admissionsDrained: true,
+                storageWritesDrained: false,
+                runningSessions: 1,
+                runningSessionIds: ['sess-1'],
+              },
+            }
+          }
+          pollCount += 1
+          return {
+            status: 200,
+            json: {
+              ok: true,
+              draining: true,
+              drainPhase: pollCount >= 2 ? 'draining' : 'draining-storage',
+              admissionsDrained: true,
+              storageWritesDrained: pollCount >= 2,
+              runningSessions: 1,
+              runningSessionIds: ['sess-1'],
+            },
+          }
+        },
+      })
+      assert.equal(phase2Res.ok, true)
+      assert.equal(pollCount >= 2, true, 'must wait for storageWritesDrained=true before committing cutover')
+    } finally {
+      clearGlobals()
+    }
+  })
+
+  it('R2-I2, R2-I4, R2-I6, R2-M1: fail-closed cardinality/archive-sync, fresh-cache lock refresh, post-unary probe gating, and extended prefix extraction', async () => {
+    const httpMod = await import('node:http')
+    const {
+      createGatewayHttpHandler,
+      evaluateDrainRetireDecision,
+      validateDrainResponse,
+      extractSessionIdsFromRpcPrefix,
+    } = await import('../../gateway/gateway.mjs')
+
+    // R2-I2: validateDrainResponse cardinality mismatch nulls BOTH runningSessions and runningSessionIds!
+    const mismatch = validateDrainResponse({
+      status: 200,
+      json: { ok: true, draining: true, runningSessions: 2, runningSessionIds: ['only-one'] },
+    })
+    assert.equal(mismatch.ok, true)
+    assert.equal(mismatch.runningSessions, null)
+    assert.equal(mismatch.runningSessionIds, null)
+
+    // R2-I6: evaluateDrainRetireDecision clears nextNoRunningSessionsSince while unary HTTP is in flight,
+    // AND requires a fresh probe started AFTER lastUnaryHttpCompletedAt before idle-ws quick retire.
+    const t0 = 10_000_000
+    const duringUnary = evaluateDrainRetireDecision({
+      activeWs: 1,
+      activeStreams: 0,
+      activeHttp: 1,
+      activeUnaryHttp: 1,
+      activeSessionLocks: 0,
+      pendingAdmissions: 0,
+      drainProbeUnsupported: false,
+      lastDrainProbeOk: true,
+      runningSessions: 0,
+      drainedMs: 30_000,
+      graceTimeoutMs: 1_800_000,
+      idleWsGraceMs: 10_000,
+      noRunningSessionsSince: t0,
+      now: t0 + 25_000,
+    })
+    assert.equal(duringUnary.action, 'wait')
+    assert.equal(duringUnary.nextNoRunningSessionsSince, null, 'in-flight unary HTTP must clear stale idle timer')
+
+    const rightAfterUnary = evaluateDrainRetireDecision({
+      activeWs: 1,
+      activeStreams: 0,
+      activeHttp: 0,
+      activeUnaryHttp: 0,
+      activeSessionLocks: 0,
+      pendingAdmissions: 0,
+      drainProbeUnsupported: false,
+      lastDrainProbeOk: true,
+      runningSessions: 0,
+      drainedMs: 30_000,
+      graceTimeoutMs: 1_800_000,
+      idleWsGraceMs: 10_000,
+      noRunningSessionsSince: t0,
+      lastUnaryHttpCompletedAt: t0 + 25_000,
+      lastDrainProbeStartedAt: t0 + 24_000,
+      now: t0 + 25_001,
+    })
+    assert.equal(rightAfterUnary.action, 'wait', 'must wait for a probe started after last unary HTTP completed')
+
+    // R2-M1: Extended prefix extraction covers target, parentSessionId, leadSessionId even on truncated (>64 KiB) prefix.
+    const truncatedPrefix = '{"payload":{"args":{"target":"sess-target","parentSessionId":"sess-parent","leadSessionId":"sess-lead","blob":"' + 'x'.repeat(200)
+    assert.deepEqual(
+      extractSessionIdsFromRpcPrefix(truncatedPrefix, false),
+      ['sess-target', 'sess-parent', 'sess-lead'],
+    )
+
+    // R2-I4 + R2-I2 live handler test:
+    // 1. workspace/archiveSession returns HTTP 503 without forwarding when syncOwners fails.
+    // 2. Fresh cache claiming G1 owns sess-contradict while OS lock is absent triggers live probeDrain refresh!
+    const upHits = { 1: 0, 2: 0 }
+    const makeSrv = (id) => new Promise((resolve) => {
+      const srv = httpMod.createServer((_req, res) => {
+        upHits[id] += 1
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ gen: id }))
+      })
+      srv.listen(0, '127.0.0.1', () => resolve({ srv, port: srv.address().port }))
+    })
+    const u1 = await makeSrv(1)
+    const u2 = await makeSrv(2)
+    const nowMs = Date.now()
+    const g1 = {
+      genId: 1, pid: 4001, port: u1.port, state: 'draining', retiring: false,
+      runningSessions: 1, runningSessionIds: new Set(['sess-contradict']),
+      lastDrainProbeOk: true, lastDrainProbeAt: nowMs, drainProbeUnsupported: false,
+      activeHttp: 0, activeStreams: 0, activeUnaryHttp: 0, activeWs: 0,
+    }
+    const g2 = {
+      genId: 2, pid: 4002, port: u2.port, state: 'active', retiring: false,
+      runningSessions: 0, runningSessionIds: new Set(),
+      lastDrainProbeOk: true, lastDrainProbeAt: nowMs, drainProbeUnsupported: false,
+      activeHttp: 0, activeStreams: 0, activeUnaryHttp: 0, activeWs: 0,
+    }
+    let currentLocks = () => []
+    let probeBehavior = (gen) => {
+      gen.runningSessions = 0
+      gen.runningSessionIds = new Set()
+      gen.lastDrainProbeAt = Date.now()
+    }
+    let probeRefreshed = 0
+    const gw = httpMod.createServer(
+      createGatewayHttpHandler({
+        getActiveGen: () => g2,
+        genMap: new Map([[1, g1], [2, g2]]),
+        listLocks: (pid) => currentLocks(pid),
+        onCheckDrainingRetire: () => {},
+        probeDrain: async (gen) => {
+          probeRefreshed += 1
+          probeBehavior(gen)
+        },
+        syncOwners: async () => ({ ok: false }),
+        gatewayEpoch: 'ep-i2i4',
+        handleControlRoutes: false,
+      }),
+    )
+    await new Promise((resolve) => gw.listen(0, '127.0.0.1', resolve))
+    const gwPort = gw.address().port
+    const post = (path, headers = {}, body = '{}') => new Promise((resolve, reject) => {
+      const payload = Buffer.from(body, 'utf8')
+      const req = httpMod.request(
+        { hostname: '127.0.0.1', port: gwPort, method: 'POST', path, headers: { 'content-length': payload.length, ...headers } },
+        (res) => {
+          const chunks = []
+          res.on('data', (c) => chunks.push(c))
+          res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }))
+        },
+      )
+      req.on('error', reject)
+      req.end(payload)
+    })
+    try {
+      // While G1 genuinely owns sess-contradict and syncOwners fails:
+      probeBehavior = (gen) => {
+        gen.runningSessions = 1
+        gen.runningSessionIds = new Set(['sess-contradict'])
+        gen.lastDrainProbeAt = Date.now()
+      }
+      // 1a. Archiving the draining-owned session -> 503, ZERO upstream forwarding.
+      const archOwnedFail = await post(
+        '/api/workspace/archiveSession',
+        { cookie: 'dsh_gen=2' },
+        '{"payload":{"args":{"sessionId":"sess-contradict"}}}',
+      )
+      assert.equal(archOwnedFail.status, 503)
+      assert.equal(upHits[2], 0, 'archiveSession must NOT forward owned draining session when syncOwners fails')
+
+      // 1b. Archiving an unrelated idle session -> MUST NOT deadlock workspace; forwards cleanly to active G2!
+      const archIdle = await post(
+        '/api/workspace/archiveSession',
+        { cookie: 'dsh_gen=2' },
+        '{"payload":{"args":{"sessionId":"sess-idle-old"}}}',
+      )
+      assert.equal(archIdle.status, 200)
+      assert.equal(upHits[2], 1, 'archiveSession for an idle unrelated session must still reach activeGen')
+
+      // Direction 1: Fresh cache claims G1 owns sess-contradict while OS lock is absent -> live refresh clears stale G1 claim -> routes to G2!
+      g1.runningSessions = 1
+      g1.runningSessionIds = new Set(['sess-contradict'])
+      g1.lastDrainProbeAt = Date.now()
+      currentLocks = () => []
+      probeBehavior = (gen) => {
+        gen.runningSessions = 0
+        gen.runningSessionIds = new Set()
+        gen.lastDrainProbeAt = Date.now()
+      }
+      probeRefreshed = 0
+      const promptRes = await post('/api/session/prompt', {
+        cookie: 'dsh_gen=2',
+        'x-dsh-route-session': 'sess-contradict',
+      })
+      assert.equal(promptRes.status, 200)
+      assert.equal(probeRefreshed >= 1, true, 'cache-present vs OS-lock-absent contradiction must trigger live drain refresh')
+      assert.equal(JSON.parse(promptRes.text).gen, 2, 'after refresh confirms G1 finished, prompt routes to active G2')
+
+      // Direction 2: Fresh cache omits sess-locked while G1 DOES hold OS lock -> live refresh adds sess-locked -> routes to G1!
+      g1.runningSessions = 0
+      g1.runningSessionIds = new Set()
+      g1.lastDrainProbeAt = Date.now()
+      currentLocks = (pid) => (pid === 4001 ? ['/home/sessions/sess-locked/session.lock'] : [])
+      probeBehavior = (gen) => {
+        gen.runningSessions = 1
+        gen.runningSessionIds = new Set(['sess-locked'])
+        gen.lastDrainProbeAt = Date.now()
+      }
+      probeRefreshed = 0
+      const lockedRes = await post('/api/session/prompt', {
+        cookie: 'dsh_gen=2',
+        'x-dsh-route-session': 'sess-locked',
+      })
+      assert.equal(lockedRes.status, 200)
+      assert.equal(probeRefreshed >= 1, true, 'cache-absent vs OS-lock-present contradiction must trigger live drain refresh')
+      assert.equal(JSON.parse(lockedRes.text).gen, 1, 'after refresh confirms G1 owns sess-locked, prompt routes to draining G1')
+    } finally {
+      gw.closeAllConnections?.()
+      u1.srv.closeAllConnections?.()
+      u2.srv.closeAllConnections?.()
+      await new Promise((resolve) => gw.close(resolve))
+      await new Promise((resolve) => u1.srv.close(resolve))
+      await new Promise((resolve) => u2.srv.close(resolve))
+    }
+  })
+
+  it('live two-service HTTP integration: G1 draining <-> G2 active session-state, NDJSON session-follow, NDJSON remote-events approval bridge, and archive-activity/stop', async () => {
+    const httpMod = await import('node:http')
+    const { KernelConsoleService } = await import('../src/host/service.js')
+    const { registerKernelConsoleHttpRoutes, GEN_CONTROL_TOKEN_HEADER } = await import('../src/host/http.js')
+
+    const prevToken = process.env.DSH_GEN_CONTROL_TOKEN
+    process.env.DSH_GEN_CONTROL_TOKEN = 'test-gen-secret-token'
+
+    // Helper: mount registerKernelConsoleHttpRoutes onto a real Node HTTP server.
+    const startConsoleServer = async (service) => {
+      const routes = new Map()
+      const fakeConnection = {
+        fetch: {
+          register(route) {
+            routes.set(route.path, route.fetch)
+            return () => routes.delete(route.path)
+          },
+        },
+      }
+      registerKernelConsoleHttpRoutes(fakeConnection, { service })
+      const srv = httpMod.createServer(async (req, res) => {
+        const url = new URL(req.url, 'http://127.0.0.1')
+        const handler = routes.get(url.pathname)
+        if (!handler) {
+          res.writeHead(404)
+          res.end('not found')
+          return
+        }
+        const chunks = []
+        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+        const bodyBuf = Buffer.concat(chunks)
+        const ac = new AbortController()
+        res.on('close', () => {
+          if (!res.writableEnded) ac.abort()
+        })
+        const headers = new Headers()
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (typeof v === 'string') headers.set(k, v)
+        }
+        const webReq = new Request(url.toString(), {
+          method: req.method,
+          headers,
+          signal: ac.signal,
+          ...(req.method === 'POST' ? { body: bodyBuf } : {}),
+        })
+        const webRes = await handler(webReq)
+        const outHeaders = {}
+        webRes.headers.forEach((v, k) => { outHeaders[k] = v })
+        res.writeHead(webRes.status, outHeaders)
+        if (!webRes.body) {
+          res.end()
+          return
+        }
+        const reader = webRes.body.getReader()
+        try {
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            res.write(Buffer.from(value))
+          }
+        } catch {
+          // stream aborted
+        } finally {
+          res.end()
+        }
+      })
+      await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+      return { srv, port: srv.address().port }
+    }
+
+    // G1 (draining owner): live open session, live assistant-stream, pending approval, subagent activity!
+    const g1SessionListeners = new Set()
+    const g1AssistantListeners = new Set()
+    const g1StatusListeners = new Set()
+    const g1BridgeListeners = new Set()
+    const g1ApprovalResults = []
+    const g1StopCalls = []
+    const g1Events = [
+      { seq: 0, type: 'turn/start', time: 1, data: { turnId: 't1' } },
+      { seq: 1, type: 'step/start', time: 2, data: { stepId: 's1', turnId: 't1' } },
+      { seq: 2, type: 'user/message', time: 3, data: { id: 'm0', role: 'user', content: [{ type: 'text', text: 'hi' }] } },
+    ]
+    const g1Agent = {
+      id: 'sess-live',
+      status: 'running',
+      inbox: {
+        hasPending: true,
+        nextStep: [{ id: 'q-steer', source: { kind: 'user', rpcId: 'rpc-steer' }, content: [{ type: 'text', text: 'steer-live' }] }],
+        nextTurn: [{ id: 'q-turn', source: { kind: 'user', rpcId: 'rpc-turn' }, content: [{ type: 'text', text: 'queue-live' }] }],
+      },
+      session: { id: 'sess-live', seq: 3, events: g1Events },
+    }
+    const g1PendingFrame = {
+      type: 'waterfall',
+      event: 'permission/approve',
+      eventId: 'ev-bridge-1',
+      agentId: 'sess-live',
+      request: { prompt: 'allow bash?' },
+    }
+    const g1On = (event, fn) => {
+      if (event === 'session/event') { g1SessionListeners.add(fn); return () => g1SessionListeners.delete(fn) }
+      if (event === 'agent/assistant-stream') { g1AssistantListeners.add(fn); return () => g1AssistantListeners.delete(fn) }
+      if (event === 'agent/status') { g1StatusListeners.add(fn); return () => g1StatusListeners.delete(fn) }
+      return () => {}
+    }
+    const g1Ctx = {
+      root: {
+        on: g1On,
+        waterfall: async (event) => (event === 'workspace/session-activity' ? [{ kind: 'turn' }, { kind: 'subagent', activeCount: 1 }] : []),
+        parallel: async (event, payload) => {
+          if (event === 'workspace/session-stop') g1StopCalls.push(payload.sessionId)
+          return []
+        },
+      },
+      on: g1On,
+      get(name) {
+        if (name === 'agents') return { get: (id) => (id === 'sess-live' ? g1Agent : undefined), list: () => [g1Agent], activeLeaseSessionIds: () => [] }
+        if (name === 'sessions') return { get: (id) => (id === 'sess-live' ? g1Agent.session : undefined) }
+        if (name === 'typertGateway') {
+          return {
+            getPendingRemoteEvents: () => [{ event: 'permission/approve', agentId: 'sess-live' }],
+            attachCrossGenEventBridge: (onFrame) => {
+              g1BridgeListeners.add(onFrame)
+              onFrame(g1PendingFrame)
+              return () => g1BridgeListeners.delete(onFrame)
+            },
+            receiveCrossGenEventResult: (eventId, outcome) => {
+              g1ApprovalResults.push({ eventId, outcome })
+              return true
+            },
+          }
+        }
+        return undefined
+      },
+    }
+    const g1Service = new KernelConsoleService({ ctx: g1Ctx, workspaceRoot: process.cwd() })
+    const g1Server = await startConsoleServer(g1Service)
+
+    // G2 (active): wires updateDrainingOwners -> connects live NDJSON remote-events bridge to G1,
+    // exposes readExternalState, openOwnerFollow, archiveActivity, archiveStop!
+    let g2Delegates = null
+    const g2BridgedApprovals = []
+    const g2Ctx = {
+      get(name) {
+        if (name === 'agents') return { list: () => [], activeLeaseSessionIds: () => [] }
+        if (name === 'sessionController') {
+          return {
+            externalObservedRunning: new Set(),
+            setDrainingCrossGenRunning: (_ids, opts) => { g2Delegates = opts },
+          }
+        }
+        if (name === 'typertGateway') {
+          return {
+            bridgeExternalRemoteEvent: (frame, onResult) => {
+              g2BridgedApprovals.push({ frame, onResult })
+              return () => {}
+            },
+          }
+        }
+        return undefined
+      },
+    }
+    const g2Service = new KernelConsoleService({ ctx: g2Ctx, workspaceRoot: process.cwd() })
+    const g2Server = await startConsoleServer(g2Service)
+
+    try {
+      // Sync draining owners into G2 pointing at real G1 HTTP port!
+      const syncRes = g2Service.updateDrainingOwners({
+        sessions: [{ sessionId: 'sess-live', genId: 1, port: g1Server.port }],
+        ports: [g1Server.port],
+        uncertain: false,
+      })
+      assert.equal(syncRes.ok, true)
+      assert.ok(g2Delegates)
+
+      // 1. Live approval bridge (R2-B3): G2 auto-connects NDJSON stream to G1, receives pending approval,
+      //    and answering on G2 POSTs back to G1's .internal.remote-event-result!
+      const waitUntil = async (pred, timeoutMs = 3000) => {
+        const deadline = Date.now() + timeoutMs
+        while (!pred()) {
+          if (Date.now() > deadline) throw new Error('waitUntil timed out')
+          await new Promise((r) => setTimeout(r, 15))
+        }
+      }
+      await waitUntil(() => g2BridgedApprovals.length === 1)
+      assert.equal(g2BridgedApprovals[0].frame.eventId, 'ev-bridge-1')
+      await g2BridgedApprovals[0].onResult({ kind: 'result', value: 'allowed' })
+      await waitUntil(() => g1ApprovalResults.length === 1)
+      assert.deepEqual(g1ApprovalResults[0], {
+        eventId: 'ev-bridge-1',
+        outcome: { kind: 'result', value: 'allowed' },
+      })
+
+      // 2. Live state proxy (R2-B2): G2 reads live queue + pendingInput from G1 over real HTTP!
+      const state = await g2Delegates.readExternalState('sess-live', new AbortController().signal)
+      assert.equal(state.running, true)
+      assert.deepEqual(state.queue, [
+        { id: 'q-turn', placement: 'queued', rpcId: 'rpc-turn', content: [{ type: 'text', text: 'queue-live' }] },
+        { id: 'q-steer', placement: 'steering', rpcId: 'rpc-steer', content: [{ type: 'text', text: 'steer-live' }] },
+      ])
+      assert.equal(state.pendingInput.length, 1)
+
+      // 3. Live NDJSON owner follow (R2-B2): open afterSeq=2, emit live assistant-stream + real assistant/message(3) + turn/end(4) + idle handoff!
+      const followAbort = new AbortController()
+      const frames = []
+      const followDone = (async () => {
+        for await (const frame of g2Delegates.openOwnerFollow('sess-live', 2, true, followAbort.signal)) {
+          frames.push(frame)
+          if (frame.type === 'handoff') break
+        }
+      })()
+      await waitUntil(() => g1SessionListeners.size === 1)
+      for (const fn of g1AssistantListeners) {
+        fn({ agent: g1Agent, frame: { kind: 'delta', text: 'streamed-from-g1' } })
+      }
+      const ev3 = { seq: 3, type: 'assistant/message', time: 4, data: { content: [{ type: 'text', text: 'streamed-from-g1' }] } }
+      const ev4 = { seq: 4, type: 'turn/end', time: 5, data: { turnId: 't1', status: 'completed' } }
+      g1Events.push(ev3, ev4)
+      for (const fn of g1SessionListeners) {
+        fn(g1Agent.session, ev3)
+        fn(g1Agent.session, ev4)
+      }
+      g1Agent.status = 'idle'
+      g1Agent.inbox.hasPending = false
+      g1Agent.inbox.nextTurn = []
+      g1Agent.inbox.nextStep = []
+      for (const fn of g1StatusListeners) fn({ agent: g1Agent, status: 'idle' })
+      await followDone
+      assert.equal(frames.some((f) => f.type === 'assistant-stream' && f.frame.text === 'streamed-from-g1'), true)
+      assert.equal(frames.some((f) => f.type === 'events' && f.events.some((e) => e.seq === 3 && e.type === 'assistant/message')), true)
+      assert.equal(frames.some((f) => f.type === 'handoff' && f.finalCursor === 4), true)
+
+      // 4. Live cross-gen archive-activity & archive-stop over real HTTP (R2-I4)!
+      const act = await g2Delegates.archiveActivity('sess-live')
+      assert.deepEqual(act, [{ kind: 'turn' }, { kind: 'subagent', activeCount: 1 }])
+      await g2Delegates.archiveStop('sess-live')
+      assert.deepEqual(g1StopCalls, ['sess-live'])
+
+      // Clean up bridges before closing servers.
+      g2Service.updateDrainingOwners({ sessions: [], ports: [], uncertain: false })
+      // Unauthenticated request to internal route must fail closed (403).
+      const unauth = await fetch(`http://127.0.0.1:${g1Server.port}/api/dsh-kernel-console.internal.session-state`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: 'sess-live' }),
+      })
+      assert.equal(unauth.status, 403)
+      // Authenticated direct check works.
+      const auth = await fetch(`http://127.0.0.1:${g1Server.port}/api/dsh-kernel-console.internal.session-state`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          [GEN_CONTROL_TOKEN_HEADER]: 'test-gen-secret-token',
+        },
+        body: JSON.stringify({ sessionId: 'sess-live' }),
+      })
+      assert.equal(auth.status, 200)
+    } finally {
+      g2Service.updateDrainingOwners({ sessions: [], ports: [], uncertain: false })
+      g1Server.srv.closeAllConnections?.()
+      g2Server.srv.closeAllConnections?.()
+      await new Promise((resolve) => g1Server.srv.close(resolve))
+      await new Promise((resolve) => g2Server.srv.close(resolve))
+      if (prevToken === undefined) delete process.env.DSH_GEN_CONTROL_TOKEN
+      else process.env.DSH_GEN_CONTROL_TOKEN = prevToken
+    }
+  })
+
+  it('closes Round-3 targeted regressions: rejected protocol, Phase-2 candidate retention, rolloutId/null-json validation, pre-cutover owner sync, and post-unary 503 backoff', async () => {
+    const {
+      validateDrainResponse,
+      syncDrainingOwnersToActiveGen,
+      executeRolloutSteps,
+      checkDrainingRetire,
+    } = await import('../../gateway/gateway.mjs')
+
+    // 1. receiveLocalRemoteEventResult accepts official 'rejected' outcome and rejects non-protocol 'error'
+    const receivedOutcomes = []
+    const svc = new KernelConsoleService({
+      ctx: {
+        get(name) {
+          if (name === 'typertGateway') {
+            return {
+              receiveCrossGenEventResult: (eventId, outcome) => {
+                receivedOutcomes.push({ eventId, outcome })
+                return true
+              },
+            }
+          }
+          return undefined
+        },
+      },
+      workspaceRoot: process.cwd(),
+    })
+    const rejectedRes = svc.receiveLocalRemoteEventResult({
+      eventId: 'ev-1',
+      outcome: { kind: 'rejected', error: { name: 'Error', message: 'user-denied' } },
+    })
+    assert.equal(rejectedRes.ok, true)
+    assert.equal(rejectedRes.statusCode, 200)
+    assert.equal(rejectedRes.accepted, true)
+    assert.equal(receivedOutcomes.length, 1)
+    assert.equal(receivedOutcomes[0].outcome.kind, 'rejected')
+    const legacyBadRes = svc.receiveLocalRemoteEventResult({
+      eventId: 'ev-2',
+      outcome: { kind: 'error', message: 'not-in-protocol' },
+    })
+    assert.equal(legacyBadRes.ok, false)
+    assert.equal(legacyBadRes.statusCode, 400)
+
+    // 2. validateDrainResponse rejects mismatched rolloutId; syncDrainingOwnersToActiveGen rejects HTTP 200 + json:null
+    const mismatch = validateDrainResponse(
+      { status: 200, json: { ok: true, draining: true, rolloutId: 'wrong-id', runningSessions: 0, runningSessionIds: [] } },
+      'expected-id',
+    )
+    assert.equal(mismatch.ok, false)
+    assert.match(mismatch.error, /rolloutId mismatch/)
+    const nullJsonSync = await syncDrainingOwnersToActiveGen({
+      active: { genId: 2, port: 19002, state: 'active', retiring: false },
+      genMap: new Map(),
+      listLocks: () => [],
+      requestJson: async () => ({ status: 200, json: null, text: '' }),
+    })
+    assert.equal(nullJsonSync.ok, false)
+
+    // 3. executeRolloutSteps retains candidate on Phase-2 drainCommittedStoragePending instead of retiring it
+    const oldGen = { genId: 1, pid: 1001, port: 19001, state: 'active', retiring: false }
+    const newGen = { genId: 2, pid: 1002, port: 19002, state: 'candidate', retiring: false }
+    const retired = []
+    let activatedGen = null
+    let deferredHook = null
+    await assert.rejects(
+      () =>
+        executeRolloutSteps({
+          oldGen,
+          reason: 'test-phase2-pending',
+          syncHook: async () => ({ ran: false }),
+          spawnGen: async () => newGen,
+          waitReady: async () => {},
+          probeCandidate: async () => ({ ok: true, preStepOk: true, modelCatalogOk: true }),
+          drainGen: async () => {
+            const err = new Error('storage still flushing')
+            err.drainCommittedStoragePending = true
+            err.runningSessions = 1
+            err.runningSessionIds = ['sess-1']
+            throw err
+          },
+          retireGen: (g, r) => {
+            retired.push([g.genId, r])
+            return true
+          },
+          activateGen: (g) => {
+            g.state = 'active'
+            activatedGen = g.genId
+          },
+          monitorDrain: () => {},
+          syncOwners: async () => ({ ok: true }),
+          onStoragePendingCutover: (ctx) => {
+            deferredHook = ctx
+          },
+        }),
+      (err) => err.drainCommittedStoragePending === true && err.candidateRetained === true && err.pendingCutover === true,
+    )
+    assert.deepEqual(retired, [])
+    assert.equal(oldGen.state, 'draining')
+    assert.equal(oldGen.retireLocked, true)
+    assert.ok(deferredHook)
+    await deferredHook.completeDeferredCutover()
+    assert.equal(activatedGen, 2)
+    assert.equal(oldGen.retireLocked, false)
+
+    // 3b. Bounded timeout fallback: if oldGen storage writes stay stuck forever, deferred cutover forces cutover cleanly.
+    const stuckOld = { genId: 11, pid: 1011, port: 19011, state: 'active', retiring: false }
+    const stuckNew = { genId: 12, pid: 1012, port: 19012, state: 'candidate', retiring: false }
+    let forcedActivated = null
+    await assert.rejects(
+      () =>
+        executeRolloutSteps({
+          oldGen: stuckOld,
+          reason: 'test-phase2-timeout-fallback',
+          syncHook: async () => ({ ran: false }),
+          spawnGen: async () => stuckNew,
+          waitReady: async () => {},
+          probeCandidate: async () => ({ ok: true, preStepOk: true, modelCatalogOk: true }),
+          drainGen: async () => {
+            const err = new Error('storage stuck')
+            err.drainCommittedStoragePending = true
+            err.runningSessions = 0
+            err.runningSessionIds = []
+            throw err
+          },
+          reconcileStorageDrain: async () => ({ known: true, draining: true, storageWritesDrained: false, drainPhase: 'draining-storage' }),
+          storagePendingCutoverTimeoutMs: 120,
+          storagePendingCutoverPollMs: 25,
+          retireGen: () => true,
+          activateGen: (g) => {
+            g.state = 'active'
+            forcedActivated = g.genId
+          },
+          monitorDrain: () => {},
+          syncOwners: async () => ({ ok: true }),
+        }),
+      (err) => err.drainCommittedStoragePending === true && err.candidateRetained === true,
+    )
+    await new Promise((r) => setTimeout(r, 250))
+    assert.equal(forcedActivated, 12, 'bounded timeout fallback must force deferred cutover instead of deadlocking forever')
+    assert.equal(stuckOld.retireLocked, false)
+
+    // 4. executeRolloutSteps syncs draining owners BEFORE activateGen(newGen)
+    const callOrder = []
+    const oldGen2 = { genId: 3, pid: 1003, port: 19003, state: 'active', retiring: false }
+    const newGen2 = { genId: 4, pid: 1004, port: 19004, state: 'candidate', retiring: false }
+    await executeRolloutSteps({
+      oldGen: oldGen2,
+      reason: 'test-pre-cutover-sync',
+      syncHook: async () => ({ ran: false }),
+      spawnGen: async () => newGen2,
+      waitReady: async () => {},
+      probeCandidate: async () => ({ ok: true, preStepOk: true, modelCatalogOk: true }),
+      drainGen: async (g) => {
+        g.state = 'draining'
+        return { ok: true, draining: true }
+      },
+      syncOwners: async (opts) => {
+        callOrder.push(['syncOwners', opts.active.genId, Boolean(opts.allowCandidate)])
+        return { ok: true }
+      },
+      activateGen: (g) => {
+        callOrder.push(['activateGen', g.genId])
+        g.state = 'active'
+      },
+      monitorDrain: () => {},
+    })
+    assert.deepEqual(callOrder, [
+      ['syncOwners', 4, true],
+      ['activateGen', 4],
+    ])
+
+    // 5. checkDrainingRetire backs off on post-unary 503 instead of tight-looping in one turn
+    const now = Date.now()
+    const failingGen = {
+      genId: 5,
+      pid: 1005,
+      port: 19005,
+      state: 'draining',
+      retiring: false,
+      drainedAt: new Date(now - 20_000).toISOString(),
+      activeWs: 1,
+      activeStreams: 0,
+      activeHttp: 0,
+      activeUnaryHttp: 0,
+      lastUnaryHttpCompletedAt: now - 10,
+      lastDrainProbeStartedAt: now - 5_000,
+      lastDrainProbeAttemptAt: now - 5_000,
+      lastDrainProbeOk: true,
+      drainProbeInFlight: false,
+      drainProbeUnsupported: false,
+      graceTimeoutMs: 600_000,
+      idleWsGraceMs: 10_000,
+      noRunningSessionsSince: null,
+      idleSince: null,
+    }
+    let probeCount = 0
+    checkDrainingRetire(failingGen, {
+      now,
+      listLocks: () => [],
+      retire: () => false,
+      isActiveGen: () => false,
+      probe: async (g) => {
+        probeCount += 1
+        g.lastDrainProbeAttemptAt = Date.now()
+        g.lastDrainProbeOk = false
+      },
+    })
+    await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setImmediate(r))
+    assert.equal(probeCount, 1)
+  })
+
+  it('enforces Erlang two-generation draining: unlimited for 2 live gens, arms timed shutdown only when a 3rd gen activates, and preserves idle fast-retire', async () => {
+    const {
+      evaluateDrainRetireDecision,
+      reconcileErlangDrainDeadlines,
+      executeRolloutSteps,
+      checkDrainingRetire,
+      createGatewayHttpHandler,
+    } = await import('../../gateway/gateway.mjs')
+
+    // 1. evaluateDrainRetireDecision: graceDeadlineAt=null never force-retires while busy even after hours,
+    //    but still retires promptly when runningSessions drops to 0.
+    const t0 = 1_000_000_000
+    const longBusy = evaluateDrainRetireDecision({
+      activeWs: 1,
+      runningSessions: 1,
+      lastDrainProbeOk: true,
+      drainedMs: 6 * 60 * 60 * 1000, // 6 hours > 30m graceTimeoutMs
+      graceTimeoutMs: 1_800_000,
+      graceDeadlineAt: null,
+      now: t0 + 6 * 60 * 60 * 1000,
+    })
+    assert.equal(longBusy.action, 'wait')
+    assert.equal(longBusy.busy, true)
+
+    const idleFastRetire = evaluateDrainRetireDecision({
+      activeWs: 1,
+      activeStreams: 1,
+      activeHttp: 1,
+      activeUnaryHttp: 0,
+      runningSessions: 0,
+      lastDrainProbeOk: true,
+      drainedMs: 15_000,
+      graceTimeoutMs: 1_800_000,
+      graceDeadlineAt: null,
+      idleWsGraceMs: 10_000,
+      noRunningSessionsSince: t0,
+      now: t0 + 10_000,
+    })
+    assert.equal(idleFastRetire.action, 'retire')
+    assert.equal(idleFastRetire.reason, 'idle-ws-grace-10000ms')
+
+    const armedBeforeDeadline = evaluateDrainRetireDecision({
+      activeWs: 1,
+      runningSessions: 1,
+      lastDrainProbeOk: true,
+      drainedMs: 3_600_000,
+      graceTimeoutMs: 60_000,
+      graceDeadlineAt: t0 + 60_000,
+      now: t0 + 59_999,
+    })
+    assert.equal(armedBeforeDeadline.action, 'wait')
+
+    const armedAtDeadline = evaluateDrainRetireDecision({
+      activeWs: 1,
+      runningSessions: 1,
+      lastDrainProbeOk: true,
+      drainedMs: 3_600_000,
+      graceTimeoutMs: 60_000,
+      graceDeadlineAt: t0 + 60_000,
+      now: t0 + 60_000,
+    })
+    assert.equal(armedAtDeadline.action, 'retire')
+    assert.equal(armedAtDeadline.reason, 'grace-timeout-60000ms')
+
+    // 2. Multi-generation rollout lifecycle: G1 -> G2 (2 gens, unlimited) -> failed G3 (still unlimited)
+    //    -> G3 (3 gens, arms G1 from T3, keeps G2 unlimited) -> G4 (keeps G1's T3 deadline, arms G2 from T4, keeps G3 unlimited).
+    let clock = 2_000_000_000
+    const genMap = new Map()
+    const makeGen = (genId, state = 'starting') => {
+      const g = {
+        genId,
+        pid: 2000 + genId,
+        port: 19000 + genId,
+        state,
+        retiring: false,
+        retireLocked: false,
+        activeWs: 1,
+        activeStreams: 0,
+        activeHttp: 0,
+        activeUnaryHttp: 0,
+        runningSessions: 1,
+        runningSessionIds: new Set([`sess-g${genId}`]),
+        heldSessionIds: new Set(),
+        pendingAdmissions: 0,
+        lastDrainProbeOk: true,
+        lastDrainProbeAt: clock,
+        lastDrainProbeStartedAt: clock,
+        lastDrainProbeAttemptAt: clock,
+        lastUnaryHttpCompletedAt: 0,
+        drainProbeInFlight: false,
+        drainProbeUnsupported: false,
+        graceTimeoutMs: 60_000,
+        drainPolicy: 'erlang',
+        graceDeadlineAt: null,
+        graceArmedAt: null,
+        graceArmedByGenId: null,
+        drainedAt: null,
+        startedAt: new Date(clock).toISOString(),
+        retiredAt: null,
+        exitCode: null,
+        idleSince: null,
+        noRunningSessionsSince: null,
+      }
+      genMap.set(genId, g)
+      return g
+    }
+
+    const g1 = makeGen(1, 'active')
+    const g2 = makeGen(2, 'starting')
+    const res12 = await executeRolloutSteps({
+      oldGen: g1,
+      graceTimeoutMs: 60_000,
+      genMap,
+      now: () => clock,
+      syncHook: async () => ({ ran: true, ok: true }),
+      spawnGen: async () => g2,
+      waitReady: async () => ({ ready: true, failedEntries: [] }),
+      probeCandidate: async () => ({ ok: true }),
+      drainGen: async (g) => {
+        g.state = 'draining'
+        g.drainedAt = new Date(clock).toISOString()
+      },
+      syncOwners: async () => ({ ok: true }),
+      activateGen: (g) => { g.state = 'active' },
+      monitorDrain: () => {},
+    })
+    assert.equal(res12.ok, true)
+    assert.equal(res12.drainPolicy, 'erlang')
+    assert.deepEqual(res12.armedDrainingGenerations, [])
+    assert.equal(g1.graceDeadlineAt, null)
+
+    // 4 hours pass with G1 still busy: checkDrainingRetire must NOT retire G1!
+    clock += 4 * 60 * 60 * 1000
+    g1.lastDrainProbeAttemptAt = clock
+    let g1RetiredReason = null
+    checkDrainingRetire(g1, {
+      now: clock,
+      listLocks: () => [],
+      probe: async (g) => { g.lastDrainProbeAttemptAt = Date.now() },
+      isActiveGen: (g) => g === g2,
+      retire: (g, reason) => { g.retiring = true; g1RetiredReason = reason; return true },
+    })
+    assert.equal(g1RetiredReason, null)
+
+    // A failed G3 rollout (probe failure before cutover) must NOT arm G1!
+    const g3Fail = makeGen(3, 'starting')
+    await assert.rejects(
+      () =>
+        executeRolloutSteps({
+          oldGen: g2,
+          graceTimeoutMs: 60_000,
+          genMap,
+          now: () => clock,
+          syncHook: async () => ({ ran: true, ok: true }),
+          spawnGen: async () => g3Fail,
+          waitReady: async () => ({ ready: true, failedEntries: [] }),
+          probeCandidate: async () => ({ ok: false }),
+          drainGen: async () => {},
+          retireGen: (g) => { g.state = 'retired'; g.retiring = true },
+          monitorDrain: () => {},
+        }),
+      /failed the final pre-drain check/,
+    )
+    assert.equal(g1.graceDeadlineAt, null)
+
+    // Successful G3 rollout: 3 live gens (G1 draining, G2 draining, G3 active) -> arms G1 from T3, keeps G2 unlimited!
+    const t3 = clock
+    const g3 = makeGen(4, 'starting')
+    const res23 = await executeRolloutSteps({
+      oldGen: g2,
+      graceTimeoutMs: 90_000,
+      genMap,
+      now: () => clock,
+      syncHook: async () => ({ ran: true, ok: true }),
+      spawnGen: async () => g3,
+      waitReady: async () => ({ ready: true, failedEntries: [] }),
+      probeCandidate: async () => ({ ok: true }),
+      drainGen: async (g) => {
+        g.state = 'draining'
+        g.drainedAt = new Date(clock).toISOString()
+      },
+      syncOwners: async () => ({ ok: true }),
+      activateGen: (g) => { g.state = 'active' },
+      monitorDrain: () => {},
+    })
+    assert.equal(res23.ok, true)
+    assert.equal(g2.graceDeadlineAt, null)
+    assert.equal(g1.graceDeadlineAt, t3 + 60_000)
+    assert.equal(g1.graceArmedByGenId, 4)
+    assert.equal(res23.armedDrainingGenerations.length, 1)
+    assert.equal(res23.armedDrainingGenerations[0].genId, 1)
+
+    // G4 arrives 20s later: G1 keeps original T3+60s deadline (monotonic!), G2 gets armed at T4+90s, G3 stays unlimited!
+    clock = t3 + 20_000
+    const t4 = clock
+    const g4 = makeGen(5, 'starting')
+    const res34 = await executeRolloutSteps({
+      oldGen: g3,
+      graceTimeoutMs: 120_000,
+      genMap,
+      now: () => clock,
+      syncHook: async () => ({ ran: true, ok: true }),
+      spawnGen: async () => g4,
+      waitReady: async () => ({ ready: true, failedEntries: [] }),
+      probeCandidate: async () => ({ ok: true }),
+      drainGen: async (g) => {
+        g.state = 'draining'
+        g.drainedAt = new Date(clock).toISOString()
+      },
+      syncOwners: async () => ({ ok: true }),
+      activateGen: (g) => { g.state = 'active' },
+      monitorDrain: () => {},
+    })
+    assert.equal(res34.ok, true)
+    assert.equal(g1.graceDeadlineAt, t3 + 60_000) // NOT extended!
+    assert.equal(g2.graceDeadlineAt, t4 + 90_000)
+    assert.equal(g2.graceArmedByGenId, 5)
+    assert.equal(g3.graceDeadlineAt, null)
+    assert.deepEqual(res34.armedDrainingGenerations.map((x) => x.genId), [2])
+
+    // At T3 + 59_999ms G1 still waits; at T3 + 60_000ms G1 retires!
+    g1.lastDrainProbeAttemptAt = t3 + 59_999
+    checkDrainingRetire(g1, {
+      now: t3 + 59_999,
+      listLocks: () => [],
+      probe: async (g) => { g.lastDrainProbeAttemptAt = Date.now() },
+      isActiveGen: (g) => g === g4,
+      retire: (g, reason) => { g.retiring = true; g1RetiredReason = reason; return true },
+    })
+    assert.equal(g1RetiredReason, null)
+
+    g1.lastDrainProbeAttemptAt = t3 + 60_000
+    checkDrainingRetire(g1, {
+      now: t3 + 60_000,
+      listLocks: () => [],
+      probe: async (g) => { g.lastDrainProbeAttemptAt = Date.now() },
+      isActiveGen: (g) => g === g4,
+      retire: (g, reason) => { g.retiring = true; g1RetiredReason = reason; return true },
+    })
+    assert.equal(g1RetiredReason, 'grace-timeout-60000ms')
+
+    // 3. Explicit drainPolicy='timed' arms immediately even on a 2-gen rollout
+    const timedMap = new Map()
+    const tg1 = { genId: 10, pid: 2010, port: 19010, state: 'active', retiring: false, retireLocked: false }
+    const tg2 = { genId: 11, pid: 2011, port: 19011, state: 'starting', retiring: false, retireLocked: false }
+    timedMap.set(10, tg1)
+    timedMap.set(11, tg2)
+    const timedRes = await executeRolloutSteps({
+      oldGen: tg1,
+      graceTimeoutMs: 45_000,
+      drainPolicy: 'timed',
+      genMap: timedMap,
+      now: () => t4,
+      syncHook: async () => ({ ran: true, ok: true }),
+      spawnGen: async () => tg2,
+      waitReady: async () => ({ ready: true, failedEntries: [] }),
+      probeCandidate: async () => ({ ok: true }),
+      drainGen: async (g) => { g.state = 'draining' },
+      syncOwners: async () => ({ ok: true }),
+      activateGen: (g) => { g.state = 'active' },
+      monitorDrain: () => {},
+    })
+    assert.equal(timedRes.drainPolicy, 'timed')
+    assert.equal(tg1.graceDeadlineAt, t4 + 45_000)
+    assert.deepEqual(timedRes.armedDrainingGenerations.map((x) => x.genId), [10])
+
+    // 4. Deferred Phase-2 storage cutover arms older draining gen only once completeDeferredCutover activates newGen
+    const defMap = new Map()
+    const dg1 = {
+      genId: 20, pid: 2020, port: 19020, state: 'draining', retiring: false, retireLocked: false,
+      drainPolicy: 'erlang', graceTimeoutMs: 30_000, graceDeadlineAt: null,
+    }
+    const dg2 = {
+      genId: 21, pid: 2021, port: 19021, state: 'active', retiring: false, retireLocked: false,
+      drainPolicy: 'erlang', graceTimeoutMs: 30_000, graceDeadlineAt: null,
+    }
+    const dg3 = {
+      genId: 22, pid: 2022, port: 19022, state: 'starting', retiring: false, retireLocked: false,
+      drainPolicy: 'erlang', graceTimeoutMs: 30_000, graceDeadlineAt: null,
+    }
+    defMap.set(20, dg1)
+    defMap.set(21, dg2)
+    defMap.set(22, dg3)
+    let deferredTrigger = null
+    await assert.rejects(
+      () =>
+        executeRolloutSteps({
+          oldGen: dg2,
+          graceTimeoutMs: 30_000,
+          genMap: defMap,
+          now: () => t4 + 1000,
+          syncHook: async () => ({ ran: true, ok: true }),
+          spawnGen: async () => dg3,
+          waitReady: async () => ({ ready: true, failedEntries: [] }),
+          probeCandidate: async () => ({ ok: true }),
+          drainGen: async () => {
+            const err = new Error('storage pending')
+            err.drainCommittedStoragePending = true
+            throw err
+          },
+          syncOwners: async () => ({ ok: true }),
+          activateGen: (g) => { g.state = 'active' },
+          monitorDrain: () => {},
+          onStoragePendingCutover: ({ completeDeferredCutover }) => {
+            deferredTrigger = completeDeferredCutover
+          },
+        }),
+      /storage pending/,
+    )
+    // Before deferred cutover finishes, dg1 is still NOT armed!
+    assert.equal(dg1.graceDeadlineAt, null)
+    await deferredTrigger()
+    // Once dg3 activates, dg2 stays unlimited and dg1 gets armed!
+    assert.equal(dg2.graceDeadlineAt, null)
+    assert.equal(dg1.graceDeadlineAt, t4 + 1000 + 30_000)
+    assert.equal(dg1.graceArmedByGenId, 22)
+
+    // 5. /_gateway/status exposes drainPolicy, graceTimeoutMs, graceDeadlineAt, graceArmedByGenId;
+    //    /_gateway/rollout forwards drainPolicy cleanly.
+    const { default: http } = await import('node:http')
+    const seenRollouts = []
+    const gwHandler = createGatewayHttpHandler({
+      getActiveGen: () => g4,
+      genMap,
+      onPerformRollout: async (opts) => {
+        seenRollouts.push(opts)
+        return { ok: true, ...opts }
+      },
+    })
+    const gwServer = http.createServer(gwHandler)
+    await new Promise((resolve) => gwServer.listen(0, '127.0.0.1', resolve))
+    try {
+      const port = gwServer.address().port
+      const statusRes = await fetch(`http://127.0.0.1:${port}/_gateway/status`).then((r) => r.json())
+      assert.equal(statusRes.ok, true)
+      const g1View = statusRes.generations.find((g) => g.genId === 1)
+      const g3View = statusRes.generations.find((g) => g.genId === 4)
+      assert.equal(g1View.drainPolicy, 'erlang')
+      assert.equal(g1View.graceDeadlineAt, new Date(t3 + 60_000).toISOString())
+      assert.equal(g1View.graceArmedByGenId, 4)
+      assert.equal(g3View.drainPolicy, 'erlang')
+      assert.equal(g3View.graceDeadlineAt, null)
+      assert.equal(g3View.graceArmedByGenId, null)
+
+      const rolloutRes = await fetch(`http://127.0.0.1:${port}/_gateway/rollout`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ reason: 'test-timed', drainPolicy: 'timed', graceTimeoutMs: 12_000 }),
+      }).then((r) => r.json())
+      assert.equal(rolloutRes.ok, true)
+      assert.equal(seenRollouts[0].drainPolicy, 'timed')
+      assert.equal(seenRollouts[0].graceTimeoutMs, 12_000)
+    } finally {
+      gwServer.closeAllConnections?.()
+      await new Promise((resolve) => gwServer.close(resolve))
+    }
+
+    // 6. reconcileErlangDrainDeadlines with maxUnlimitedDrainingGens=0 arms immediately
+    const zeroMap = new Map([
+      [1, { genId: 1, state: 'draining', retiring: false, retireLocked: false, drainPolicy: 'erlang', graceTimeoutMs: 5_000, graceDeadlineAt: null }],
+      [2, { genId: 2, state: 'active', retiring: false, retireLocked: false }],
+    ])
+    const zeroArmed = reconcileErlangDrainDeadlines({
+      active: zeroMap.get(2),
+      genMap: zeroMap,
+      maxUnlimitedDrainingGens: 0,
+      now: t4,
+      triggerGenId: 2,
+    })
+    assert.deepEqual(zeroArmed.map((x) => x.genId), [1])
+    assert.equal(zeroMap.get(1).graceDeadlineAt, t4 + 5_000)
+
+    // 7. Astra P0-2 regression: candidate dies DURING await syncOwners -> must NOT activate or arm G1
+    const syncDeathMap = new Map()
+    const sd1 = {
+      genId: 30, pid: 2030, port: 19030, state: 'draining', retiring: false, retireLocked: false,
+      drainPolicy: 'erlang', graceTimeoutMs: 30_000, graceDeadlineAt: null,
+    }
+    const sd2 = {
+      genId: 31, pid: 2031, port: 19031, state: 'active', retiring: false, retireLocked: false,
+      drainPolicy: 'erlang', graceTimeoutMs: 30_000, graceDeadlineAt: null,
+    }
+    const sd3 = {
+      genId: 32, pid: 2032, port: 19032, state: 'starting', retiring: false, retireLocked: false,
+      exitCode: null,
+    }
+    syncDeathMap.set(30, sd1)
+    syncDeathMap.set(31, sd2)
+    syncDeathMap.set(32, sd3)
+    let sdActivated = false
+    await assert.rejects(
+      () =>
+        executeRolloutSteps({
+          oldGen: sd2,
+          graceTimeoutMs: 30_000,
+          genMap: syncDeathMap,
+          getCurrentActiveGen: () => sd2,
+          now: () => t4,
+          syncHook: async () => ({ ran: true, ok: true }),
+          spawnGen: async () => sd3,
+          waitReady: async () => ({ ready: true, failedEntries: [] }),
+          probeCandidate: async () => ({ ok: true }),
+          drainGen: async (g) => { g.state = 'draining' },
+          syncOwners: async () => {
+            // Candidate dies mid-syncOwners!
+            sd3.state = 'retired'
+            sd3.exitCode = 1
+            return { ok: true }
+          },
+          activateGen: () => { sdActivated = true },
+          monitorDrain: () => {},
+        }),
+      /Candidate Gen 32 exited.*before cutover/,
+    )
+    assert.equal(sdActivated, false)
+    assert.equal(sd3.state, 'retired')
+    assert.equal(sd2.retireLocked, true)
+    assert.equal(sd1.graceDeadlineAt, null)
+
+    // 8. Astra P0-1 regression: stale deferred Phase-2 cutover refuses to clobber a newer activeGen and tracks pending/settled lifecycle
+    const staleMap = new Map()
+    const st1 = { genId: 40, pid: 2040, port: 19040, state: 'active', retiring: false, retireLocked: false }
+    const st2 = { genId: 41, pid: 2041, port: 19041, state: 'starting', retiring: false, retireLocked: false }
+    const stOther = { genId: 42, pid: 2042, port: 19042, state: 'active', retiring: false, retireLocked: false }
+    staleMap.set(40, st1)
+    staleMap.set(41, st2)
+    staleMap.set(42, stOther)
+    let currentOwner = st1
+    let staleTrigger = null
+    let staleActivated = false
+    const retiredReasons = []
+    const deferredPhases = []
+    await assert.rejects(
+      () =>
+        executeRolloutSteps({
+          oldGen: st1,
+          graceTimeoutMs: 30_000,
+          genMap: staleMap,
+          getCurrentActiveGen: () => currentOwner,
+          onDeferredCutoverState: (ev) => deferredPhases.push(ev.phase),
+          now: () => t4,
+          syncHook: async () => ({ ran: true, ok: true }),
+          spawnGen: async () => st2,
+          waitReady: async () => ({ ready: true, failedEntries: [] }),
+          probeCandidate: async () => ({ ok: true }),
+          drainGen: async () => {
+            const err = new Error('storage pending')
+            err.drainCommittedStoragePending = true
+            throw err
+          },
+          syncOwners: async () => ({ ok: true }),
+          activateGen: () => { staleActivated = true },
+          retireGen: (g, reason) => { g.retiring = true; retiredReasons.push([g.genId, reason]) },
+          monitorDrain: () => {},
+          onStoragePendingCutover: ({ completeDeferredCutover }) => {
+            staleTrigger = completeDeferredCutover
+          },
+        }),
+      /storage pending/,
+    )
+    assert.deepEqual(deferredPhases, ['pending'])
+    currentOwner = stOther // Another generation took over before deferred cutover fires
+    await staleTrigger()
+    assert.equal(staleActivated, false)
+    assert.deepEqual(retiredReasons, [[41, 'stale-cutover']])
+    assert.deepEqual(deferredPhases, ['pending', 'settled'])
+
+    // 9. Astra P1-2 regression: out-of-range graceTimeoutMs (1e16) rejected with HTTP 400; sanitizers never throw
+    const { sanitizeGraceTimeoutMs, formatIsoTimestamp, probeGenDrainStatus } = await import('../../gateway/gateway.mjs')
+    assert.equal(sanitizeGraceTimeoutMs(1e16, 42_000), 42_000)
+    assert.equal(sanitizeGraceTimeoutMs(Number.NaN, 42_000), 42_000)
+    assert.equal(formatIsoTimestamp(1e20), null)
+    const badServer = http.createServer(
+      createGatewayHttpHandler({
+        getActiveGen: () => g4,
+        genMap,
+        onPerformRollout: async () => {
+          throw new Error('must not be called for invalid graceTimeoutMs')
+        },
+      }),
+    )
+    await new Promise((resolve) => badServer.listen(0, '127.0.0.1', resolve))
+    try {
+      const badPort = badServer.address().port
+      const badResp = await fetch(`http://127.0.0.1:${badPort}/_gateway/rollout`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ graceTimeoutMs: 1e16 }),
+      })
+      assert.equal(badResp.status, 400)
+      const badJson = await badResp.json()
+      assert.match(badJson.error, /INVALID_GRACE_TIMEOUT_MS/)
+    } finally {
+      badServer.closeAllConnections?.()
+      await new Promise((resolve) => badServer.close(resolve))
+    }
+
+    // 10. Astra P2 regression: drain-status 404 is recoverable on subsequent 200 re-probe
+    const reprobeGen = {
+      genId: 50,
+      port: 19050,
+      state: 'draining',
+      retiring: false,
+      drainProbeUnsupported: false,
+      drainProbeInFlight: false,
+      lastDrainProbeOk: false,
+      runningSessions: null,
+    }
+    await probeGenDrainStatus(reprobeGen, {
+      controlToken: 'tok',
+      requestJson: async () => ({ status: 404, json: null }),
+    })
+    assert.equal(reprobeGen.drainProbeUnsupported, true)
+    await probeGenDrainStatus(reprobeGen, {
+      controlToken: 'tok',
+      requestJson: async () => ({
+        status: 200,
+        json: { ok: true, draining: true, runningSessions: 0, runningSessionIds: [] },
+      }),
+    })
+    assert.equal(reprobeGen.drainProbeUnsupported, false)
+    assert.equal(reprobeGen.lastDrainProbeOk, true)
+    assert.equal(reprobeGen.runningSessions, 0)
+
+    // 11. Astra P1-1 regression: KernelConsoleService.triggerGatewayRollout does not hardcode 30m and forwards drainPolicy
+    const prevGwUrl = process.env.DSH_GATEWAY_URL
+    const prevGwTok = process.env.DSH_GEN_CONTROL_TOKEN
+    const seenPayloads = []
+    const mockGw = http.createServer(async (req, res) => {
+      const chunks = []
+      for await (const c of req) chunks.push(c)
+      seenPayloads.push(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      const body = JSON.stringify({ ok: true, activeGenId: 9, activePid: 9999, activePort: 19009, drainPolicy: 'erlang' })
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
+      res.end(body)
+    })
+    await new Promise((resolve) => mockGw.listen(0, '127.0.0.1', resolve))
+    try {
+      process.env.DSH_GATEWAY_URL = `http://127.0.0.1:${mockGw.address().port}`
+      process.env.DSH_GEN_CONTROL_TOKEN = 'test-tok'
+      const svc = new KernelConsoleService({ ctx: {}, policyPath: false })
+      const defRes = await svc.triggerGatewayRollout({ reason: 'default-call' })
+      assert.equal(defRes.ok, true)
+      assert.equal('graceTimeoutMs' in seenPayloads[0], false)
+      assert.equal('drainPolicy' in seenPayloads[0], false)
+
+      const timedSvcRes = await svc.triggerGatewayRollout({
+        reason: 'timed-call',
+        drainPolicy: 'timed',
+        graceTimeoutMs: 12_000,
+      })
+      assert.equal(timedSvcRes.ok, true)
+      assert.equal(seenPayloads[1].drainPolicy, 'timed')
+      assert.equal(seenPayloads[1].graceTimeoutMs, 12_000)
+
+      // 12. Astra R2-P2-1 regression: invalid explicit graceTimeoutMs (e.g. 999 or NaN) is NOT silently swallowed
+      const nanRes = await svc.triggerGatewayRollout({ reason: 'nan-call', graceTimeoutMs: Number.NaN })
+      assert.equal(nanRes.ok, false)
+      assert.equal(nanRes.statusCode, 400)
+      assert.equal(nanRes.error?.code, 'INVALID_GRACE_TIMEOUT_MS')
+
+      const shortRes = await svc.triggerGatewayRollout({ reason: 'short-call', graceTimeoutMs: 999 })
+      assert.equal(shortRes.ok, true) // mockGw returns 200, key assertion is that 999 WAS forwarded verbatim
+      assert.equal(seenPayloads[2].graceTimeoutMs, 999)
+    } finally {
+      mockGw.closeAllConnections?.()
+      await new Promise((resolve) => mockGw.close(resolve))
+      if (prevGwUrl === undefined) delete process.env.DSH_GATEWAY_URL
+      else process.env.DSH_GATEWAY_URL = prevGwUrl
+      if (prevGwTok === undefined) delete process.env.DSH_GEN_CONTROL_TOKEN
+      else process.env.DSH_GEN_CONTROL_TOKEN = prevGwTok
+    }
+
+    // 13. Astra R2-P1-1 regression: Phase-2 candidate exits during in-flight reconcileStorageDrain;
+    // retry must re-verify storage barrier, and stale poll resolving after G4 takeover must be a no-op
+    const { EventEmitter } = await import('node:events')
+    const p2Old = {
+      genId: 60,
+      pid: 6000,
+      port: 19060,
+      state: 'active',
+      retiring: false,
+      retireLocked: false,
+      monitorInterval: null,
+      drainedAt: null,
+      idleSince: null,
+    }
+    const p2Cand3 = {
+      genId: 61,
+      pid: 6001,
+      port: 19061,
+      state: 'starting',
+      retiring: false,
+      proc: new EventEmitter(),
+    }
+    const p2Cand4 = {
+      genId: 62,
+      pid: 6002,
+      port: 19062,
+      state: 'starting',
+      retiring: false,
+      proc: new EventEmitter(),
+    }
+    const p2Map = new Map([
+      [60, p2Old],
+      [61, p2Cand3],
+      [62, p2Cand4],
+    ])
+    let p2Active = p2Old
+    const stalePollGate = Promise.withResolvers()
+    const g3ProbeStarted = Promise.withResolvers()
+    let g4ProbeCalls = 0
+    let monitorStartedForOld = 0
+    let fakeTimerToken = null
+
+    await assert.rejects(
+      () =>
+        executeRolloutSteps({
+          oldGen: p2Old,
+          genMap: p2Map,
+          getCurrentActiveGen: () => p2Active,
+          storagePendingCutoverPollMs: 10,
+          storagePendingCutoverTimeoutMs: 5000,
+          syncHook: async () => ({ ran: true, ok: true }),
+          spawnGen: async () => p2Cand3,
+          waitReady: async () => ({ ready: true, failedEntries: [] }),
+          probeCandidate: async () => ({ ok: true }),
+          drainGen: async () => {
+            const err = new Error('phase2 storage pending')
+            err.drainCommittedStoragePending = true
+            throw err
+          },
+          reconcileStorageDrain: async () => {
+            g3ProbeStarted.resolve()
+            return await stalePollGate.promise
+          },
+          syncOwners: async () => ({ ok: true }),
+          activateGen: (g) => {
+            g.state = 'active'
+            p2Active = g
+          },
+          retireGen: (g) => {
+            g.retiring = true
+            g.state = 'retired'
+          },
+          monitorDrain: () => {},
+        }),
+      /phase2 storage pending/,
+    )
+
+    // Wait until G3's background storage poll is actually in flight, then kill G3
+    await g3ProbeStarted.promise
+    p2Cand3.state = 'retired'
+    p2Cand3.retiring = true
+    p2Cand3.proc.emit('exit', 1)
+    assert.equal(p2Old.storageDrainPending, true)
+    assert.equal(p2Old.retireLocked, true)
+
+    // Retry with G4: storage barrier MUST be checked via reconcileStorageDrain before G4 activates
+    const g4Receipt = await executeRolloutSteps({
+      oldGen: p2Old,
+      genMap: p2Map,
+      getCurrentActiveGen: () => p2Active,
+      syncHook: async () => ({ ran: true, ok: true }),
+      spawnGen: async () => p2Cand4,
+      waitReady: async () => ({ ready: true, failedEntries: [] }),
+      probeCandidate: async () => ({ ok: true }),
+      drainGen: async () => {
+        throw new Error('drainGen should not be re-called on already-draining gen')
+      },
+      reconcileStorageDrain: async () => {
+        g4ProbeCalls += 1
+        return { known: true, draining: true, storageWritesDrained: true, drainPhase: 'draining' }
+      },
+      syncOwners: async () => ({ ok: true }),
+      activateGen: (g) => {
+        g.state = 'active'
+        p2Active = g
+      },
+      retireGen: (g) => {
+        g.retiring = true
+        g.state = 'retired'
+      },
+      monitorDrain: (g) => {
+        monitorStartedForOld += 1
+        fakeTimerToken = setInterval(() => {}, 60_000)
+        fakeTimerToken.unref()
+        g.monitorInterval = fakeTimerToken
+      },
+    })
+    try {
+      assert.equal(g4Receipt.ok, true)
+      assert.equal(g4ProbeCalls, 1)
+      assert.equal(p2Active.genId, 62)
+      assert.equal(p2Old.storageDrainPending, false)
+      assert.equal(p2Old.retireLocked, false)
+      assert.equal(monitorStartedForOld, 1)
+      assert.ok(p2Old.monitorInterval !== null)
+
+      // Now let G3's stale in-flight poll resolve — must be a pure no-op!
+      stalePollGate.resolve({ known: true, draining: true, storageWritesDrained: true, drainPhase: 'draining' })
+      await new Promise((r) => setTimeout(r, 25))
+      assert.equal(p2Active.genId, 62)
+      assert.equal(p2Old.retireLocked, false)
+      assert.ok(p2Old.monitorInterval !== null)
+    } finally {
+      if (fakeTimerToken) clearInterval(fakeTimerToken)
+    }
+
+    // 14. Astra R2-P1-2 regression: interleaved checkDrainingRetire on 404-unsupported gen
+    // must NOT retire while a 15s recovery re-probe is in flight and about to return runningSessions=1
+    const tFlaky = Date.now()
+    const flakyGen = {
+      genId: 70,
+      pid: 7000,
+      port: 19070,
+      state: 'draining',
+      retiring: false,
+      retireLocked: false,
+      activeWs: 0,
+      activeStreams: 0,
+      activeHttp: 0,
+      activeUnaryHttp: 0,
+      pendingAdmissions: 0,
+      drainProbeUnsupported: true,
+      drainProbeInFlight: false,
+      lastDrainProbeOk: false,
+      lastDrainProbeAttemptAt: tFlaky - 15_000, // exactly at 15s recovery re-probe boundary
+      runningSessions: null,
+      drainedAt: new Date(tFlaky - 15_000).toISOString(),
+      graceTimeoutMs: 60_000,
+      graceDeadlineAt: null,
+      idleSince: tFlaky - 5_000, // exactly at 5s debounce boundary
+      noRunningSessionsSince: null,
+    }
+    const recoveryProbeGate = Promise.withResolvers()
+    const flakyRetires = []
+    checkDrainingRetire(flakyGen, {
+      probe: (g) => {
+        g.drainProbeInFlight = true
+        g.lastDrainProbeAttemptAt = Date.now()
+        return recoveryProbeGate.promise.then(() => {
+          g.drainProbeInFlight = false
+          g.drainProbeUnsupported = false
+          g.lastDrainProbeOk = true
+          g.lastDrainProbeAt = Date.now()
+          g.runningSessions = 1
+        })
+      },
+      retire: (g, reason) => {
+        g.retiring = true
+        flakyRetires.push(reason)
+      },
+      listLocks: () => [],
+      isActiveGen: () => false,
+    })
+    assert.equal(flakyGen.drainProbeInFlight, true)
+    assert.deepEqual(flakyRetires, [])
+    recoveryProbeGate.resolve()
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(flakyGen.drainProbeUnsupported, false)
+    assert.equal(flakyGen.runningSessions, 1)
+    assert.deepEqual(flakyRetires, [])
+    assert.equal(flakyGen.retiring, false)
+
+    // 15. Astra R2-P2-2 regression: tool rollout summary distinguishes previousGenId armed vs older gen vs legacy gateway
+    const { createKernelUpdateTool } = await import('../src/host/tools.js')
+    const makeTool = (rolloutReceipt) =>
+      createKernelUpdateTool({
+        getPolicy: () => ({ agentControl: { enabled: true, allowRollout: true } }),
+        recordAgentAction: () => {},
+        triggerGatewayRollout: async () => ({ ok: true, rollout: rolloutReceipt }),
+      })
+    const timedToolOut = await makeTool({
+      activeGenId: 3,
+      activePid: 3003,
+      activePort: 19003,
+      previousGenId: 2,
+      drainPolicy: 'timed',
+      graceTimeoutMs: 12_000,
+      armedDrainingGenerations: [{ genId: 2, graceDeadlineAt: '2026-12-30T12:00:00.000Z' }],
+    }).execute({ action: 'rollout' }, { session: { id: 's1' } })
+    assert.match(timedToolOut.text, /Previous Gen #2 entered timed shutdown/)
+    assert.doesNotMatch(timedToolOut.text, /Older draining gen/)
+    assert.doesNotMatch(timedToolOut.text, /Erlang unlimited/)
+
+    const erlangOlderOut = await makeTool({
+      activeGenId: 3,
+      activePid: 3003,
+      activePort: 19003,
+      previousGenId: 2,
+      drainPolicy: 'erlang',
+      graceTimeoutMs: 12_000,
+      armedDrainingGenerations: [{ genId: 1, graceDeadlineAt: '2026-12-30T12:00:00.000Z' }],
+    }).execute({ action: 'rollout' }, { session: { id: 's1' } })
+    assert.match(erlangOlderOut.text, /Previous Gen #2 is in Erlang unlimited draining/)
+    assert.match(erlangOlderOut.text, /Older draining gen\(s\) armed for timed shutdown: Gen #1/)
+
+    const legacyToolOut = await makeTool({
+      activeGenId: 3,
+      activePid: 3003,
+      activePort: 19003,
+      previousGenId: 2,
+    }).execute({ action: 'rollout' }, { session: { id: 's1' } })
+    assert.doesNotMatch(legacyToolOut.text, /Erlang unlimited/)
   })
 })

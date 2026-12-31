@@ -808,12 +808,84 @@ export async function mountRootInclude(
 export type FailLoudEvent = 'unhandledRejection' | 'uncaughtException'
 
 /**
+ * Global Symbol registry for cross-package fault-containment rejection guards.
+ * External zero-dependency plugins (such as `dsh-kernel-console`'s `kernel_eval`)
+ * can register an `AsyncLocalStorage`-scoped guard here without importing
+ * `@deepseek-ai/dsh-app-boot`. Returning `true` claims and contains the rejection.
+ */
+export const REJECTION_GUARDS_SYMBOL = Symbol.for('dsh.appBoot.rejectionGuards')
+
+/** Marks that the running process has a guard-aware {@link installFailLoud} installed. */
+export const FAIL_LOUD_GUARDS_READY_SYMBOL = Symbol.for('dsh.appBoot.failLoudGuardsReady')
+
+/** Predicate that inspects an unhandled rejection and returns `true` if contained. */
+export type RejectionGuard = (err: unknown, promise?: Promise<unknown>) => boolean
+
+/** Options controlling runtime unhandledRejection containment in long-lived daemons. */
+export interface FailLoudOptions {
+  /**
+   * When returning `true`, non-fatal `unhandledRejection` events are logged and
+   * contained instead of killing the entire host process (subject to storm limits).
+   * Startup failures before this turns `true` always remain fatal.
+   */
+  canContainRuntimeRejection?: () => boolean
+  /** Maximum contained rejections allowed within `stormWindowMs` before failing loud (default 20). */
+  stormThreshold?: number
+  /** Sliding window in ms for storm circuit-breaker accounting (default 60_000). */
+  stormWindowMs?: number
+  /** Override fatal-error detection (errors returning `true` bypass containment and exit 1). */
+  isFatalError?: (err: unknown) => boolean
+  /** Injectable clock for deterministic tests. */
+  now?: () => number
+  /** Optional observer invoked whenever a runtime rejection is contained. */
+  onRuntimeRejectionContained?: (err: unknown, countInWindow: number) => void
+}
+
+function getRejectionGuards(create = false): Set<RejectionGuard> | undefined {
+  const host = globalThis as Record<symbol, unknown>
+  const existing = host[REJECTION_GUARDS_SYMBOL]
+  if (existing instanceof Set) return existing as Set<RejectionGuard>
+  if (!create) return undefined
+  const created = new Set<RejectionGuard>()
+  host[REJECTION_GUARDS_SYMBOL] = created
+  return created
+}
+
+/**
+ * Register a scoped rejection containment guard checked by {@link installFailLoud}
+ * before turning an `unhandledRejection` into a fatal process exit.
+ * @returns disposer that unregisters the guard.
+ */
+export function registerRejectionGuard(guard: RejectionGuard): () => void {
+  const guards = getRejectionGuards(true)!
+  guards.add(guard)
+  return () => {
+    guards.delete(guard)
+  }
+}
+
+export function isFatalRuntimeError(err: unknown): boolean {
+  if (err !== null && typeof err === 'object') {
+    const code = (err as { code?: unknown }).code
+    if (code === 'ERR_OUT_OF_MEMORY' || code === 'ERR_WORKER_OUT_OF_MEMORY') return true
+  }
+  if (err instanceof Error && /out of memory|allocation failed|heap limit/i.test(err.message)) {
+    return true
+  }
+  return false
+}
+
+const DEFAULT_STORM_THRESHOLD = 20
+const DEFAULT_STORM_WINDOW_MS = 60_000
+let guardAwareInstallCount = 0
+
+/**
  * The slice of `process` {@link installFailLoud} needs — injectable so tests
  * exercise the handler without registering on (or exiting) the real process.
  */
 export interface FailLoudProcess {
-  on(event: FailLoudEvent, handler: (err: unknown) => void): unknown
-  off(event: FailLoudEvent, handler: (err: unknown) => void): unknown
+  on(event: FailLoudEvent, handler: (err: unknown, promise?: Promise<unknown>) => void): unknown
+  off(event: FailLoudEvent, handler: (err: unknown, promise?: Promise<unknown>) => void): unknown
   stderr: { write(chunk: string): unknown }
   /**
    * Terminate the process. Callers treat this as the end of the run, as
@@ -900,8 +972,21 @@ export function installFailLoud(
   binName: string,
   proc: FailLoudProcess = process,
   release?: () => Promise<void> | void,
+  options?: FailLoudOptions,
 ): () => void {
   let exiting = false
+  const stormThreshold =
+    typeof options?.stormThreshold === 'number' && Number.isFinite(options.stormThreshold) && options.stormThreshold >= 1
+      ? Math.trunc(options.stormThreshold)
+      : DEFAULT_STORM_THRESHOLD
+  const stormWindowMs =
+    typeof options?.stormWindowMs === 'number' && Number.isFinite(options.stormWindowMs) && options.stormWindowMs >= 1_000
+      ? Math.trunc(options.stormWindowMs)
+      : DEFAULT_STORM_WINDOW_MS
+  const isFatal = options?.isFatalError ?? isFatalRuntimeError
+  const now = options?.now ?? (() => Date.now())
+  const containedTimestamps: number[] = []
+
   const report = (err: unknown, label: string): void => {
     // A release in flight already owns the exit. Swallow later failures
     // (teardown's own included) rather than reporting a second failure over the
@@ -932,15 +1017,60 @@ export function installFailLoud(
       proc.exit(1)
     })()
   }
-  const onRejection = (err: unknown): void => {
+  const onRejection = (err: unknown, promise?: Promise<unknown>): void => {
     if (assembledActivationRejections.has(err)) return
+    const guards = getRejectionGuards(false)
+    if (guards !== undefined && guards.size > 0) {
+      for (const guard of [...guards]) {
+        try {
+          if (guard(err, promise) === true) return
+        } catch {
+          // A faulty guard must never suppress reporting of the underlying rejection.
+        }
+      }
+    }
+    if (!exiting && options?.canContainRuntimeRejection?.() === true && !isFatal(err)) {
+      const ts = now()
+      const cutoff = ts - stormWindowMs
+      while (containedTimestamps.length > 0 && containedTimestamps[0]! < cutoff) {
+        containedTimestamps.shift()
+      }
+      containedTimestamps.push(ts)
+      if (containedTimestamps.length < stormThreshold) {
+        const windowSec = Math.round(stormWindowMs / 1000)
+        proc.stderr.write(
+          `${binName}: runtime unhandledRejection contained (${containedTimestamps.length}/${stormThreshold} in ${windowSec}s): ${inspect(err, { depth: 4, maxArrayLength: 50 })}\n`,
+        )
+        try {
+          options.onRuntimeRejectionContained?.(err, containedTimestamps.length)
+        } catch {
+          // Observer errors must not escalate a contained rejection.
+        }
+        return
+      }
+      const windowSec = Math.round(stormWindowMs / 1000)
+      proc.stderr.write(
+        `${binName}: runtime unhandledRejection storm (${containedTimestamps.length}/${stormThreshold} in ${windowSec}s); escalating to fatal exit\n`,
+      )
+    }
     // Label kept stable: the Web profile expected-output e2e tests match it.
     report(err, 'fatal load failure')
   }
   const onException = (err: unknown): void => { report(err, 'fatal uncaught exception') }
+  const isRealProcess = proc === process
+  if (isRealProcess) {
+    guardAwareInstallCount += 1
+    ;(globalThis as Record<symbol, unknown>)[FAIL_LOUD_GUARDS_READY_SYMBOL] = true
+  }
   const uninstall = (): void => {
     proc.off('unhandledRejection', onRejection)
     proc.off('uncaughtException', onException)
+    if (isRealProcess) {
+      guardAwareInstallCount = Math.max(0, guardAwareInstallCount - 1)
+      if (guardAwareInstallCount === 0) {
+        delete (globalThis as Record<symbol, unknown>)[FAIL_LOUD_GUARDS_READY_SYMBOL]
+      }
+    }
   }
   proc.on('unhandledRejection', onRejection)
   proc.on('uncaughtException', onException)

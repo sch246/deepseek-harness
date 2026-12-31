@@ -541,4 +541,114 @@ describe('Session-addressed file upload', () => {
       await rejected.fiber.dispose()
     }
   })
+
+  it('extracts gateway generation headers in fileUploadWorker (XHR + Fetch) and forwards non-5xx signals to connection.observeGenerationSignal', async () => {
+    // 1. Worker XHR path extracts x-dsh-gen* headers via getResponseHeader.
+    const xhrPosted: unknown[] = []
+    const xhrScope = {
+      onmessage: null as ((event: MessageEvent) => void) | null,
+      postMessage: (message: unknown) => { xhrPosted.push(message) },
+    }
+    const xhrHeaders: Record<string, string> = {
+      'x-dsh-gen-epoch': 'ep-upload',
+      'x-dsh-gen': '4',
+      'x-dsh-gen-cutover': '4',
+    }
+    const xhr = {
+      upload: { onprogress: null as ((event: ProgressEvent) => void) | null },
+      status: 200,
+      responseText: '{"ok":true}',
+      withCredentials: false,
+      onload: null as ((event: ProgressEvent) => void) | null,
+      onerror: null as ((event: ProgressEvent) => void) | null,
+      open: vi.fn(),
+      setRequestHeader: vi.fn(),
+      getResponseHeader: (name: string) => xhrHeaders[name.toLowerCase()] ?? null,
+      send: vi.fn(),
+    }
+    fileUploadWorker(xhrScope, () => xhr)
+    xhrScope.onmessage?.({
+      data: { url: '/api/session/uploadFileBinary?sessionId=s1', body: new Blob(['x']), headers: {} },
+    } as never)
+    xhr.onload?.({} as ProgressEvent)
+    expect(xhrPosted).toEqual([
+      {
+        kind: 'complete',
+        status: 200,
+        body: '{"ok":true}',
+        generationSignal: {
+          epoch: 'ep-upload',
+          genId: '4',
+          cutoverGenId: '4',
+          crossGen: false,
+        },
+      },
+    ])
+
+    // 2. Worker Fetch path extracts x-dsh-gen* headers from Response.headers.
+    const fetchPosted: unknown[] = []
+    const fetchScope = {
+      onmessage: null as ((event: MessageEvent) => void) | null,
+      postMessage: (message: unknown) => { fetchPosted.push(message) },
+    }
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(Uint8Array.of(9))
+        controller.close()
+      },
+    })
+    fileUploadWorker(
+      fetchScope,
+      () => { throw new Error('unused') },
+      async () => new Response('{"ok":true}', {
+        status: 200,
+        headers: {
+          'x-dsh-gen-epoch': 'ep-upload',
+          'x-dsh-gen': '5',
+          'x-dsh-gen-cross-gen': '1',
+        },
+      }),
+    )
+    fetchScope.onmessage?.({ data: { url: '/upload', body: stream, headers: {} } } as never)
+    await vi.waitFor(() => {
+      expect(fetchPosted.at(-1)).toEqual({
+        kind: 'complete',
+        status: 200,
+        body: '{"ok":true}',
+        generationSignal: {
+          epoch: 'ep-upload',
+          genId: '5',
+          crossGen: true,
+        },
+      })
+    })
+
+    // 3. FileUploadRuntime forwards non-5xx signals to ctx.connection.observeGenerationSignal and suppresses 5xx.
+    const observed: unknown[] = []
+    let nextStatus = 200
+    ;(globalThis as UploadGlobal).__DSH_FILE_UPLOAD__ = {
+      fetch: async () => new Response(JSON.stringify({
+        ok: true,
+        value: { receiptId: 'r1', file: { attachmentId: 'a1', name: 'f.bin', bytes: 1 } },
+      }), {
+        status: nextStatus,
+        headers: { 'x-dsh-gen-epoch': 'ep-upload', 'x-dsh-gen': '6', 'x-dsh-gen-cutover': '6' },
+      }),
+    }
+    const ctx = new Context()
+    ctx.provide('connection' as never, {
+      observeGenerationSignal: (sig: unknown) => { observed.push(sig) },
+    } as never)
+    const runtime = new FileUploadRuntime(ctx)
+    await runtime.upload(SESSION_ID, new Blob(['a']), 'f.bin')
+    expect(observed).toEqual([
+      { epoch: 'ep-upload', genId: '6', cutoverGenId: '6', crossGen: false },
+    ])
+
+    nextStatus = 502
+    await expect(runtime.upload(SESSION_ID, new Blob(['a']), 'f.bin'))
+      .rejects.toThrow('file upload transport failed with HTTP 502')
+    expect(observed).toHaveLength(1)
+    await ctx.fiber.dispose()
+  })
 })

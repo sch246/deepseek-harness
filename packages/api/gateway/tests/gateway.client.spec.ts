@@ -2101,6 +2101,84 @@ describe('Client Typert API', () => {
     })
   })
 
+  it('consumes Frame 2 $gateway/host-generation after legacy-compatible ready, calls observeWsGeneration, hides the internal event, and targets $events/result', async () => {
+    await withFakeWebSocket('https://harness.example', async () => {
+      const call = vi.fn<ConnectionHandle['rpc']['call']>()
+        .mockResolvedValue({ ok: true, value: undefined })
+      const { ctx, client, generation } = await benchFiber(call, 'web')
+      const connection = ctx.get('connection') as ConnectionHandle & {
+        observeWsGeneration?: (epoch: unknown, genId: unknown) => void
+      }
+      const observeSpy = vi.fn()
+      connection.observeWsGeneration = observeSpy
+      const leaked: unknown[] = []
+      ctx.remote.$on('$gateway/host-generation' as never, ((...args: unknown[]) => { leaked.push(args) }) as never)
+      const target = ctx.extend()
+      ctx.typert.contexts.registerClient('agent', {
+        identity: candidate => candidate === target ? agentId('agent-gen') : undefined,
+        resolve: id => id === 'agent-gen' ? target : undefined,
+      })
+      target.remote.$on('fixture/approval', async () => 'allowed')
+      const run = generation.start()
+
+      await vi.waitFor(() => { expect(FakeWebSocket.sockets[0]?.sent).toHaveLength(1) })
+      const socket = FakeWebSocket.sockets[0]!
+      const opened = JSON.parse(socket.sent[0]!) as { streamId: string }
+      // Frame 1 keeps exact `{ home }` for unrefreshed client compatibility.
+      socket.receive({
+        type: 'item',
+        streamId: opened.streamId,
+        value: {
+          type: 'ready',
+          clientId: 'gen-client',
+          host: { home: '/home/gen' },
+        },
+      })
+      await run.ready
+      // Frame 2 delivers authoritative generation metadata.
+      socket.receive({
+        type: 'item',
+        streamId: opened.streamId,
+        value: {
+          type: 'emit',
+          event: '$gateway/host-generation',
+          args: [{ gatewayEpoch: 'ep-9', gatewayGenId: '4' }],
+        },
+      })
+      await vi.waitFor(() => {
+        expect(observeSpy).toHaveBeenCalledWith('ep-9', '4')
+      })
+      expect(leaked).toEqual([])
+
+      socket.receive({
+        type: 'item',
+        streamId: opened.streamId,
+        value: {
+          type: 'waterfall',
+          event: 'fixture/approval',
+          eventId: 'event-gen-4',
+          agentId: 'agent-gen',
+          request: { prompt: 'cross-gen approval' },
+        },
+      })
+      await vi.waitFor(() => { expect(call).toHaveBeenCalledTimes(1) })
+      expect(call).toHaveBeenCalledWith(
+        '/api',
+        '$events/result',
+        {
+          args: {
+            clientId: 'gen-client',
+            eventId: 'event-gen-4',
+            outcome: { kind: 'result', value: 'allowed' },
+          },
+        },
+        expect.any(AbortSignal),
+        { targetGenId: '4', targetEpoch: 'ep-9' },
+      )
+      await client.dispose()
+    })
+  })
+
   it('publishes injected Host facts after Remote events report ready', async () => {
     const locationDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'location')
     const transportDescriptor = Object.getOwnPropertyDescriptor(globalThis, '__DSH_TRANSPORT__')

@@ -51,6 +51,7 @@ import {
   rejectRemoteStreamUpgrade,
 } from './stream-server.ts'
 import {
+  REMOTE_EVENT_HOST_GENERATION_EVENT,
   REMOTE_EVENT_STREAM_ENDPOINT,
   REMOTE_EVENT_STREAM_READY,
   REMOTE_EVENT_RESULT_ENDPOINT,
@@ -66,6 +67,7 @@ import {
   type RemoteEventId,
   type RemoteEventInvocationFrame,
   type RemoteEventReadyFrame,
+  type RemoteEventResult,
   type RemoteStreamFailure,
 } from './stream-protocol.ts'
 
@@ -82,7 +84,14 @@ export type {
   TypertRemoteEventOutcome,
   TypertRemoteEventSource,
 } from './types.ts'
-export type { RemoteEventHostInfo } from './stream-protocol.ts'
+export type {
+  RemoteEventCancellationFrame,
+  RemoteEventHostInfo,
+  RemoteEventId,
+  RemoteEventInvocationFrame,
+  RemoteEventResult,
+} from './stream-protocol.ts'
+export { REMOTE_EVENT_HOST_GENERATION_EVENT } from './stream-protocol.ts'
 
 interface GatewayErrorOptions {
   readonly cause?: unknown
@@ -134,11 +143,20 @@ interface RemoteEventClient {
   readonly answers: boolean
 }
 
+interface CrossGenEventBridge {
+  readonly onFrame: (frame: RemoteEventInvocationFrame | RemoteEventCancellationFrame) => void
+  readonly deliveries: Map<RemoteEventId, PendingRemoteEvent>
+}
+
 interface PendingRemoteEvent {
   readonly id: RemoteEventId
   readonly source: TypertRemoteEventInvocation
   readonly frame: RemoteEventInvocationFrame
   readonly deliveries: Set<RemoteEventClient>
+  readonly bridgeDeliveries: Set<CrossGenEventBridge>
+  readonly external: boolean
+  readonly externalRelay?: (outcome: RemoteEventResult['outcome']) => Promise<void> | void
+  relayInFlight: boolean
   releaseContext: () => void
   releaseSignal: () => void
 }
@@ -231,6 +249,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
   private remoteEvents: RegisteredRemoteEventSource | undefined
   private readonly remoteEventClients = new Map<RemoteEventClientId, RemoteEventClient>()
   private readonly pendingRemoteEvents = new Map<RemoteEventId, PendingRemoteEvent>()
+  private readonly crossGenEventBridges = new Set<CrossGenEventBridge>()
 
   /**
    * Register the Gateway against the active Typert registry.
@@ -332,7 +351,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
     for (const client of this.remoteEventClients.values()) {
       if (client.answers && !client.signal.aborted) return true
     }
-    return false
+    return this.crossGenEventBridges.size > 0
   }
 
   /**
@@ -364,7 +383,15 @@ export class TypertGatewayService extends Service implements TypertGateway {
       this.remoteEvents = undefined
       lifetime.abort(error)
     })
-    const registration: RegisteredRemoteEventSource = { lifetime, done, host: { home: host.home } }
+    const registration: RegisteredRemoteEventSource = {
+      lifetime,
+      done,
+      host: {
+        home: host.home,
+        ...(host.gatewayEpoch === undefined ? {} : { gatewayEpoch: host.gatewayEpoch }),
+        ...(host.gatewayGenId === undefined ? {} : { gatewayGenId: host.gatewayGenId }),
+      },
+    }
     this.remoteEvents = registration
     return async () => {
       if (this.remoteEvents === registration) {
@@ -374,6 +401,108 @@ export class TypertGatewayService extends Service implements TypertGateway {
         this.closeRemoteEvents(error)
       }
       await registration.done
+    }
+  }
+
+  /**
+   * Attach a cross-generation event bridge subscriber on a retiring Host generation.
+   * Immediately replays all unsettled local waterfall events and forwards future
+   * waterfall invocations and cancellations until the returned disposer runs.
+   * @param onFrame - callback receiving each forwarded waterfall invocation or cancellation frame.
+   * @returns idempotent disposer detaching this bridge without cancelling pending events.
+   */
+  attachCrossGenEventBridge(
+    onFrame: (frame: RemoteEventInvocationFrame | RemoteEventCancellationFrame) => void,
+  ): () => void {
+    const bridge: CrossGenEventBridge = {
+      onFrame,
+      deliveries: new Map(),
+    }
+    this.crossGenEventBridges.add(bridge)
+    for (const pending of this.pendingRemoteEvents.values()) {
+      if (!pending.external) this.deliverRemoteEventToBridge(pending, bridge)
+    }
+    let detached = false
+    return () => {
+      if (detached) return
+      detached = true
+      this.crossGenEventBridges.delete(bridge)
+      for (const pending of [...bridge.deliveries.values()]) {
+        pending.bridgeDeliveries.delete(bridge)
+        bridge.deliveries.delete(pending.id)
+      }
+    }
+  }
+
+  /**
+   * Settle or cancel one pending local waterfall event from a cross-generation bridge.
+   * @param eventId - correlation id of the pending waterfall event.
+   * @param outcome - client result, rejection, or delegation returned by the active generation.
+   * @returns `true` if the event was still pending and accepted the outcome, `false` otherwise.
+   */
+  receiveCrossGenEventResult(
+    eventId: RemoteEventId,
+    outcome: RemoteEventResult['outcome'],
+  ): boolean {
+    const pending = this.pendingRemoteEvents.get(eventId)
+    if (pending === undefined || pending.external) return false
+    if (outcome.kind === 'result') {
+      this.settleRemoteEvent(pending, { kind: 'result', value: outcome.value })
+      return true
+    }
+    if (outcome.kind === 'rejected') {
+      this.cancelRemoteEvent(pending, restoreRemoteEventRejection(outcome.error))
+      return true
+    }
+    for (const bridge of [...pending.bridgeDeliveries]) {
+      pending.bridgeDeliveries.delete(bridge)
+      bridge.deliveries.delete(pending.id)
+    }
+    if (pending.deliveries.size === 0 && pending.bridgeDeliveries.size === 0) {
+      this.settleRemoteEvent(pending, { kind: 'next' })
+    }
+    return true
+  }
+
+  /**
+   * Register a bridged waterfall event owned by a retiring Host generation so
+   * browser tabs connected to this active generation can view and answer it.
+   * @param frame - waterfall invocation frame replayed from the retiring generation.
+   * @param onResult - callback forwarding the browser outcome back to the retiring generation.
+   * @returns idempotent disposer cancelling the bridged prompt on active-generation browsers without invoking `onResult`.
+   */
+  bridgeExternalRemoteEvent(
+    frame: RemoteEventInvocationFrame,
+    onResult: (outcome: RemoteEventResult['outcome']) => Promise<void> | void,
+  ): () => void {
+    if (this.pendingRemoteEvents.has(frame.eventId)) return () => {}
+    const syntheticSource: TypertRemoteEventInvocation = {
+      event: frame.event,
+      request: frame.request,
+      context: { value: this.ctx, subject: frame, agentId: frame.agentId },
+      resolve: () => {},
+      reject: () => {},
+    }
+    const pending: PendingRemoteEvent = {
+      id: frame.eventId,
+      source: syntheticSource,
+      frame,
+      deliveries: new Set(),
+      bridgeDeliveries: new Set(),
+      external: true,
+      externalRelay: onResult,
+      relayInFlight: false,
+      releaseContext: () => {},
+      releaseSignal: () => {},
+    }
+    this.pendingRemoteEvents.set(frame.eventId, pending)
+    for (const client of this.remoteEventClients.values()) {
+      if (client.answers) this.deliverRemoteEvent(pending, client)
+    }
+    return () => {
+      if (this.pendingRemoteEvents.get(frame.eventId) === pending) {
+        this.finishRemoteEvent(pending)
+      }
     }
   }
 
@@ -513,7 +642,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
             'Remote event result belongs to another Peer',
           )
         }
-        this.receiveRemoteEventResult(client, result)
+        await this.receiveRemoteEventResult(client, result)
         return { ok: true, value: undefined }
       } catch (error) {
         return rpcFailure(error)
@@ -588,7 +717,21 @@ export class TypertGatewayService extends Service implements TypertGateway {
       for (const pending of this.pendingRemoteEvents.values()) this.deliverRemoteEvent(pending, client)
     }
     try {
-      yield { ...REMOTE_EVENT_STREAM_READY, clientId, host: registration.host }
+      // Keep `ready.host` strictly `{ home }` for backward compatibility with unrefreshed
+      // browser tabs whose ready parser enforces exact `{ home }` keys, then immediately
+      // publish authoritative dual-gen host metadata as a reserved emit frame before any
+      // queued notifications or waterfalls.
+      yield { ...REMOTE_EVENT_STREAM_READY, clientId, host: { home: registration.host.home } }
+      if (registration.host.gatewayGenId !== undefined) {
+        yield {
+          type: 'emit',
+          event: REMOTE_EVENT_HOST_GENERATION_EVENT,
+          args: [{
+            ...(registration.host.gatewayEpoch === undefined ? {} : { gatewayEpoch: registration.host.gatewayEpoch }),
+            gatewayGenId: registration.host.gatewayGenId,
+          }],
+        }
+      }
       yield* client.queue.iterate(lifetime)
     } finally {
       this.removeRemoteEventClient(client)
@@ -681,6 +824,9 @@ export class TypertGatewayService extends Service implements TypertGateway {
           request: projected.request,
         },
         deliveries: new Set(),
+        bridgeDeliveries: new Set(),
+        external: false,
+        relayInFlight: false,
         releaseContext,
         releaseSignal: () => {
           for (const signal of signals) signal.removeEventListener('abort', abort)
@@ -692,6 +838,9 @@ export class TypertGatewayService extends Service implements TypertGateway {
       else {
         for (const client of this.remoteEventClients.values()) {
           if (client.answers) this.deliverRemoteEvent(pending, client)
+        }
+        for (const bridge of this.crossGenEventBridges) {
+          this.deliverRemoteEventToBridge(pending, bridge)
         }
       }
     } catch (error) {
@@ -705,14 +854,50 @@ export class TypertGatewayService extends Service implements TypertGateway {
     client.queue.push(pending.frame)
   }
 
-  private receiveRemoteEventResult(
+  private deliverRemoteEventToBridge(pending: PendingRemoteEvent, bridge: CrossGenEventBridge): void {
+    pending.bridgeDeliveries.add(bridge)
+    bridge.deliveries.set(pending.id, pending)
+    try {
+      bridge.onFrame(pending.frame)
+    } catch (error) {
+      pending.bridgeDeliveries.delete(bridge)
+      bridge.deliveries.delete(pending.id)
+      console.error('[api-gateway] cross-gen remote event bridge callback threw:', error)
+    }
+  }
+
+  private async receiveRemoteEventResult(
     client: RemoteEventClient,
     result: ReturnType<typeof parseRemoteEventResult>,
-  ): void {
+  ): Promise<void> {
     const pending = this.pendingRemoteEvents.get(result.eventId)
     // Settlement and Client replacement may race the result request. Results
     // from a completed event or a superseded delivery are idempotent no-ops.
     if (pending === undefined || !pending.deliveries.has(client)) return
+    if (pending.external && pending.externalRelay !== undefined) {
+      if (result.outcome.kind === 'next' && (pending.deliveries.size > 1 || pending.bridgeDeliveries.size > 0)) {
+        this.removeRemoteEventDelivery(pending, client)
+        return
+      }
+      if (pending.relayInFlight) {
+        throw new TypertGatewayError(
+          'gateway/invocation-unavailable',
+          REMOTE_EVENT_RESULT_ENDPOINT,
+          'cross-gen remote event result relay is already in progress',
+        )
+      }
+      pending.relayInFlight = true
+      try {
+        await pending.externalRelay(result.outcome)
+      } catch (error) {
+        pending.relayInFlight = false
+        throw error
+      }
+      if (this.pendingRemoteEvents.get(pending.id) === pending) {
+        this.finishRemoteEvent(pending)
+      }
+      return
+    }
     this.removeRemoteEventDelivery(pending, client)
     if (result.outcome.kind === 'result') {
       this.settleRemoteEvent(pending, {
@@ -721,7 +906,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
       })
     } else if (result.outcome.kind === 'rejected') {
       this.cancelRemoteEvent(pending, restoreRemoteEventRejection(result.outcome.error))
-    } else if (pending.deliveries.size === 0) {
+    } else if (pending.deliveries.size === 0 && pending.bridgeDeliveries.size === 0) {
       this.settleRemoteEvent(pending, { kind: 'next' })
     }
   }
@@ -754,18 +939,32 @@ export class TypertGatewayService extends Service implements TypertGateway {
     pending.releaseContext()
     const clients = new Set(pending.deliveries)
     for (const client of clients) this.removeRemoteEventDelivery(pending, client)
+    const bridges = new Set(pending.bridgeDeliveries)
+    for (const bridge of bridges) {
+      pending.bridgeDeliveries.delete(bridge)
+      bridge.deliveries.delete(pending.id)
+    }
     const cancellation: RemoteEventCancellationFrame = {
       type: 'cancel',
       eventId: pending.id,
     }
     for (const client of clients) client.queue.push(cancellation)
+    for (const bridge of bridges) {
+      try {
+        bridge.onFrame(cancellation)
+      } catch (error) {
+        console.error('[api-gateway] cross-gen remote event bridge cancel callback threw:', error)
+      }
+    }
   }
 
   private closeRemoteEvents(reason: unknown): void {
     for (const pending of [...this.pendingRemoteEvents.values()]) {
-      this.cancelRemoteEvent(pending, reason)
+      if (pending.external) this.finishRemoteEvent(pending)
+      else this.cancelRemoteEvent(pending, reason)
     }
     for (const client of [...this.remoteEventClients.values()]) client.queue.end()
+    this.crossGenEventBridges.clear()
   }
 
   private async invokeRpc(

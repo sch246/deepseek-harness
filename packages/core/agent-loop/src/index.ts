@@ -37,6 +37,24 @@ import { inboxProjectionDefinition } from './inbox.ts'
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './constants.ts'
 import type {} from './runtime-context.ts'
 
+const KERNEL_DRAINING_SYMBOL = Symbol.for('dsh.kernel.draining')
+
+interface KernelDrainFacade {
+  readonly isDraining?: boolean
+  readonly onDraining?: (listener: () => void) => () => void
+}
+
+function getKernelFacade(ctx: Context): KernelDrainFacade | undefined {
+  const direct = (ctx as { readonly kernel?: KernelDrainFacade }).kernel
+  if (direct !== undefined) return direct
+  return ctx.get('kernel') as KernelDrainFacade | undefined
+}
+
+function isKernelDrainingActive(ctx: Context): boolean {
+  if (getKernelFacade(ctx)?.isDraining === true) return true
+  return (globalThis as Record<PropertyKey, unknown>)[KERNEL_DRAINING_SYMBOL] === true
+}
+
 /** Fiber states that cannot own or serve a new lifecycle. */
 const INACTIVE_STATES: ReadonlySet<FiberState> = new Set([
   FiberState.UNLOADING,
@@ -337,17 +355,23 @@ export class AgentLoop extends Service implements AgentFactory {
       return ownership.dispose()
     }, 'agentLoop.transactions()')
     ctx.effect(() => {
-      const disposeDraining = ctx.kernel?.onDraining?.(() => {
+      const disposeDraining = getKernelFacade(ctx)?.onDraining?.(() => {
         this.releaseIdleAgentsForDrain()
       })
       const disposeStatus = ctx.on('agent/status', ({ agent, status }) => {
-        if (status === 'idle' && ctx.kernel?.isDraining === true) {
+        if (status === 'idle' && isKernelDrainingActive(ctx)) {
           this.scheduleDrainIdleRelease(agent.id, 0)
+        }
+      })
+      const disposeLeaseRelease = ctx.agents.onActivityLeaseReleased?.((id) => {
+        if (isKernelDrainingActive(ctx)) {
+          this.scheduleDrainIdleRelease(id, 0)
         }
       })
       return () => {
         disposeDraining?.()
         disposeStatus()
+        disposeLeaseRelease?.()
       }
     }, 'agentLoop.drainingIdleRelease()')
     this.modelProjectionHandle = await ctx.sessionProjections.register(modelSelectionProjectionDefinition)
@@ -661,7 +685,7 @@ export class AgentLoop extends Service implements AgentFactory {
           assertLive()
           ready = true
           this.trackedAgents.set(id, { agent, dispose })
-          if (loopCtx.kernel?.isDraining === true) {
+          if (isKernelDrainingActive(loopCtx)) {
             // A late on-demand resume on a draining generation (e.g. a pinned
             // tab performing a quick rename) keeps its agent briefly for the
             // immediate operation, then releases session.lock once idle.
@@ -697,11 +721,12 @@ export class AgentLoop extends Service implements AgentFactory {
   /**
    * Release all idle live agents immediately when the host generation enters
    * `draining` mode so their `session.lock` descriptors close promptly without
-   * interrupting any agent currently running a turn.
+   * interrupting any agent currently running a turn or holding an activity lease.
    */
   private releaseIdleAgentsForDrain(): void {
     for (const [id, entry] of [...this.trackedAgents.entries()]) {
-      if (entry.agent.status === 'idle' && !entry.agent.inbox.hasPending) {
+      if (entry.agent.status === 'idle' && !entry.agent.inbox.hasPending
+        && !this.runtime.ctx.agents.hasActivityLease(id)) {
         this.disposeIdleDrainingAgent(id, entry)
       }
     }
@@ -713,10 +738,11 @@ export class AgentLoop extends Service implements AgentFactory {
     this.clearDrainReleaseTimer(id)
     const run = (): void => {
       this.drainReleaseTimers.delete(id)
-      if (this.runtime.ctx.kernel?.isDraining !== true) return
+      if (!isKernelDrainingActive(this.runtime.ctx)) return
       const entry = this.trackedAgents.get(id)
       if (entry === undefined) return
-      if (entry.agent.status !== 'idle' || entry.agent.inbox.hasPending) return
+      if (entry.agent.status !== 'idle' || entry.agent.inbox.hasPending
+        || this.runtime.ctx.agents.hasActivityLease(id)) return
       this.disposeIdleDrainingAgent(id, entry)
     }
     if (delayMs <= 0) {

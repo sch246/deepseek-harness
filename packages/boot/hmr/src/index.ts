@@ -5,17 +5,23 @@ import { watchConfig as watchExactConfig } from './watch-config.ts'
 import {
   Context,
   FiberState,
+  GenerationAbiMismatchError,
+  GenerationSlotBusyError,
   Inject,
+  MISSING_FILE_DIGEST,
   Service,
   type ApplyTransitionOptions,
   type ApplyTransitionResult,
+  type FileDigestMap,
   type Fiber,
+  type GenerationSlot,
   type Plugin,
   type TransitionPlan,
 } from '@deepseek-ai/cordis'
 import type { Entry, ModuleLoader, ModuleJob, ResolveResult } from '@deepseek-ai/cordis-plugin-loader'
 import type { Include } from '@deepseek-ai/cordis-plugin-include'
 import { FSWatcher, watch, type ChokidarOptions } from 'chokidar'
+import { createHash } from 'node:crypto'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import {
@@ -79,6 +85,93 @@ export interface HmrConfig extends ChokidarOptions {
   confirmBeforeApply?: boolean
   /** Optional path where a Bot-style `exit 233` continuation checkpoint JSON is written. */
   checkpointPath?: string
+}
+
+/** Structured rejection thrown when an explicit HMR apply cannot prove a valid in-process replacement. */
+export interface HmrReloadRejection {
+  url: string
+  reason:
+    | 'host-module'
+    | 'unmanaged-plugin'
+    | 'unresolved-owner'
+    | 'shared-module-unselected'
+    | 'content-digest-mismatch'
+    | 'no-replacement'
+    | 'generation-draining'
+    | 'mixed-generation-reload'
+    | 'generation-in-use'
+    | 'abi-mismatch'
+  owners?: readonly string[]
+  expectedDigest?: string
+  actualDigest?: string
+}
+
+/**
+ * Compute the current SHA-256 hex digest of a local file URL or absolute path,
+ * returning {@link MISSING_FILE_DIGEST} when the file does not exist on disk.
+ */
+function digestFileOnDisk(fileOrUrl: string): string {
+  const filepath = fileOrUrl.startsWith('file:') ? fileURLToPath(fileOrUrl) : fileOrUrl
+  try {
+    return createHash('sha256').update(readFileSync(filepath)).digest('hex')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return MISSING_FILE_DIGEST
+    throw error
+  }
+}
+
+/**
+ * Verify that every file recorded in `fileDigests` still matches its current
+ * disk bytes before executing an approved transition plan.
+ */
+function assertFileDigestsMatch(fileDigests: FileDigestMap, owners?: readonly string[]): void {
+  const rejections: HmrReloadRejection[] = []
+  for (const [file, expectedDigest] of Object.entries(fileDigests)) {
+    const actualDigest = digestFileOnDisk(file)
+    if (actualDigest !== expectedDigest) {
+      rejections.push({
+        url: file,
+        reason: 'content-digest-mismatch',
+        ...(owners?.length ? { owners: [...owners] } : {}),
+        expectedDigest,
+        actualDigest,
+      })
+    }
+  }
+  if (rejections.length > 0) {
+    const detail = rejections
+      .map(r => `content-digest-mismatch:${r.url} (expected ${r.expectedDigest?.slice(0, 12)}, got ${r.actualDigest?.slice(0, 12)})`)
+      .join('; ')
+    throw new HmrReloadRejectedError(`HMR in-process reload rejected (fail-closed): ${detail}`, rejections)
+  }
+}
+
+/** Fail-closed error raised by HMR execution when in-process replacement cannot be safely completed. */
+export class HmrReloadRejectedError extends Error {
+  readonly code = 'HMR_RELOAD_REJECTED'
+  constructor(
+    message: string,
+    readonly rejections: readonly HmrReloadRejection[],
+  ) {
+    super(message)
+    this.name = 'HmrReloadRejectedError'
+  }
+}
+
+interface MicroGenSwapUnit {
+  slot: GenerationSlot
+  ownerEntryId: string
+  urls: Set<string>
+  evicted: Set<string>
+}
+
+interface OwnershipPlan {
+  /** URLs that cleanly map to managed Loader entries and can be evicted together with their reverse importers. */
+  owned: Map<string, { affected: Set<string>; entries: Set<Entry>; plugins: Set<Plugin> }>
+  /** URLs confined strictly to a registered stable-shell GenerationSlot's swappable implementation subtree. */
+  microGen: Map<GenerationSlot, MicroGenSwapUnit>
+  /** URLs that cannot be safely replaced in-process. */
+  blocked: HmrReloadRejection[]
 }
 
 /**
@@ -282,7 +375,7 @@ class Hmr extends Service {
   private readonly manifests = new PackageManifests()
   private readonly files = new ModuleFiles()
   /** Disk identity baseline for on-demand active probing across engine externals and loaded plugins. */
-  private readonly probeFiles = new ModuleFiles()
+  private readonly probeFiles = new ModuleFiles({ verifyContentHash: true })
   /** Every module statically reachable from the process entry point, including those under node_modules; collected on first use. */
   private hostModules!: () => Promise<Set<string>>
 
@@ -388,12 +481,12 @@ class Hmr extends Service {
     } else {
       this.externals = new Set()
     }
-    const disposeDraining = this.ctx.kernel?.onDraining?.(() => {
+    const disposeDraining = this.ctx.kernel.onDraining(() => {
       this.closing = true
       void this.watcher?.close()
     })
     yield async () => {
-      disposeDraining?.()
+      disposeDraining()
       this.closing = true
       this.ctx.kernel.setTransitionExecutor(undefined)
       await this.watcher?.close()
@@ -403,7 +496,7 @@ class Hmr extends Service {
     }
 
     if (this.config.confirmBeforeApply) {
-      this.ctx.kernel.setTransitionExecutor((plan) => this.executePendingBatch(plan))
+      this.ctx.kernel.setTransitionExecutor(plan => this.executePendingBatch(plan))
     }
 
     const profile = this.ownerContext.get('profileContext')
@@ -429,6 +522,10 @@ class Hmr extends Service {
       let lastInputs: string | undefined
       let lastBundles = JSON.stringify(profile.startedBundles)
       const refresh = async (manifestOnly: boolean): Promise<void> => {
+        if (this.config.confirmBeforeApply) {
+          this.ctx.logger.info('Profile files changed; the running generation keeps its startup configuration.')
+          return
+        }
         const bundles = JSON.stringify(readProfileManifest('dsh', profile.dir).dsh?.profile?.bundles ?? [])
         if (manifestOnly && bundles === lastBundles) return
         const inputs = JSON.stringify([bundles, ...patchFiles.map((filename) => {
@@ -482,7 +579,7 @@ class Hmr extends Service {
           const configuredFilename = resolve(this.baseDir, path)
           if (this.configPaths.has(filename) || this.configPaths.has(configuredFilename)) continue
           const isManifest = basename(filename) === 'package.json' && !filename.includes(`${sep}node_modules${sep}`)
-          if (isManifest) {
+          if (isManifest && !this.config.confirmBeforeApply) {
             this.manifests.invalidate(filename)
           }
           const url = pathToFileURL(filename).href
@@ -635,22 +732,215 @@ class Hmr extends Service {
     }
   }
 
-  private async partialReload() {
+  private assertShellReloadSafe(owner: string, url: string, swaps: OwnershipPlan['microGen']) {
+    for (const slot of this.ctx.kernel.generations.listByOwnerEntry(owner)) {
+      const mixed = swaps.has(slot)
+      if (!mixed && slot.canStage() && !slot.snapshot().active?.activeLeases) continue
+      const reason = mixed ? 'mixed-generation-reload' : 'generation-in-use'
+      const detail = mixed
+        ? 'the same change replaces both the shell and its implementation'
+        : 'the slot has active requests or an unfinished transition'
+      throw new HmrReloadRejectedError(
+        `Cannot reload "${owner}" in process: ${detail}. Use a blue-green rollout${mixed ? '.' : ' or retry when idle.'}`,
+        [{ url, reason, owners: [owner] }],
+      )
+    }
+  }
+
+  private async partialReload(options: {
+    requireReplacement?: boolean
+    allowedEntryIds?: ReadonlySet<string>
+    unselectedPendingUrls?: ReadonlySet<string>
+    approvedFileDigests?: FileDigestMap
+  } = {}) {
     await this.analyzeChanges()
+
+    const ownership = await this.planStashedOwnership(this.stashed)
+    if (options.requireReplacement) {
+      const rejections: HmrReloadRejection[] = [...ownership.blocked]
+      if (options.allowedEntryIds !== undefined) {
+        const allowedEntryIds = options.allowedEntryIds
+        for (const [url, info] of ownership.owned) {
+          const entryIds = [...info.entries].map(entry => entry.id)
+          const unselected = entryIds.filter(id => !allowedEntryIds.has(id))
+          if (unselected.length > 0) {
+            rejections.push({
+              url,
+              reason: 'shared-module-unselected',
+              owners: entryIds,
+            })
+          }
+        }
+        for (const unit of ownership.microGen.values()) {
+          if (!options.allowedEntryIds.has(unit.ownerEntryId)) {
+            for (const url of unit.urls) {
+              rejections.push({
+                url,
+                reason: 'shared-module-unselected',
+                owners: [unit.ownerEntryId],
+              })
+            }
+          }
+        }
+      }
+      if (rejections.length > 0) {
+        const detail = rejections.map(r => `${r.reason}:${r.url}${r.owners?.length ? ` (${r.owners.join(', ')})` : ''}`).join('; ')
+        throw new HmrReloadRejectedError(`HMR in-process reload rejected (fail-closed): ${detail}`, rejections)
+      }
+    }
+
+    // A shell may own both the calling request and the lease its disposal waits for.
+    for (const [url, { entries }] of ownership.owned) {
+      for (const entry of entries) this.assertShellReloadSafe(entry.id, url, ownership.microGen)
+    }
+
+    // Execute swappable-only micro-generation swaps in-place without tearing down their stable-shell Fibers.
+    const microGenSwappedUrls = new Set<string>()
+    let microGenSwapCount = 0
+    if (ownership.microGen.size > 0) {
+      if (options.approvedFileDigests) {
+        assertFileDigestsMatch(
+          options.approvedFileDigests,
+          options.allowedEntryIds ? [...options.allowedEntryIds] : undefined,
+        )
+      }
+      const units = [...ownership.microGen.values()]
+      for (const unit of units) {
+        if (!unit.slot.canStage()) {
+          const rejections: HmrReloadRejection[] = [...unit.urls].map(url => ({
+            url,
+            reason: 'generation-draining',
+            owners: [unit.ownerEntryId],
+          }))
+          throw new HmrReloadRejectedError(
+            `HMR micro-generation swap deferred (fail-closed): slot "${unit.slot.name}" is still draining or staging`,
+            rejections,
+          )
+        }
+      }
+
+      const profile = this.ownerContext.get('profileContext')
+      let roots: string[] = []
+      if (profile !== undefined) {
+        try { roots = profileRoots(profile.dir) } catch {}
+      }
+
+      // Two-phase atomic batch swap across all affected micro-generation slots:
+      // Phase 1 stages every slot first; if ANY slot fails (import/build/ABI/busy),
+      // every previously staged slot is aborted and its ESM cache restored in
+      // reverse order so zero slots are left partially committed.
+      const stagedUnits: Array<{
+        unit: (typeof units)[number]
+        rollbackMicro: () => void
+        stagedToken: Awaited<ReturnType<GenerationSlot['stage']>>
+      }> = []
+
+      try {
+        for (const unit of units) {
+          const { slot, evicted } = unit
+          if (!slot.swappableEntryUrl || !slot.buildCandidate) continue
+          if (roots.length > 0) {
+            for (const url of unit.urls) {
+              if (url.startsWith('file:')) {
+                for (const manifest of packageManifests(url, roots)) this.manifests.invalidate(manifest)
+              }
+            }
+          }
+          const rollbackMicro = this.evict(evicted)
+          let stagedToken: Awaited<ReturnType<GenerationSlot['stage']>> | undefined
+          try {
+            const nextNs: unknown = await this.ctx.loader.import(slot.swappableEntryUrl, this.getOuterStack)
+            const candidate = await slot.buildCandidate(nextNs)
+            stagedToken = await slot.stage(candidate)
+            stagedUnits.push({ unit, rollbackMicro, stagedToken })
+          } catch (error) {
+            if (stagedToken) {
+              await slot.abortStage(stagedToken)
+            }
+            rollbackMicro()
+            if (error instanceof GenerationAbiMismatchError) {
+              throw new HmrReloadRejectedError(
+                error.message,
+                [...unit.urls].map(url => ({ url, reason: 'abi-mismatch', owners: [unit.ownerEntryId] })),
+              )
+            }
+            if (error instanceof GenerationSlotBusyError) {
+              throw new HmrReloadRejectedError(
+                error.message,
+                [...unit.urls].map(url => ({ url, reason: 'generation-draining', owners: [unit.ownerEntryId] })),
+              )
+            }
+            throw error
+          }
+        }
+      } catch (error) {
+        for (let i = stagedUnits.length - 1; i >= 0; i -= 1) {
+          const staged = stagedUnits[i]
+          if (!staged) continue
+          try {
+            await staged.unit.slot.abortStage(staged.stagedToken)
+          } catch (abortErr) {
+            this.ctx.logger.warn('micro-generation batch abort failed for slot %s: %o', staged.unit.slot.name, abortErr)
+          }
+          staged.rollbackMicro()
+        }
+        throw error
+      }
+
+      // Phase 2: every slot in the batch is staged and verified; commit synchronously.
+      for (const { unit, stagedToken } of stagedUnits) {
+        unit.slot.commit(stagedToken)
+        for (const url of unit.evicted) microGenSwappedUrls.add(url)
+        microGenSwapCount += 1
+        this.ctx.logger.info('micro-generation swap committed for slot %s (gen #%d)', unit.slot.name, unit.slot.activeGenerationId)
+      }
+
+      if (microGenSwappedUrls.size > 0) {
+        this.files.refresh(microGenSwappedUrls)
+        this.probeFiles.refresh(microGenSwappedUrls)
+      }
+      // If every stashed change was handled cleanly via micro-generation swaps, finish without Fiber reloads.
+      if (ownership.owned.size === 0 && [...this.stashed].every(url => microGenSwappedUrls.has(url))) {
+        this.stashed = new Set()
+        return
+      }
+    }
 
     const pending = new Map<ModuleJob, Plugin>()
     const reloads = new Map<Plugin, Reload>()
     const moduleUrls = EntryNamespaces.getModuleUrls(this.internal)
+    const ownedEntries = new Set<Entry>()
+
+    // Propagate reverse-graph ownership (including file: plugins inside profile node_modules)
+    // without globally disabling node_modules exclusion for unrelated third-party dependencies.
+    for (const { affected, entries } of ownership.owned.values()) {
+      for (const dep of affected) {
+        if (!this.externals.has(dep)) this.accepted.add(dep)
+      }
+      for (const entry of entries) {
+        ownedEntries.add(entry)
+      }
+    }
 
     // Build a map of plugin names per config tree URL.
     // Plugin entry files are treated as atomic reload units.
     const nameMap = new Map<string, EntryNamespaces>()
+    const entryByUrl = new Map<string, Set<Entry>>()
     for (const entry of this.ctx.loader.entries()) {
       const baseUrl = entry.parent.tree.ctx.baseUrl
       if (baseUrl === undefined) throw new Error('HMR entry tree has no base URL')
       const names = nameMap.get(baseUrl) ?? new EntryNamespaces(this.internal, moduleUrls)
       names.add(entry.options.name, entry.moduleNamespace)
       nameMap.set(baseUrl, names)
+      const entryUrl = moduleUrls.get(entry.moduleNamespace)
+      if (entryUrl) {
+        let bucket = entryByUrl.get(entryUrl)
+        if (!bucket) {
+          bucket = new Set()
+          entryByUrl.set(entryUrl, bucket)
+        }
+        bucket.add(entry)
+      }
     }
 
     // Find each plugin's loaded URL and check if it needs reload.
@@ -670,18 +960,25 @@ class Hmr extends Service {
       }
     }
 
-    // Check each pending plugin's dependency tree for accepted files
+    // Check each pending plugin's dependency tree for accepted files.
+    // Owned entries discovered by the reverse static import graph (including file: plugins in node_modules)
+    // are matched directly without letting `loadDependencies(..., false)` drop their node_modules paths.
     for (const [job, plugin] of pending) {
-      this.declined.delete(job.url)
-      const dependencies = [...await loadDependencies(job, this.declined)]
-      this.declined.add(job.url)
+      const matchedByReverseGraph = [...entryByUrl.get(job.url) ?? []].some(entry => ownedEntries.has(entry))
+        && this.accepted.has(job.url)
 
-      if (dependencies.length === 0) {
-        pending.delete(job)
-        continue
+      if (!matchedByReverseGraph) {
+        this.declined.delete(job.url)
+        const dependencies = [...await loadDependencies(job, this.declined)]
+        this.declined.add(job.url)
+
+        if (dependencies.length === 0) {
+          pending.delete(job)
+          continue
+        }
+        if (!dependencies.some(dep => this.accepted.has(dep))) continue
+        dependencies.forEach(dep => this.accepted.add(dep))
       }
-      if (!dependencies.some(dep => this.accepted.has(dep))) continue
-      dependencies.forEach(dep => this.accepted.add(dep))
 
       const runtime = this.ctx.registry.get(plugin)
       if (ReloadModules.include(reloads, plugin, job, runtime)) continue
@@ -693,8 +990,90 @@ class Hmr extends Service {
     }
 
     // Re-export roots of a replaced runtime must not retain bindings to its old modules.
+    const reexportEntryIds = new Map<Plugin, Set<string>>()
     for (const [job, plugin] of pending) {
-      if (ReloadModules.include(reloads, plugin, job, this.ctx.registry.get(plugin))) this.accepted.add(job.url)
+      const runtime = this.ctx.registry.get(plugin)
+      if (ReloadModules.include(reloads, plugin, job, runtime)) {
+        this.accepted.add(job.url)
+        const targetInfo = reloads.get(plugin) ?? [...reloads.values()].find(info => info.runtime === runtime)
+        if (targetInfo) {
+          let ids = reexportEntryIds.get(plugin)
+          if (!ids) {
+            ids = new Set<string>()
+            reexportEntryIds.set(plugin, ids)
+          }
+          for (const entry of entryByUrl.get(job.url) ?? []) ids.add(entry.id)
+        }
+      }
+    }
+
+    if (options.requireReplacement && options.allowedEntryIds !== undefined) {
+      const allowedEntryIds = options.allowedEntryIds
+      const rejections: HmrReloadRejection[] = []
+      for (const [plugin, info] of reloads) {
+        const touchedEntries = new Set<Entry>()
+        for (const fiber of info.runtime?.fibers ?? []) {
+          if (fiber.entry?.fiber?.uid === fiber.uid) touchedEntries.add(fiber.entry)
+        }
+        for (const entry of entryByUrl.get(info.filename) ?? []) touchedEntries.add(entry)
+        const entryIds = new Set([...touchedEntries].map(entry => entry.id))
+        for (const id of reexportEntryIds.get(plugin) ?? []) entryIds.add(id)
+        const allIds = [...entryIds]
+        const unselected = allIds.filter(id => !allowedEntryIds.has(id))
+        if (unselected.length > 0) {
+          rejections.push({
+            url: info.filename,
+            reason: 'shared-module-unselected',
+            owners: allIds,
+          })
+        }
+      }
+      if (options.unselectedPendingUrls) {
+        for (const url of this.accepted) {
+          if (options.unselectedPendingUrls.has(url)) {
+            rejections.push({
+              url,
+              reason: 'shared-module-unselected',
+            })
+          }
+        }
+      }
+      if (rejections.length > 0) {
+        const detail = rejections.map(r => `${r.reason}:${r.url}${r.owners?.length ? ` (${r.owners.join(', ')})` : ''}`).join('; ')
+        throw new HmrReloadRejectedError(`HMR in-process reload rejected (fail-closed): ${detail}`, rejections)
+      }
+    }
+
+    if (options.requireReplacement && reloads.size === 0 && microGenSwapCount === 0) {
+      const rejections: HmrReloadRejection[] = [...this.stashed].map(url => ({
+        url,
+        reason: 'no-replacement',
+      }))
+      throw new HmrReloadRejectedError(
+        `HMR in-process reload rejected (fail-closed): no reloadable plugin replacement found for ${[...this.stashed].join(', ')}`,
+        rejections,
+      )
+    }
+
+    if (options.approvedFileDigests) {
+      assertFileDigestsMatch(
+        options.approvedFileDigests,
+        options.allowedEntryIds ? [...options.allowedEntryIds] : undefined,
+      )
+    }
+
+    const profile = this.ownerContext.get('profileContext')
+    if (profile !== undefined) {
+      try {
+        const roots = profileRoots(profile.dir)
+        for (const url of this.stashed) {
+          if (url.startsWith('file:')) {
+            for (const manifest of packageManifests(url, roots)) this.manifests.invalidate(manifest)
+          }
+        }
+      } catch (error) {
+        this.ctx.logger.warn(error)
+      }
     }
 
     const rollback = this.evict(this.accepted)
@@ -755,6 +1134,10 @@ class Hmr extends Service {
           if (!runtime) continue
           const path = relative(this.baseDir, fileURLToPath(filename))
 
+          // Imports and earlier replacements may have admitted new requests.
+          for (const { entry } of fibers) {
+            if (entry) this.assertShellReloadSafe(entry.id, filename, ownership.microGen)
+          }
           removed.add(plugin)
           try {
             this.ctx.registry.delete(plugin)
@@ -810,8 +1193,10 @@ class Hmr extends Service {
    * Apply a confirmed pending transition plan (or a selected subset of pending
    * change IDs/targets) through the real HMR reload path, or trigger the
    * Bot-style 233 continuation checkpoint & exit on shell-core changes.
+   * A shell reload that conflicts with its own implementation swap or a busy slot
+   * rejects with HmrReloadRejectedError and leaves the selected changes pending.
    */
-  applyPending(
+  async applyPending(
     planIdOrSelected?: string | readonly string[],
     options: ApplyTransitionOptions = {},
   ): Promise<ApplyTransitionResult> {
@@ -825,13 +1210,19 @@ class Hmr extends Service {
     } else {
       planId = this.ctx.kernel.getPendingPlan()?.planId ?? ''
     }
+    const preview = selectedChangeIds !== undefined
+      ? this.ctx.kernel.planPendingSubset(selectedChangeIds)
+      : this.ctx.kernel.getPlan(planId)
+    if (preview?.mode === 'shell-reboot-233' && preview.fileDigests) {
+      assertFileDigestsMatch(preview.fileDigests, preview.changedTargets)
+    }
     return this.ctx.kernel.applyTransition(planId, {
       ...this.config.checkpointPath !== undefined && options.checkpointPath === undefined
         ? { checkpointPath: this.config.checkpointPath }
         : {},
       ...options,
       ...(selectedChangeIds !== undefined ? { selectedChangeIds } : {}),
-      executor: options.executor ?? ((plan) => this.executePendingBatch(plan)),
+      executor: options.executor ?? (plan => this.executePendingBatch(plan)),
     })
   }
 
@@ -860,6 +1251,7 @@ class Hmr extends Service {
           target,
           source: 'hmr',
           files: [url],
+          fileDigests: { [url]: digestFileOnDisk(url) },
           shellCoreTargets: [target],
           metadata: { external: true },
         })
@@ -874,22 +1266,73 @@ class Hmr extends Service {
         target,
         source: 'hmr',
         files: include.filename ? [include.filename] : [],
+        ...(include.filename ? { fileDigests: { [include.filename]: digestFileOnDisk(include.filename) } } : {}),
         metadata: { include: true },
       })
     }
 
     const stashedUrls = [...this.stashed]
     this.stashed.clear()
-    for (const url of stashedUrls) {
-      const targets = await this.resolveTargetLabels(url)
-      for (const target of targets) {
-        addToMap(this.pendingStashedByTarget, target, url)
-        recordedTargets.add(target)
-        this.ctx.kernel.recordPendingChange({
-          target,
-          source: 'hmr',
-          files: [url],
-        })
+    if (stashedUrls.length > 0) {
+      const digestByUrl = new Map<string, string>()
+      for (const url of stashedUrls) digestByUrl.set(url, digestFileOnDisk(url))
+      const ownership = await this.planStashedOwnership(stashedUrls)
+      for (const blocked of ownership.blocked) {
+        const target = this.resolveTargetLabel(blocked.url)
+        const digest = digestByUrl.get(blocked.url) ?? digestFileOnDisk(blocked.url)
+        if (blocked.reason === 'host-module') {
+          addToMap(this.pendingExternalsByTarget, target, blocked.url)
+          recordedTargets.add(target)
+          this.ctx.kernel.recordPendingChange({
+            target,
+            source: 'hmr',
+            files: [blocked.url],
+            fileDigests: { [blocked.url]: digest },
+            shellCoreTargets: [target],
+            metadata: { external: true, reloadBlockedReason: blocked.reason },
+          })
+        } else {
+          addToMap(this.pendingStashedByTarget, target, blocked.url)
+          recordedTargets.add(target)
+          this.ctx.kernel.recordPendingChange({
+            target,
+            source: 'hmr',
+            files: [blocked.url],
+            fileDigests: { [blocked.url]: digest },
+            metadata: { reloadBlockedReason: blocked.reason },
+          })
+        }
+      }
+      for (const [url, info] of ownership.owned) {
+        const targets = [...new Set([...info.entries].map(entry => entry.id))]
+        const digest = digestByUrl.get(url) ?? digestFileOnDisk(url)
+        for (const target of targets) {
+          addToMap(this.pendingStashedByTarget, target, url)
+          recordedTargets.add(target)
+          this.ctx.kernel.recordPendingChange({
+            target,
+            source: 'hmr',
+            files: [url],
+            fileDigests: { [url]: digest },
+            ...(this.ctx.kernel.generations.listByOwnerEntry(target).length > 0
+              ? { metadata: { stableShellReload: true } }
+              : {}),
+          })
+        }
+      }
+      for (const unit of ownership.microGen.values()) {
+        for (const url of unit.urls) {
+          const digest = digestByUrl.get(url) ?? digestFileOnDisk(url)
+          addToMap(this.pendingStashedByTarget, unit.ownerEntryId, url)
+          recordedTargets.add(unit.ownerEntryId)
+          this.ctx.kernel.recordPendingChange({
+            target: unit.ownerEntryId,
+            source: 'hmr',
+            files: [url],
+            fileDigests: { [url]: digest },
+            metadata: { microGenSlot: unit.slot.name },
+          })
+        }
       }
     }
     return [...recordedTargets]
@@ -925,6 +1368,11 @@ class Hmr extends Service {
       for (const entry of this.ctx.loader.entries()) {
         const entryUrl = moduleUrls.get(entry.moduleNamespace)
         if (entryUrl?.startsWith('file:')) urls.add(entryUrl)
+      }
+    }
+    for (const slot of this.ctx.kernel.generations.list()) {
+      if (slot.swappableEntryUrl?.startsWith('file:')) {
+        urls.add(slot.swappableEntryUrl)
       }
     }
     for (const url of this.loadedUrls()) {
@@ -971,20 +1419,30 @@ class Hmr extends Service {
         }
       }
 
-      const alreadyPending = new Set<string>()
+      const alreadyPending = new Map<string, string | undefined>()
       for (const rec of this.ctx.kernel.getPendingChanges()) {
-        for (const f of rec.files ?? []) alreadyPending.add(f)
+        for (const f of rec.files) alreadyPending.set(f, rec.fileDigests?.[f])
+      }
+
+      const candidateUrls = new Set(staleUrls)
+      for (const [url, recordedDigest] of alreadyPending) {
+        if (recordedDigest !== undefined && digestFileOnDisk(url) !== recordedDigest) {
+          candidateUrls.add(url)
+        }
       }
 
       const fullReloadUrls: string[] = []
       const stashedUrls: string[] = []
       const newlyRecordedUrls: string[] = []
-      for (const url of staleUrls) {
-        if (alreadyPending.has(url)) continue
+      for (const url of candidateUrls) {
+        if (alreadyPending.has(url)) {
+          const recordedDigest = alreadyPending.get(url)
+          if (recordedDigest === undefined || digestFileOnDisk(url) === recordedDigest) continue
+        }
         if (this.externals.has(url)) {
           fullReloadUrls.push(url)
           newlyRecordedUrls.push(url)
-        } else if (this.esmHas(url) || this.esmHas(url, 'json')) {
+        } else if (this.esmHas(url) || this.esmHas(url, 'json') || this.cjsHas(url)) {
           stashedUrls.push(url)
           newlyRecordedUrls.push(url)
         }
@@ -1010,38 +1468,152 @@ class Hmr extends Service {
     })
   }
 
-  /** Resolve a changed module URL back to the Cordis entry id(s) that own or depend on it. */
-  private async resolveTargetLabels(url: string): Promise<string[]> {
-    const moduleUrls = EntryNamespaces.getModuleUrls(this.internal)
-    const direct: string[] = []
-    const entryJobs: Array<{ id: string; job: ModuleJob }> = []
-    for (const entry of this.ctx.loader.entries()) {
-      const entryUrl = moduleUrls.get(entry.moduleNamespace)
-      if (!entryUrl) continue
-      if (entryUrl === url) {
-        if (!direct.includes(entry.id)) direct.push(entry.id)
-        continue
-      }
-      const job = this.esmJob(entryUrl)
-      if (job) entryJobs.push({ id: entry.id, job })
-    }
-    if (direct.length > 0) return direct
+  /** Whether CommonJS `require.cache` currently holds the given file URL. */
+  private cjsHas(url: string): boolean {
+    if (!url.startsWith('file:')) return false
+    return commonJsCache()[fileURLToPath(url)] !== undefined
+  }
 
-    if (this.esmHas(url) || this.esmHas(url, 'json')) {
-      const owners: string[] = []
-      for (const { id, job } of entryJobs) {
-        if (owners.includes(id)) continue
-        try {
-          const deps = await loadDependencies(job, this.externals)
-          if (deps.has(url)) owners.push(id)
-        } catch {
-          // Ignore partially linked jobs when resolving display targets.
+  /**
+   * Unified reverse-graph ownership planner shared by probe, preview, and apply.
+   * Walks static importers upward from each changed URL so `file:` plugins inside profile
+   * `node_modules` are resolved accurately without pulling in third-party dependencies or host modules.
+   */
+  private async planStashedOwnership(urls: Iterable<string>): Promise<OwnershipPlan> {
+    const list = [...new Set(urls)]
+    const plan: OwnershipPlan = { owned: new Map(), microGen: new Map(), blocked: [] }
+    if (list.length === 0) return plan
+
+    const importers = await this.moduleGraph()
+    const host = new Set([...this.externals, ...await this.hostModules()])
+    const moduleUrls = EntryNamespaces.getModuleUrls(this.internal)
+    const managedEntries = [...this.ctx.loader.entries()]
+    const managedSet = new Set(managedEntries)
+    const entryByUrl = new Map<string, Set<Entry>>()
+    const entryById = new Map<string, Entry>()
+    const entriesByPlugin = new Map<Plugin, Set<Entry>>()
+
+    for (const entry of managedEntries) {
+      entryById.set(entry.id, entry)
+      const entryUrl = moduleUrls.get(entry.moduleNamespace)
+      if (entryUrl) {
+        let bucket = entryByUrl.get(entryUrl)
+        if (!bucket) {
+          bucket = new Set()
+          entryByUrl.set(entryUrl, bucket)
+        }
+        bucket.add(entry)
+      }
+      if (entry.moduleNamespace !== undefined) {
+        const plugin = this.ctx.loader.unwrapExports(entry.moduleNamespace) as Plugin | undefined
+        if (plugin !== undefined) {
+          let bucket = entriesByPlugin.get(plugin)
+          if (!bucket) {
+            bucket = new Set()
+            entriesByPlugin.set(plugin, bucket)
+          }
+          bucket.add(entry)
         }
       }
-      if (owners.length > 0) return owners
     }
 
-    return [this.resolveTargetLabel(url)]
+    const slotBySwappableUrl = new Map<string, GenerationSlot>()
+    for (const slot of this.ctx.kernel.generations.list()) {
+      if (slot.swappableEntryUrl && slot.buildCandidate && slot.ownerEntryId && entryById.has(slot.ownerEntryId)) {
+        slotBySwappableUrl.set(slot.swappableEntryUrl, slot)
+      }
+    }
+
+    for (const url of list) {
+      const affected = new Set<string>([url])
+      for (const mod of affected) {
+        for (const importer of importers.get(mod) ?? []) {
+          affected.add(importer)
+        }
+      }
+
+      if ([...affected].some(mod => host.has(mod))) {
+        plan.blocked.push({ url, reason: 'host-module' })
+        continue
+      }
+
+      // Check whether this change is confined strictly to a registered GenerationSlot's swappable subtree.
+      // Because a stable shell loads `swappableEntryUrl` dynamically, any module ALSO statically imported
+      // by the stable shell (or another Loader entry) reaches `entryByUrl` in `affected` and MUST fall back
+      // to a full plugin reload instead of silently leaving the stable shell stale.
+      const matchedSlots = [...affected]
+        .map(mod => slotBySwappableUrl.get(mod))
+        .filter((slot): slot is GenerationSlot => slot !== undefined)
+      const reachesAnyEntry = [...affected].some(mod => entryByUrl.has(mod))
+      const matchedSlot = matchedSlots.length === 1 ? matchedSlots[0] : undefined
+      if (matchedSlot !== undefined && matchedSlot.ownerEntryId !== undefined && !reachesAnyEntry) {
+        const slot = matchedSlot
+        const ownerEntryId = matchedSlot.ownerEntryId
+        // Evict only modules inside the swappable subtree (up to and including swappableEntryUrl),
+        // never evicting the stable shell entry module itself.
+        const swappableAffected = new Set<string>()
+        const queue = [url]
+        while (queue.length > 0) {
+          const current = queue.shift()
+          if (current === undefined || swappableAffected.has(current)) continue
+          swappableAffected.add(current)
+          if (current === slot.swappableEntryUrl) continue
+          for (const importer of importers.get(current) ?? []) {
+            if (!entryByUrl.has(importer)) queue.push(importer)
+          }
+        }
+        let unit = plan.microGen.get(slot)
+        if (!unit) {
+          unit = { slot, ownerEntryId, urls: new Set(), evicted: new Set() }
+          plan.microGen.set(slot, unit)
+        }
+        unit.urls.add(url)
+        for (const mod of swappableAffected) unit.evicted.add(mod)
+        continue
+      }
+
+      const affectedEntries = new Set<Entry>()
+      const affectedPlugins = new Set<Plugin>()
+      for (const mod of affected) {
+        for (const entry of entryByUrl.get(mod) ?? []) affectedEntries.add(entry)
+        for (const plugin of this.pluginsOf(mod)) {
+          affectedPlugins.add(plugin)
+          for (const entry of entriesByPlugin.get(plugin) ?? []) affectedEntries.add(entry)
+        }
+      }
+
+      // Verify any running plugin exported by an affected module is owned by at least one managed Loader entry.
+      const running = [...affectedPlugins].flatMap(plugin =>
+        [...this.ctx.registry.get(plugin)?.fibers ?? []].map(fiber => ({ plugin, fiber })),
+      )
+      const affectedFibers = new Set(running.map(({ fiber }) => fiber))
+      const ownerOfFiber = (fiber: Fiber): Entry | undefined => {
+        for (let current = fiber; current.uid !== 0; current = current.parent.fiber) {
+          const entry = current.entry
+          if (entry?.fiber?.ctx.fiber === current && managedSet.has(entry) && (affectedFibers.has(current) || affectedEntries.has(entry))) {
+            return entry
+          }
+        }
+        return undefined
+      }
+
+      const unmanagedRunning = running.filter(({ plugin, fiber }) =>
+        ownerOfFiber(fiber) === undefined && (entriesByPlugin.get(plugin)?.size ?? 0) === 0,
+      )
+      if (unmanagedRunning.length > 0) {
+        plan.blocked.push({ url, reason: 'unmanaged-plugin' })
+        continue
+      }
+
+      if (affectedEntries.size === 0) {
+        plan.blocked.push({ url, reason: 'unresolved-owner' })
+        continue
+      }
+
+      plan.owned.set(url, { affected, entries: affectedEntries, plugins: affectedPlugins })
+    }
+
+    return plan
   }
 
   private resolveTargetLabel(url: string): string {
@@ -1063,6 +1635,9 @@ class Hmr extends Service {
     return this.runExclusive(async () => {
       if (!await this.applicationReady) return
       const selectedTargets = new Set(plan.changedTargets)
+      if (plan.fileDigests) {
+        assertFileDigestsMatch(plan.fileDigests, plan.changedTargets)
+      }
       let fullReload = false
       const matchedExternals: string[] = []
       const matchedIncludes: Array<{ target: string; include: Include }> = []
@@ -1070,6 +1645,18 @@ class Hmr extends Service {
       const includes: Include[] = []
       const seenIncludes = new Set<Include>()
       const stashed = new Set<string>()
+      const unselectedPendingUrls = new Set<string>()
+
+      for (const [target, urls] of this.pendingStashedByTarget) {
+        if (!selectedTargets.has(target)) {
+          for (const url of urls) unselectedPendingUrls.add(url)
+        }
+      }
+      for (const [target, urls] of this.pendingExternalsByTarget) {
+        if (!selectedTargets.has(target)) {
+          for (const url of urls) unselectedPendingUrls.add(url)
+        }
+      }
 
       for (const target of selectedTargets) {
         const externals = this.pendingExternalsByTarget.get(target)
@@ -1112,8 +1699,27 @@ class Hmr extends Service {
         await include.refresh()
       }
       if (stashed.size > 0) {
-        for (const url of stashed) this.stashed.add(url)
-        try { await this.partialReload() } finally { this.stashed.clear() }
+        const previousStashed = this.stashed
+        this.stashed = new Set(stashed)
+        try {
+          await this.partialReload({
+            requireReplacement: true,
+            allowedEntryIds: selectedTargets,
+            unselectedPendingUrls,
+            ...(plan.fileDigests ? { approvedFileDigests: plan.fileDigests } : {}),
+          })
+        } finally {
+          this.stashed = previousStashed
+        }
+      } else if (includes.length === 0) {
+        const rejections: HmrReloadRejection[] = [...selectedTargets].map(target => ({
+          url: target,
+          reason: 'no-replacement',
+        }))
+        throw new HmrReloadRejectedError(
+          `HMR in-process reload rejected (fail-closed): no stashed modules or includes matched selected targets (${[...selectedTargets].join(', ')})`,
+          rejections,
+        )
       }
       await this.ctx.loader.await()
 
@@ -1293,7 +1899,8 @@ class Hmr extends Service {
   }
 
   /**
-   * Recompose the profile from its manifest and patch files, replacing running plugins whose loaded files below the
+   * With confirmation enabled, profile HMR is disabled: return `no-hmr` without reading or publishing disk state.
+   * Otherwise recompose the profile from its manifest and patch files, replacing running plugins whose loaded files below the
    * profile directory or its linked package targets changed on disk, and publishing its runtime resolution. Changed
    * modules are evicted and the Loader entries running them stop; app-boot's {@link recomposeProfile} then publishes the
    * resolution, applies the generation, starts the stopped entries with the current files and configuration,
@@ -1309,6 +1916,7 @@ class Hmr extends Service {
     if (this.executing.getStore() !== true) throw new Error('HMR profile reconciliation must run inside runExclusive')
     const profile = this.ownerContext.get('profileContext')
     if (profile === undefined) throw new Error('HMR profile reconciliation requires profileContext')
+    if (this.config.confirmBeforeApply) return { warnings: [], pending: [], restartReason: 'no-hmr' }
     // Entries this recomposition stops start again, and fail it when they cannot.
     const running = [...this.ctx.loader.entries()].filter(entry => entry.fiber?.state === FiberState.ACTIVE)
     // Read while the packages are still on disk, so a removed link's target is known in its real spellings.
@@ -1407,10 +2015,10 @@ export interface ProfileReconciliation {
   /** Loaded modules whose files changed on disk and whose previous code keeps running until a restart. */
   pending: PendingModule[]
   /**
-   * Why every change waits for a restart: `module-comparison` when module caches cannot be inspected or their files
+   * `no-hmr` means profile changes take effect only at startup. Other reasons: `module-comparison` when module caches cannot be inspected or their files
    * compared, even when no URLs are known; `package-moved` when the runtime resolution cannot publish a moved package.
    */
-  restartReason?: 'module-comparison' | 'package-moved'
+  restartReason?: 'module-comparison' | 'package-moved' | 'no-hmr'
 }
 
 /** A changed module that loads only after a restart. */
@@ -1431,8 +2039,11 @@ function namespaceOf(job: ModuleJob | undefined): unknown {
   if (job?.module === undefined) return undefined
   // A module whose evaluation threw keeps a namespace whose bindings were never initialized. `getStatus()` exists on
   // ModuleWrap in every supported Node version, like the other loader internals HMR reads.
-  const status: unknown = Reflect.apply(Reflect.get(job.module, 'getStatus') as () => number, job.module, [])
-  if (status === MODULE_ERRORED) return undefined
+  const getStatus: unknown = Reflect.get(job.module, 'getStatus')
+  if (typeof getStatus === 'function') {
+    const status: unknown = Reflect.apply(getStatus as () => number, job.module, [])
+    if (status === MODULE_ERRORED) return undefined
+  }
   try {
     return job.module.getNamespace()
   /* v8 ignore start -- a cached module still linking in a concurrent import has no namespace yet; tests cannot hold an import there */
@@ -1461,10 +2072,19 @@ function commonJsCache(): NodeJS.Dict<NodeJS.Module> {
   return (cache ?? {}) as NodeJS.Dict<NodeJS.Module>
 }
 
-/** Every module job in the loader cache; Node's `LoadCache` maps each URL to per-type jobs. */
+/** Every module job in the loader cache; handles both real Node `LoadCache` entries and test Map mocks. */
 function* moduleJobs(internal: ModuleLoader): Generator<ModuleJob> {
-  for (const value of Map.prototype.values.call(internal.loadCache) as Iterable<Partial<Record<string, ModuleJob>>>) {
-    yield* Object.values(value).filter(job => job !== undefined)
+  for (const value of Map.prototype.values.call(internal.loadCache) as Iterable<unknown>) {
+    if (!value || typeof value !== 'object') continue
+    if ('url' in value && 'linked' in value) {
+      yield value as ModuleJob
+      continue
+    }
+    for (const job of Object.values(value as Record<string, unknown>)) {
+      if (job && typeof job === 'object' && 'url' in job && 'linked' in job) {
+        yield job as ModuleJob
+      }
+    }
   }
 }
 

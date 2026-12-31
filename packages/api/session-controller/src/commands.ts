@@ -121,41 +121,44 @@ export class SessionCommandController {
     if (request.workspaceId !== undefined && request.cwd !== undefined) {
       throw new RemoteError('gateway/bad-request', 'session.create accepts workspaceId or cwd, not both', {})
     }
-    let workspace: Workspace | undefined
-    if (request.workspaceId !== undefined) {
-      workspace = this.ctx.workspaceRegistry.get(request.workspaceId)
-      if (workspace === undefined) {
-        throw new RemoteError('workspace/not-found', `workspace "${request.workspaceId}" not found`, {
-          workspaceId: request.workspaceId,
-        })
+    return this.withSessionAdmissionLease('create', async (trackSession) => {
+      let workspace: Workspace | undefined
+      if (request.workspaceId !== undefined) {
+        workspace = this.ctx.workspaceRegistry.get(request.workspaceId)
+        if (workspace === undefined) {
+          throw new RemoteError('workspace/not-found', `workspace "${request.workspaceId}" not found`, {
+            workspaceId: request.workspaceId,
+          })
+        }
       }
-    }
-    const cwd = workspace?.path ?? request.cwd ?? this.defaultCwd
-    let created: ApiSessionCreated
-    try {
-      created = await this.agents.createSession({
-        ...(request.sessionId === undefined ? {} : { sessionId: request.sessionId }),
-        cwd,
-        ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
-        reusable: sessionId => !this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
-          && (workspace === undefined || workspace.sessionIds.includes(sessionId)),
-      })
-    } catch (error) {
-      this.rejectCreation(error)
-    }
-    const sessionId = created.agent.id
-    if (workspace !== undefined) {
+      const cwd = workspace?.path ?? request.cwd ?? this.defaultCwd
+      let created: ApiSessionCreated
       try {
-        await workspace.attachSession(sessionId)
+        created = await this.agents.createSession({
+          ...(request.sessionId === undefined ? {} : { sessionId: request.sessionId }),
+          cwd,
+          ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
+          reusable: sessionId => !this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
+            && (workspace === undefined || workspace.sessionIds.includes(sessionId)),
+        })
       } catch (error) {
-        throw new RemoteError(
-          'session/workspace-attach-failed',
-          `session "${sessionId}" was created but could not attach to workspace "${workspace.id}": ${String(error)}`,
-          { sessionId, workspaceId: workspace.id },
-        )
+        this.rejectCreation(error)
       }
-    }
-    return { sessionId, ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }) }
+      const sessionId = created.agent.id
+      trackSession(sessionId)
+      if (workspace !== undefined) {
+        try {
+          await workspace.attachSession(sessionId)
+        } catch (error) {
+          throw new RemoteError(
+            'session/workspace-attach-failed',
+            `session "${sessionId}" was created but could not attach to workspace "${workspace.id}": ${String(error)}`,
+            { sessionId, workspaceId: workspace.id },
+          )
+        }
+      }
+      return { sessionId, ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }) }
+    })
   }
 
   /**
@@ -234,81 +237,84 @@ export class SessionCommandController {
     } catch {
       throw new RemoteError('gateway/bad-request', 'atSeq must be a non-negative safe integer', {})
     }
-    let observed: SessionObservation
-    try {
-      observed = await this.ctx.sessionQuery.observeSession(request.sessionId)
-    } catch (error) {
-      if (error instanceof SessionQueryError
-        && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
-        throw new RemoteError('session/not-found', `session "${request.sessionId}" not found`, {
-          sessionId: request.sessionId,
-        })
-      }
-      throw new RemoteError(
-        'gateway/internal',
-        `fork source unavailable for session "${request.sessionId}": ${String(error)}`,
-        {},
-      )
-    }
-    using source = observed
-    const boundary = atSeq ?? latestCompletedPrefixBoundary(source.events)
-    if (boundary === undefined || source.events[boundary]?.seq !== boundary) {
-      throw new RemoteError(
-        'session/fork-unavailable',
-        request.atSeq === undefined
-          ? `session "${request.sessionId}" has no completed turn to fork from`
-          : `event ${String(request.atSeq)} does not exist in session "${request.sessionId}" (last seq: ${String(source.events.at(-1)?.seq ?? 'none')})`,
-        { sessionId: request.sessionId },
-      )
-    }
-    const seed = buildForkSeed(source.events, boundary)
-    let workspace: Workspace | undefined
-    try {
-      workspace = await this.forkWorkspace(source.header)
-    } catch (error) {
-      throw new RemoteError(
-        'gateway/internal',
-        `failed to resolve fork workspace for session "${request.sessionId}": ${String(error)}`,
-        {},
-      )
-    }
-    const childId = brandString<SessionId>(`session-${randomUUID()}`)
-    const composition = await this.agents.composeAgent(this.agents.presetForObservation(source))
-    try {
-      const { provider, model } = this.ctx.agentDefaultModel.currentSelection()
-      await this.ctx.agents.create({
-        sessionId: childId,
-        seed,
-        inheritedEventCount: SessionLogOffset(boundary + 1),
-        meta: {
-          ...(source.header.cwd === undefined ? {} : { cwd: source.header.cwd }),
-          isSeeded: true,
-          ...(composition.agentPreset === undefined
-            ? {}
-            : { agentPreset: composition.agentPreset }),
-        },
-        agentOptions: { provider, model },
-        setup: composition.setup,
-      })
-    } catch (error) {
-      throw new RemoteError(
-        'gateway/internal',
-        `failed to fork session "${request.sessionId}": ${String(error)}`,
-        {},
-      )
-    }
-    if (workspace !== undefined) {
+    return this.withSessionAdmissionLease('fork', async (trackSession) => {
+      let observed: SessionObservation
       try {
-        await workspace.attachSession(childId)
+        observed = await this.ctx.sessionQuery.observeSession(request.sessionId)
       } catch (error) {
+        if (error instanceof SessionQueryError
+          && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
+          throw new RemoteError('session/not-found', `session "${request.sessionId}" not found`, {
+            sessionId: request.sessionId,
+          })
+        }
         throw new RemoteError(
-          'session/workspace-attach-failed',
-          `session "${childId}" was forked but could not attach to workspace "${workspace.id}": ${String(error)}`,
-          { sessionId: childId, workspaceId: workspace.id },
+          'gateway/internal',
+          `fork source unavailable for session "${request.sessionId}": ${String(error)}`,
+          {},
         )
       }
-    }
-    return { sessionId: childId }
+      using source = observed
+      const boundary = atSeq ?? latestCompletedPrefixBoundary(source.events)
+      if (boundary === undefined || source.events[boundary]?.seq !== boundary) {
+        throw new RemoteError(
+          'session/fork-unavailable',
+          request.atSeq === undefined
+            ? `session "${request.sessionId}" has no completed turn to fork from`
+            : `event ${String(request.atSeq)} does not exist in session "${request.sessionId}" (last seq: ${String(source.events.at(-1)?.seq ?? 'none')})`,
+          { sessionId: request.sessionId },
+        )
+      }
+      const seed = buildForkSeed(source.events, boundary)
+      let workspace: Workspace | undefined
+      try {
+        workspace = await this.forkWorkspace(source.header)
+      } catch (error) {
+        throw new RemoteError(
+          'gateway/internal',
+          `failed to resolve fork workspace for session "${request.sessionId}": ${String(error)}`,
+          {},
+        )
+      }
+      const childId = brandString<SessionId>(`session-${randomUUID()}`)
+      trackSession(childId)
+      const composition = await this.agents.composeAgent(this.agents.presetForObservation(source))
+      try {
+        const { provider, model } = this.ctx.agentDefaultModel.currentSelection()
+        await this.ctx.agents.create({
+          sessionId: childId,
+          seed,
+          inheritedEventCount: SessionLogOffset(boundary + 1),
+          meta: {
+            ...(source.header.cwd === undefined ? {} : { cwd: source.header.cwd }),
+            isSeeded: true,
+            ...(composition.agentPreset === undefined
+              ? {}
+              : { agentPreset: composition.agentPreset }),
+          },
+          agentOptions: { provider, model },
+          setup: composition.setup,
+        })
+      } catch (error) {
+        throw new RemoteError(
+          'gateway/internal',
+          `failed to fork session "${request.sessionId}": ${String(error)}`,
+          {},
+        )
+      }
+      if (workspace !== undefined) {
+        try {
+          await workspace.attachSession(childId)
+        } catch (error) {
+          throw new RemoteError(
+            'session/workspace-attach-failed',
+            `session "${childId}" was forked but could not attach to workspace "${workspace.id}": ${String(error)}`,
+            { sessionId: childId, workspaceId: workspace.id },
+          )
+        }
+      }
+      return { sessionId: childId }
+    })
   }
 
   /**
@@ -319,6 +325,15 @@ export class SessionCommandController {
    * @returns acknowledgement that the Agent accepted the prompt.
    */
   async prompt(request: SessionPromptRequest, source: MessageSource): Promise<SessionPromptValue> {
+    const releaseActivity = this.ctx.agents.retainActivity?.(request.sessionId)
+    try {
+      return await this.admitPrompt(request, source)
+    } finally {
+      releaseActivity?.()
+    }
+  }
+
+  private async admitPrompt(request: SessionPromptRequest, source: MessageSource): Promise<SessionPromptValue> {
     const agent = await this.resolveAgent(request.sessionId)
     if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
     if (request.content.length === 0) {
@@ -537,6 +552,56 @@ export class SessionCommandController {
     }
     agent.cancel({ kind: 'user' }, { keepInbox: true })
     return { accepted: true }
+  }
+
+  private async withSessionAdmissionLease<T>(
+    operation: 'create' | 'fork',
+    run: (trackSession: (sessionId: SessionId) => void) => Promise<T>,
+  ): Promise<T> {
+    this.assertWritableGeneration(operation)
+    const g = globalThis as Record<PropertyKey, unknown>
+    let waiters = g[Symbol.for('dsh.kernel.admissionWaiters')] as Set<Promise<unknown>> | undefined
+    if (!(waiters instanceof Set)) {
+      waiters = new Set<Promise<unknown>>()
+      g[Symbol.for('dsh.kernel.admissionWaiters')] = waiters
+    }
+    let pendingSessions = g[Symbol.for('dsh.kernel.pendingAdmissionSessions')] as Map<string, number> | undefined
+    if (!(pendingSessions instanceof Map)) {
+      pendingSessions = new Map<string, number>()
+      g[Symbol.for('dsh.kernel.pendingAdmissionSessions')] = pendingSessions
+    }
+    const tracked: string[] = []
+    const trackSession = (sessionId: SessionId): void => {
+      tracked.push(sessionId)
+      pendingSessions.set(sessionId, (pendingSessions.get(sessionId) ?? 0) + 1)
+    }
+    const deferred = Promise.withResolvers<void>()
+    waiters.add(deferred.promise)
+    try {
+      return await run(trackSession)
+    } finally {
+      for (const sessionId of tracked) {
+        const next = (pendingSessions.get(sessionId) ?? 1) - 1
+        if (next <= 0) pendingSessions.delete(sessionId)
+        else pendingSessions.set(sessionId, next)
+      }
+      waiters.delete(deferred.promise)
+      deferred.resolve()
+    }
+  }
+
+  private assertWritableGeneration(operation: 'create' | 'fork'): void {
+    const g = globalThis as Record<PropertyKey, unknown>
+    const draining = (this.ctx.get('kernel') as { isDraining?: boolean } | undefined)?.isDraining === true
+      || g[Symbol.for('dsh.kernel.draining')] === true
+      || g[Symbol.for('dsh.kernel.closingAdmissions')] === true
+    if (draining) {
+      throw new RemoteError(
+        'session/host-draining',
+        'Server is finishing an update; please retry in a moment.',
+        { operation },
+      )
+    }
   }
 
   private async resolveAgent(sessionId: SessionId): Promise<Agent> {

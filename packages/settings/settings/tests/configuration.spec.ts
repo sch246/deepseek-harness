@@ -354,3 +354,14 @@ it('describes an entry whose required field only the profile supplies, and repor
   const failures = (): unknown[] => restored.logger.buffer.filter(message => message.type === 'error').map((message): unknown => message.args[0])
   await vi.waitFor(() => { expect(failures()).toContainEqual(expect.objectContaining({ message: 'refresh failed' })) })
 })
+
+it('edits live settings without importing a staged home patch', async () => {
+  const { ctx, home, profile } = await fixture({ confirmBeforeApply: true })
+  await ctx.settings.update('first', { count: 5 })
+  await ctx.settings.update('first', { count: 6 })
+  const saved = readFileSync(profile.patchPath, 'utf8')
+  writeFileSync(join(home, 'cordis.patch.yml'), JSON.stringify([{ id: 'default-model', config: { provider: 'test', model: 'staged' } }]))
+  await expect(ctx.settings.update('first', { count: 7 })).rejects.toThrow('Profile changed on disk')
+  expect(ctx.agentDefaultModel.currentSelection().model).toBe('original')
+  expect(readFileSync(profile.patchPath, 'utf8')).toBe(saved)
+})

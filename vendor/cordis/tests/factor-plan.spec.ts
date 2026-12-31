@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   Context,
+  TransitionDigestMismatchError,
   type PendingChangeEvent,
   type ShellRebootCheckpoint,
 } from '../src/index.ts'
@@ -261,4 +262,92 @@ describe('FactorTransitionPlanner (order independence, pending ledger, apply & 2
     expect(appliedPlans).toEqual([['plugin-tools'], ['plugin-alpha']])
     expect(ctx.kernel.getPendingChanges().map(r => r.target)).toEqual(['@deepseek-ai/dsh-app-boot'])
   })
+
+  it('binds content digests into change ids and plan ids, rejects stale plans on same-path mutation, and keeps B pending when approving A', async () => {
+    const ctx = new Context()
+    const applied: string[][] = []
+
+    const evtA1 = ctx.kernel.recordPendingChange({
+      target: 'plugin-a',
+      source: 'hmr',
+      files: ['file:///tmp/a.mjs'],
+      fileDigests: { 'file:///tmp/a.mjs': 'aaaa1111' },
+    })
+    const recA1 = evtA1.pendingChanges[0]!
+    const planA1 = evtA1.plan!
+    expect(recA1.contentDigest).toMatch(/^[0-9a-f]{64}$/)
+    expect(planA1.contentDigest).toBe(recA1.contentDigest)
+    expect(planA1.fileDigests).toEqual({ 'file:///tmp/a.mjs': 'aaaa1111' })
+    expect(planA1.selectedChangeIds).toEqual([recA1.id])
+
+    // Adding unrelated plugin B does not invalidate approving planA1 and must not pull B in
+    const evtAB1 = ctx.kernel.recordPendingChange({
+      target: 'plugin-b',
+      source: 'hmr',
+      files: ['file:///tmp/b.mjs'],
+      fileDigests: { 'file:///tmp/b.mjs': 'bbbb1111' },
+    })
+    const recB1 = evtAB1.pendingChanges.find(c => c.target === 'plugin-b')!
+    const planAB1 = evtAB1.plan!
+    expect(planAB1.planId).not.toBe(planA1.planId)
+
+    // Same-path content change on A mints a new change id, contentDigest, and planId
+    const evtAB2 = ctx.kernel.recordPendingChange({
+      target: 'plugin-a',
+      source: 'hmr',
+      files: ['file:///tmp/a.mjs'],
+      fileDigests: { 'file:///tmp/a.mjs': 'aaaa2222' },
+    })
+    const recA2 = evtAB2.pendingChanges.find(c => c.target === 'plugin-a')!
+    expect(recA2.id).not.toBe(recA1.id)
+    expect(recA2.contentDigest).not.toBe(recA1.contentDigest)
+    expect(evtAB2.plan!.planId).not.toBe(planAB1.planId)
+
+    // Old planA1, old planAB1, old recA1.id, and mixed planAB1 + recA2.id MUST all reject
+    await expect(ctx.kernel.applyTransition(planA1.planId, {
+      executor: (plan) => { applied.push([...plan.changedTargets]) },
+    })).rejects.toThrow(TransitionDigestMismatchError)
+
+    await expect(ctx.kernel.applyTransition(planAB1.planId, {
+      executor: (plan) => { applied.push([...plan.changedTargets]) },
+    })).rejects.toThrow(TransitionDigestMismatchError)
+
+    await expect(ctx.kernel.applyTransition('', {
+      selectedChangeIds: [recA1.id],
+      executor: (plan) => { applied.push([...plan.changedTargets]) },
+    })).rejects.toThrow('unknown pending change selection')
+
+    await expect(ctx.kernel.applyTransition(planAB1.planId, {
+      selectedChangeIds: [recA2.id],
+      executor: (plan) => { applied.push([...plan.changedTargets]) },
+    })).rejects.toThrow(TransitionDigestMismatchError)
+
+    expect(applied).toEqual([])
+
+    // Fresh plan for A@aaaa2222 only applies A and leaves B@bbbb1111 pending with its original digest
+    const planA2 = ctx.kernel.planPendingSubset([recA2.id])
+    const res = await ctx.kernel.applyTransition(planA2.planId, {
+      executor: (plan) => { applied.push([...plan.changedTargets]) },
+    })
+    expect(res.status).toBe('applied')
+    expect(applied).toEqual([['plugin-a']])
+    const remaining = ctx.kernel.getPendingChanges()
+    expect(remaining).toHaveLength(1)
+    expect(remaining[0]!.id).toBe(recB1.id)
+    expect(remaining[0]!.fileDigests).toEqual({ 'file:///tmp/b.mjs': 'bbbb1111' })
+    expect(ctx.kernel.getPendingPlan()?.fileDigests).toEqual({ 'file:///tmp/b.mjs': 'bbbb1111' })
+  })
+})
+
+it('preserves a newer revision recorded during activation and rejects replay after consumption', async () => {
+  const ctx = new Context()
+  const record = (digest: string) => ctx.kernel.recordPendingChange({
+    target: 'leaf', files: ['leaf.js'], fileDigests: { 'leaf.js': digest },
+  }).plan!
+  const first = record('one')
+  await ctx.kernel.applyTransition(first.planId, { executor: async () => { record('two') } })
+  const second = ctx.kernel.getPendingPlan()!
+  expect(second.fileDigests).toEqual({ 'leaf.js': 'two' })
+  await ctx.kernel.applyTransition(second.planId, { executor: async () => {} })
+  await expect(ctx.kernel.applyTransition(second.planId)).rejects.toThrow('expired')
 })

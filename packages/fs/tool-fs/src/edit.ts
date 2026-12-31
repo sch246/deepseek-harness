@@ -5,12 +5,12 @@
  * @module @deepseek-ai/dsh-tool-fs/src/edit
  */
 
-import { fileFields, filePathOf } from './file-path.ts'
+import { fileFields, filePathOf, optionalFilePath } from './file-path.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { ToolArgsError, defineTool } from '@deepseek-ai/dsh-tools'
 import type { DiffCallView, DiffResultView, ToolResult } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-fs'
-import { computeHunkDiffs, diffsFromMeta } from './diff.ts'
+import { computeHunkDiffs, diffsFromMeta, formatMutationWindow } from './diff.ts'
 import { remediateFsError } from './error.ts'
 import { mutationResult } from './mutation-result.ts'
 import { sessionResolveOptions } from './session-cwd.ts'
@@ -64,10 +64,13 @@ export function parseEditArgs(args: { path?: string; file_path?: string; old_str
  * @param replaceAll - selects the all-occurrences wording over the single-replacement one.
  * @returns the confirmation sentence the model sees as the tool result.
  */
-export function formatEditOutput(displayPath: string, replaceAll: boolean): string {
-  return replaceAll
+export function formatEditOutput(displayPath: string, replaceAll: boolean, before?: string, after?: string): string {
+  const header = replaceAll
     ? `The file ${displayPath} has been updated. All occurrences were successfully replaced.`
     : `The file ${displayPath} has been updated successfully.`
+  if (before === undefined || after === undefined) return header
+  const preview = formatMutationWindow(before, after)
+  return preview ? `${header}\n\n${preview}` : header
 }
 
 /**
@@ -106,7 +109,7 @@ export function applyEditTool(ctx: Context, sandbox: FsSandboxController): void 
       },
       render: (args, value) => [{
         type: 'text',
-        text: formatEditOutput(value.path, args.replace_all ?? false),
+        text: formatEditOutput(value.path, args.replace_all ?? false, value.before, value.after),
       }],
       presentationMeta: (_args, value) => ({
         path: value.path,
@@ -148,11 +151,12 @@ export function applyEditTool(ctx: Context, sandbox: FsSandboxController): void 
     // from the call args. `oldText: old_string || null` matches claude-agent-acp's Edit arm;
     // new_string is a required arg here, so it maps straight to newText.
     presentCall(args): DiffCallView {
+      const path = optionalFilePath(args) ?? ''
       return {
         card: 'diff',
-        title: `Edit ${(args.path ?? args.file_path ?? '')}`,
-        diffs: [{ path: (args.path ?? args.file_path ?? ''), oldText: args.old_string || null, newText: args.new_string }],
-        locations: [{ path: (args.path ?? args.file_path ?? '') }],
+        title: `Edit ${path}`,
+        diffs: [{ path, oldText: args.old_string || null, newText: args.new_string }],
+        locations: [{ path }],
       }
     },
     // Applied metadata replaces the call-time snippet; errors or malformed replay metadata use
@@ -161,7 +165,7 @@ export function applyEditTool(ctx: Context, sandbox: FsSandboxController): void 
       if (result.isError) return undefined
       const diffs = diffsFromMeta(result.meta)
       if (diffs === undefined) return undefined
-      return { card: 'diff', title: `Edit ${(args.path ?? args.file_path ?? '')}`, diffs }
+      return { card: 'diff', title: `Edit ${(optionalFilePath(args) ?? '')}`, diffs }
     },
   }))
 }
