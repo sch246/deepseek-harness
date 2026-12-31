@@ -11,6 +11,7 @@ import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
 import { SessionId as toSessionId, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionActivity } from '@deepseek-ai/dsh-workspace'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
+import { ScheduleCoordinator } from './coordinator.ts'
 import { ScheduleRuntime, type ScheduleRuntimeLimits } from './runtime.ts'
 import { scheduleDomain, scheduleTaskSchema, type ScheduleTask } from './storage.ts'
 import { deliveryHistoryPage } from './delivery-history.ts'
@@ -232,7 +233,8 @@ export class ScheduleService extends TypertRemoteService {
 
   /** Resolved retention and admission limits shared with the runtime that appends acknowledgments. */
   private readonly limits: ScheduleRuntimeLimits
-  private readonly ready: Promise<Domain<typeof scheduleDomain>>
+  private readonly coordinator: ScheduleCoordinator | undefined
+  private domain!: Domain<typeof scheduleDomain>
   private readonly initialized: PromiseLike<unknown>
   private chain: Promise<unknown> = Promise.resolve()
   private notifications: Promise<void> = Promise.resolve()
@@ -265,46 +267,31 @@ export class ScheduleService extends TypertRemoteService {
       },
       newSessionIntervalMs: (config.newSessionIntervalSeconds ?? DEFAULT_NEW_SESSION_INTERVAL_SECONDS) * 1_000,
     }
-    this.ready = ctx.storageDomain.open(scheduleDomain).then(async (domain) => {
-      try {
-        for (const [key, task] of domain.table('tasks').entries()) {
-          if (key !== task.record.id) {
-            throw new Error(`schedule: stored task key "${key}" differs from record id "${task.record.id}"`)
-          }
-        }
-      } catch (error: unknown) {
-        // The open failure is the actionable error; a rejecting close must not replace it.
-        try {
-          await domain.close()
-        } catch (closeError: unknown) {
-          ctx.logger.warn(`schedule: closing the domain after an open failure failed: ${String(closeError)}`)
-        }
-        throw error
-      }
-      return domain
-    })
+    const profile: { readonly home: string } | undefined = ctx.get('profileContext')
+    this.coordinator = profile === undefined ? undefined : new ScheduleCoordinator(profile.home)
     this.initialized = ctx.effect(async () => {
-      const domain = await this.ready
+      this.domain = await this.openDomain()
+      let rescan: ReturnType<typeof setInterval> | undefined
       let cleanup: () => Promise<void>
       try {
         cleanup = ctx.effect(() => async () => {
           this.stopping = true
+          clearInterval(rescan)
           await this.runtime?.dispose()
           await this.chain // The chain contains failures after returning them to their callers.
           await this.notifications // Each notice contains its own delivery failure.
-          await domain.close()
+          await this.domain.close()
         })
       } catch (error) {
         this.stopping = true
-        await domain.close()
+        await this.domain.close()
         throw error
       }
-      const tasks = domain.table('tasks')
       this.runtime = new ScheduleRuntime(ctx,
-        () => [...tasks.entries()].map(([, task]) => task),
+        () => [...this.domain.table('tasks').entries()].map(([, task]) => task),
         work => this.serialize(work),
         async (task) => {
-          await tasks.put(task.record.id, scheduleTaskSchema.parse(task))
+          await this.domain.table('tasks').put(task.record.id, scheduleTaskSchema.parse(task))
           this.emitChanged()
         },
         () => { this.emitChanged() },
@@ -312,13 +299,19 @@ export class ScheduleService extends TypertRemoteService {
         (sessionId) => {
           if (this.resolveWebAgent === undefined) throw new Error('schedule: no Session activation provider')
           return this.resolveWebAgent(sessionId)
-        })
+        }, this.coordinator)
       this.runtime.requestDrive()
-      const disposeDraining = ctx.kernel?.onDraining?.(() => {
+      // A peer can create an earlier task and exit without waking any of our local timers.
+      if (this.coordinator !== undefined) {
+        rescan = setInterval(() => this.runtime?.requestDrive(), 15_000)
+        rescan.unref()
+      }
+      const disposeDraining = ctx.kernel.onDraining(() => {
+        clearInterval(rescan)
         void this.runtime?.dispose()
       })
       return async () => {
-        disposeDraining?.()
+        disposeDraining()
         await cleanup()
       }
     })
@@ -328,7 +321,7 @@ export class ScheduleService extends TypertRemoteService {
     // rows instead of letting them deliver into a closed Session.
     ctx.effect(() => {
       const activity = ctx.on('workspace/session-activity', async ({ sessionId }, next) => {
-        const active = activeSessionTasks(await this.getDomain(), sessionId)
+        const active = await this.readDomain(domain => activeSessionTasks(domain, sessionId))
         const rest = await next()
         if (active.length === 0) return rest
         const own: SessionActivity = {
@@ -455,7 +448,7 @@ export class ScheduleService extends TypertRemoteService {
    */
   @Remote('view')
   async view(request: ScheduleViewRequest): Promise<ScheduleViewResult> {
-    const task = (await this.getDomain()).table('tasks').get(request.id)
+    const task = await this.readDomain(domain => domain.table('tasks').get(request.id))
     return task === undefined ? { id: request.id, code: 'schedule_not_found' } : this.entry(task)
   }
 
@@ -468,7 +461,7 @@ export class ScheduleService extends TypertRemoteService {
     if (!Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > 100) {
       throw new ScheduleInputError('invalid_rule', 'Delivery history limit must be a safe integer from 1 through 100.')
     }
-    const task = (await this.getDomain()).table('tasks').get(request.id)
+    const task = await this.readDomain(domain => domain.table('tasks').get(request.id))
     return task === undefined
       ? { id: request.id, code: 'schedule_not_found' }
       : deliveryHistoryPage(task, request, this.limits.retention)
@@ -579,6 +572,7 @@ export class ScheduleService extends TypertRemoteService {
       }
       if (request.action === 'delete') {
         await tasks.delete(request.id)
+        this.coordinator?.forget(request.id)
         this.emitChanged()
         this.runtime?.requestDrive()
         this.queueNotification(current, actorSessionId, 'deleted')
@@ -615,9 +609,35 @@ export class ScheduleService extends TypertRemoteService {
     }
   }
 
+  private openDomain(): Promise<Domain<typeof scheduleDomain>> {
+    return this.ctx.storageDomain.open(scheduleDomain).then(async (domain) => {
+      try {
+        for (const [key, task] of domain.table('tasks').entries()) {
+          if (key !== task.record.id) {
+            throw new Error(`schedule: stored task key "${key}" differs from record id "${task.record.id}"`)
+          }
+        }
+      } catch (error: unknown) {
+        // The open failure is the actionable error; a rejecting close must not replace it.
+        try {
+          await domain.close()
+        } catch (closeError: unknown) {
+          this.ctx.logger.warn(`schedule: closing the domain after an open failure failed: ${String(closeError)}`)
+        }
+        throw error
+      }
+      return domain
+    })
+  }
+
   private async getDomain(): Promise<Domain<typeof scheduleDomain>> {
     await this.initialized
-    return this.ready
+    return this.domain
+  }
+
+  private async readDomain<T>(read: (domain: Domain<typeof scheduleDomain>) => T): Promise<T> {
+    if (this.coordinator === undefined) return read(await this.getDomain())
+    return this.serialize(() => Promise.resolve(read(this.domain)))
   }
 
   /**
@@ -687,7 +707,7 @@ export class ScheduleService extends TypertRemoteService {
 
   /** Every stored task as a catalog entry, in {@link compareEntries} order. */
   private async entries(): Promise<ScheduleCatalogEntry[]> {
-    return [...(await this.getDomain()).table('tasks').entries()].map(([, task]) => this.entry(task)).sort(compareEntries)
+    return this.readDomain(domain => [...domain.table('tasks').entries()].map(([, task]) => this.entry(task)).sort(compareEntries))
   }
 
   private entry(task: ScheduleTask): ScheduleCatalogEntry {
@@ -794,13 +814,22 @@ export class ScheduleService extends TypertRemoteService {
     }
     // Rows enumerated in this slot are present, so a non-empty batch always removed rows.
     this.emitChanged()
+    for (const id of ids) this.coordinator?.forget(id)
     if (rearm) this.runtime?.requestDrive()
     return removed
   }
 
   private serialize<T>(work: () => Promise<T>): Promise<T> {
     if (this.stopping) return Promise.reject(new Error('Schedule service is stopping'))
-    const pending = this.chain.then(work)
+    const coordinator = this.coordinator
+    const pending = this.chain.then(coordinator === undefined ? work : () => coordinator.run(async () => {
+      // Both the domain and the whole-file JSON unit cache their open snapshot. Reopen under the lock,
+      // including after a failed reload; never let a stale handle publish the complete task file.
+      await this.initialized
+      await this.domain.close()
+      this.domain = await this.openDomain()
+      return work()
+    }, () => this.stopping))
     this.chain = pending.catch(() => undefined) // Preserve FIFO progress after the caller receives the failure.
     return pending
   }

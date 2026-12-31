@@ -21,6 +21,7 @@ import {
 } from './domain.ts'
 import { formatScheduleLocalTime } from './domain.ts'
 import { appendDelivery } from './delivery-history.ts'
+import type { ScheduleCoordinator } from './coordinator.ts'
 import type { ScheduleTask } from './storage.ts'
 import type { DeliveryRetentionBounds, ScheduleDeliveryReceipt, ScheduleId, ScheduleSessionCreateSpec } from './types.ts'
 
@@ -79,6 +80,7 @@ export class ScheduleRuntime {
    * @param changed - Publish a change that has no task write, such as an execution reaching whole-agent idle.
    * @param limits - Resolved retention and new-Session admission limits.
    * @param resolveAgent - Host fallback after embedding activation handlers delegate.
+   * @param coordinator - Profile Hosts journal timed messages while holding the shared home lock.
    */
   constructor(
     private readonly ctx: Context,
@@ -88,6 +90,7 @@ export class ScheduleRuntime {
     private readonly changed: () => void,
     private readonly limits: ScheduleRuntimeLimits,
     private readonly resolveAgent: (sessionId: SessionIdType) => Promise<Agent>,
+    private readonly coordinator?: ScheduleCoordinator,
   ) {}
 
   /**
@@ -245,10 +248,15 @@ export class ScheduleRuntime {
       const first = admitted[0]
       if (first === undefined) return []
       const target = await this.resolveTarget(first)
+      const remaining: ScheduleTask[] = []
+      for (const task of admitted) {
+        if (await this.recoverAttempt(task, target)) committed.add(task.record.id)
+        else remaining.push(task)
+      }
       if (this.stopping) return []
       const now = Date.now()
       // Session restoration can span a wall-clock rollback; future members keep their timer obligation.
-      admitted = admitted.filter(member => Date.parse(member.record.scheduledAt) <= now)
+      admitted = remaining.filter(member => Date.parse(member.record.scheduledAt) <= now)
       const deliveries = admitted.map(task => ({
         task, occurrence: isRecurringScheduleRecord(task.record)
           ? resolveRecurringOccurrence(task.record, now) : { occurrenceAt: task.record.scheduledAt },
@@ -261,7 +269,11 @@ export class ScheduleRuntime {
         })))
         : renderReminderFraming({ ...single.task.record, scheduledAt: single.occurrence.occurrenceAt })
       const held = deliveries.filter(({ task }) => task.target.kind !== 'new').map(({ task }) => task.record.id)
-      const sent = await this.send(target.agent, text, held)
+      const sent = await this.send(target.agent, text, held, (messageId) => {
+        for (const { task, occurrence } of deliveries) {
+          this.coordinator?.prepare(task.record.id, task.record.scheduledAt, target.sessionId, occurrence.occurrenceAt, messageId)
+        }
+      })
       try {
         for (const { task, occurrence } of deliveries) {
           await this.commit(this.advanced(task, occurrence, {
@@ -269,6 +281,7 @@ export class ScheduleRuntime {
             targetSessionId: target.sessionId,
           }))
           committed.add(task.record.id)
+          this.coordinator?.forget(task.record.id)
         }
       } finally {
         this.settle(held, committed, sent.execution)
@@ -282,6 +295,27 @@ export class ScheduleRuntime {
       this.ctx.logger.warn(`schedule: reminders ${JSON.stringify(ids)} were not acknowledged: ${String(error)}`)
       return pending.filter(member => Date.parse(member.record.scheduledAt) <= failedAt).map(member => member.record.id)
     }
+  }
+
+  /** An interrupted flush may already have appended the message. Only that inbox event proves admission. */
+  private async recoverAttempt(task: ScheduleTask, target: DeliveryTarget): Promise<boolean> {
+    const attempt = this.coordinator?.attempt(task, target.sessionId)
+    if (attempt === undefined) return false
+    if (!await this.ctx.sessions.flush(target.agent.session)) throw new Error('Session did not acknowledge the interrupted reminder')
+    await using stored = await this.ctx.sessionPersistence.open(target.sessionId, 'read')
+    const found = (await stored.read()).events.some(event => event.type === 'agent/inbox/spliced'
+      && event.data.inserted.some(message => message.id === attempt.messageId))
+    if (!found) return false
+    const occurrence = isRecurringScheduleRecord(task.record)
+      ? resolveRecurringOccurrence(task.record, Date.parse(attempt.occurrenceAt)) : { occurrenceAt: attempt.occurrenceAt }
+    const advanced = this.advanced(task, occurrence, {
+      scheduledAt: occurrence.occurrenceAt, deliveredAt: new Date().toISOString(), messageId: attempt.messageId,
+      targetSessionId: target.sessionId,
+    })
+    await this.commit(advanced)
+    this.coordinator?.forget(task.record.id)
+    await this.recoverOutstandingExecution(advanced)
+    return true
   }
 
   /** Earliest wall-clock instant at which this task may admit another delivery. */
@@ -349,8 +383,11 @@ export class ScheduleRuntime {
    * Enqueue one reminder and wait for Session persistence to acknowledge it.
    * The held tasks hold their slots from the enqueue; a failure releases them.
    */
-  private async send(agent: Agent, text: string, held: readonly ScheduleId[]): Promise<SentReminder> {
+  private async send(
+    agent: Agent, text: string, held: readonly ScheduleId[], prepare?: (messageId: SentReminder['messageId']) => void,
+  ): Promise<SentReminder> {
     const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'schedule' } })
+    prepare?.(message.id)
     for (const id of held) this.executing.add(id)
     try {
       agent.followup(message)

@@ -81,7 +81,7 @@ The `session` target reuses an existing, unarchived, non-delegated Session; unlo
 
 The `schedule` domain declares `version: 2, compatibleVersions: [1]` and uses the configured backend with a whole-unit layout. JSON uses `<DSH_HOME>/storages/schedule.json`. SQLite stores the complete task below as JSON text in `u_schedule_tasks.value`, with its id in the primary-key column `key`. It keeps physical schema version **1** (`PRAGMA user_version`) and the same tables; only the `schedule` row in `units.version` changes to **2** on the first successful write. No SQL DDL migration is needed.
 
-Schedule loads and validates all tasks into memory at Host open. Task lookup, filtering by activity, due time, or target, sorting, pagination, and history queries use that memory. SQLite does not query inside the JSON or maintain separate timing, status, or target columns; its task operations are an initial full-table read and key-based writes/deletes. Pagination limits the response, not the stored rows loaded. The task decoder enforces the JSON fields below; SQLite treats `value` as opaque text.
+Schedule loads and validates all tasks whenever it opens the domain. Task lookup, filtering, sorting, pagination, and history queries use that snapshot. SQLite treats each value as opaque JSON: it reads the table on open and writes or deletes by key. Pagination limits the response, not the rows loaded.
 
 One current JSON task has this envelope; the table key must equal `record.id`:
 
@@ -157,12 +157,12 @@ For example, the Cron record in the envelope above can instead be an RRULE recor
 
 | Operation | Persistent effect |
 |---|---|
-| Open, catalog, or view | Decode once at Host open; later reads use normalized memory. No file write or Session activation. |
+| Open, catalog, or view | Validate stored records without changing task data or activating Sessions. |
 | Save/edit, including an equivalent Save | Write the edited row in current format and atomically stamp the unit v2. Unchanged rows keep their saved fields. |
 | Fire or run now | Normal delivery commits write current task state, including destination reservations and receipts. No additional migration pass. |
 | Delete | Remove the row through the same durable API; a successful write uses the current unit version. |
 
-Normalization walks the task and retained receipts; it neither enumerates missed occurrences nor resolves Sessions. Open cost grows with stored data. SQLite writes one row, with the initial version update in the same transaction; JSON atomically republishes the complete unit, so its write cost grows with the file. Viewing a task does not add an I/O operation. Successful edits and delivery perform the necessary write already, so normalization adds no extra write.
+Normalization walks the task and retained receipts; it neither enumerates missed occurrences nor resolves Sessions. Open cost grows with stored data. SQLite writes one row, with the initial version update in the same transaction; JSON atomically republishes the complete unit, so its write cost grows with the file. Successful edits and delivery perform the necessary write already, so normalization adds no extra write.
 
 #### Future versions
 
@@ -174,7 +174,9 @@ A v1 binary rejects a store after a v2 write. Invalid or ambiguous receipts reje
 
 All seven kinds use the normal evaluator. Shared [`Cron` and `RRule`](../../util/time/README.md) own pure parsing and bounded recurrence arithmetic; Schedule maps refusal reasons to its input errors and owns task policy, targets, and delivery floors. Existing Cron expression and zone stay authoritative. Reads and metadata edits preserve committed UTC occurrences and stored zone aliases.
 
-Management and delivery writes share one Host FIFO. Mutations recheck cancellation and revisions before persistence; arming rechecks Session-target availability inside that queue. Commits emit `schedule/changed`, recompute the timer, and queue notices separately. Delivery stores a `new` target reservation before creation, enqueues a `schedule` message, awaits Session flush, then saves the receipt, prompt snapshot, and next occurrence or ended status. These separate commits can duplicate delivery after a crash. Reused targets hold an execution slot until the Agent is idle; per-delivery targets can run concurrently. Run-now uses the same admission without moving the next occurrence.
+Management and delivery writes share one Host FIFO. Mutations recheck cancellation and revisions before persistence; arming rechecks Session-target availability inside that queue. Commits emit `schedule/changed`, recompute the timer, and queue notices separately. Delivery stores a `new` target reservation before creation, enqueues a `schedule` message, awaits Session flush, then saves the receipt, prompt snapshot, and next occurrence or ended status. Reused targets hold an execution slot until the Agent is idle; per-delivery targets can run concurrently. Run-now uses the same admission without moving the next occurrence.
+
+Profile Hosts sharing a local Harness home serialize each operation with an exclusive SQLite connection to `<DSH_HOME>/.schedule.sqlite`. They reopen the task domain under the lock before reading or writing. The lock spans admission through receipt, not model execution. Before a timed enqueue, Schedule records the task, due time, destination, occurrence, and message id. On retry, a matching persisted inbox insertion lets Schedule repair the receipt instead of sending another message. Closing the connection or exiting releases the lock. All writers must participate; older binaries and embeddings without `profileContext` do not coordinate.
 
 History stays with the task and is pruned only on append. Missing old history keeps the latest receipt and marks earlier records unavailable. Historical Session-log `schedule/change` events retain their frozen types as recorded data; Schedule does not interpret them, warn about them, or import them into the Host store.
 
@@ -189,7 +191,7 @@ History stays with the task and is pruned only on append. Missing old history ke
 
 - [Schedule subsystem](../../../docs/subsystems/schedule.md) — timing, management, storage, and delivery contracts.
 - [Time utilities](../../util/time/README.md) — Cron and RRULE parsers and occurrence arithmetic.
-- [Domain helpers](src/domain.ts), [timing edits](src/update.ts), [storage](src/storage.ts), and [runtime](src/runtime.ts) own Schedule policy.
+- [Domain helpers](src/domain.ts), [timing edits](src/update.ts), [storage](src/storage.ts), [home coordination](src/coordinator.ts), and [runtime](src/runtime.ts) own Schedule policy.
 
 <a id="model-experience"></a>
 ## Model Experience
@@ -276,7 +278,7 @@ Notices append at the next step boundary and preserve the existing request prefi
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- The Host must be running. Failed restore, creation, enqueue, or writes retain the task and warn; there is no retry loop. A later management change, wake, or restart can retry it.
+- A Host must be running. Failed dispatch retains the unacknowledged task and logs a warning. Profile Hosts rescan every 15 seconds, including after another Host exits; standalone embeddings rely on a later wake, management change, or restart.
 - Session flush and task acknowledgment are separate commits, so delivery is at least once. Graceful Agent disposal can discard queued input after a receipt was saved; receipts establish inbox persistence, not execution.
 - Deletion removes saved task history and stops future delivery, retaining Sessions and messages. Session-log reminders require explicit recreation; missing historical prompts and timestamps cannot be recovered.
 - Management is Host-wide, without task-level authorization. The model tool layer refuses delegated callers; Schedule refuses delegated Session targets. Reads and deletion remain available for unavailable targets.
